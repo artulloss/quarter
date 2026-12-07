@@ -1,0 +1,396 @@
+<!doctype html>
+<!-- The website. It shows the recorded reel (#reel, made by
+     scripts/demo/record.sh) and works without JS. Where the live demo can run
+     (WebGPU or WebGL2, a large enough screen), the script below shows #try;
+     clicking it swaps the reel for #demo and starts Quarter in it (demo.mjs). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quarter: keyboard-first time tracking for macOS</title>
+<meta name="description" content="Quarter is a keyboard-first menu bar time tracker for macOS. Pick a task in a keystroke, review your week, submit to Teamwork. Try it live in your browser.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' fill='none'%3E%3ClinearGradient id='g' x1='18' y1='18' x2='82' y2='82' gradientUnits='userSpaceOnUse'%3E%3Cstop stop-color='%23A5B4FC'/%3E%3Cstop offset='1' stop-color='%23635BFF'/%3E%3C/linearGradient%3E%3Cpath d='M82 50A32 32 0 1 0 50 82' stroke='url(%23g)' stroke-width='13'/%3E%3Cpath d='M52 52L82 82' stroke='%237775FF' stroke-width='11'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #f6f5f2; --fg: #1d1d1f; --muted: #6b6b70; --line: #dedcd6;
+    --card: #ffffff; --accent: #2f6fe4; --accent-fg: #fff; --screen: #2a2a2e;
+    font: 16px/1.55 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141416; --fg: #ececee; --muted: #9a9aa1; --line: #2c2c31; --card: #1c1c20; --accent: #5b8ff0; --screen: #202024; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); }
+  a { color: inherit; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+  header { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--bg) 88%, transparent);
+           backdrop-filter: blur(12px); border-bottom: 1px solid var(--line); }
+  header .wrap { display: flex; align-items: center; justify-content: space-between; height: 56px; }
+  .brand { font-weight: 650; letter-spacing: -0.01em; text-decoration: none; display: flex; align-items: center; gap: 8px; }
+  .brand svg { width: 24px; height: 24px; }
+
+  .button { display: inline-flex; align-items: center; gap: 8px; padding: 8px 16px; border-radius: 8px;
+            background: var(--accent); color: var(--accent-fg); text-decoration: none; font-weight: 600;
+            font-size: 15px; border: 0; transition: filter .15s; }
+  .button:hover { filter: brightness(1.08); }
+  .button:active { filter: brightness(.95); }
+  .button.secondary { background: transparent; color: var(--fg); box-shadow: inset 0 0 0 1px var(--line);
+                      cursor: pointer; font-family: inherit; line-height: inherit; transition: background .15s; }
+  .button.secondary:hover { filter: none; background: var(--card); }
+  .button[hidden] { display: none; }
+
+  .intro { padding: 56px 0 32px; max-width: 720px; }
+  h1 { font-size: clamp(32px, 5vw, 48px); line-height: 1.1; letter-spacing: -0.025em; margin: 0 0 16px; text-wrap: balance; }
+  .intro p { font-size: 18px; color: var(--muted); margin: 0 0 24px; text-wrap: pretty; }
+  .cta { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; }
+  .cta small { color: var(--muted); font-size: 14px; }
+
+  .reel { margin: 0 0 48px; aspect-ratio: 10 / 7; overflow: hidden; border-radius: 12px;
+          border: 1px solid var(--line); background: var(--screen); }
+  .reel[hidden] { display: none; }
+  .reel video { display: block; width: 100%; height: 100%; object-fit: cover; }
+
+  #demo { margin-bottom: 48px; scroll-margin-top: 72px; }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px;
+             border: 1px solid var(--line); border-bottom: 0; border-radius: 12px 12px 0 0; background: var(--card); }
+  .toolbar .live { font-size: 13px; color: var(--muted); margin: 0 auto 0 8px; display: flex; align-items: center; gap: 8px; }
+  .toolbar .live::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  #demo[data-state="ready"] .live::before { background: #34c759; }
+  .toolbar button { font: inherit; font-size: 14px; padding: 6px 12px; border-radius: 7px; cursor: pointer;
+                    border: 1px solid var(--line); background: var(--bg); color: var(--fg); transition: background .15s; }
+  .toolbar button:hover:not(:disabled) { background: var(--line); }
+  .toolbar button:disabled { opacity: .5; cursor: default; }
+  .screen { position: relative; height: clamp(560px, calc(100vh - 80px), 860px); /* Settings is 760px tall */ background: var(--screen);
+            border: 1px solid var(--line); border-radius: 0 0 12px 12px; overflow: hidden; }
+  #desktop { position: absolute; inset: 0 0 44px 0; overflow: hidden; }
+
+  /* Quarter's windows (demo.mjs). GPUI sizes and removes them; never transform
+     them (each holds a position: fixed text area for keyboard input). */
+  .frame { border-radius: 10px; box-shadow: 0 0 0 1px #ffffff1f, 0 18px 50px #0009; }
+  .frame > canvas { border-radius: inherit; }
+  .frame-controls { position: absolute; left: 0; top: 0; width: 84px; height: 40px; display: none;
+                    align-items: center; gap: 8px; padding-left: 13px; }
+  .frame.titled > .frame-controls { display: flex; }
+  .frame-controls > * { width: 12px; height: 12px; border-radius: 50%; padding: 0; border: 0; flex: none;
+                        background: #ffffff26; }
+  .frame.focused .frame-controls .close { background: #ff5f57; }
+  .frame-controls .close { cursor: pointer; position: relative; }
+  .frame-controls .close::after { content: "×"; position: absolute; inset: 0; display: grid; place-content: center;
+                                  font: 600 11px/1 system-ui, sans-serif; color: #4d0000; opacity: 0; }
+  .frame-controls:hover .close { background: #ff5f57; }
+  .frame-controls:hover .close::after { opacity: 1; }
+
+  .taskbar { position: absolute; inset: auto 0 0 0; height: 44px; display: flex; align-items: center; gap: 6px;
+             padding: 0 8px; background: #17171acc; backdrop-filter: blur(16px); border-top: 1px solid #ffffff14;
+             color: #ececee; font-size: 13px; z-index: 1; }
+  .taskbar button { font: inherit; color: inherit; background: transparent; border: 0; border-radius: 6px;
+                    height: 32px; padding: 0 10px; cursor: pointer; display: flex; align-items: center; gap: 8px;
+                    transition: background .12s; }
+  .taskbar button:hover:not(:disabled), .taskbar button[aria-expanded="true"] { background: #ffffff1a; }
+  .taskbar button:active:not(:disabled) { background: #ffffff24; }
+  .taskbar button:disabled { opacity: .4; cursor: default; }
+  .tray { position: relative; }
+  .tray-button svg { width: 20px; height: 20px; flex: none; }
+  #tray-title { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .tasks { flex: 1; display: flex; gap: 4px; min-width: 0; padding-left: 6px; margin-left: 2px; border-left: 1px solid #ffffff14; }
+  .tasks button { max-width: 200px; min-width: 0; position: relative; }
+  .tasks button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tasks button[aria-pressed="true"] { background: #ffffff1f; }
+  .tasks button[aria-pressed="true"]::after { content: ""; position: absolute; left: 30%; right: 30%; bottom: 2px;
+                                              height: 2px; border-radius: 1px; background: #8b87ff; }
+  .clock { font-variant-numeric: tabular-nums; color: #c8c8cc; padding: 0 8px; }
+
+  .menu { position: absolute; left: 0; bottom: 40px; min-width: 260px; padding: 5px; border-radius: 10px;
+          background: #2b2b30f2; backdrop-filter: blur(20px); border: 1px solid #ffffff1f;
+          box-shadow: 0 12px 32px #0008; display: grid; transform-origin: bottom left;
+          animation: menu-in .12s ease-out; }
+  .menu[hidden] { display: none; }
+  @keyframes menu-in { from { opacity: 0; transform: scale(.97) translateY(4px); } }
+  @media (prefers-reduced-motion: reduce) { .menu { animation: none; } }
+  .menu button { height: 28px; padding: 0 10px; border-radius: 5px; width: 100%; justify-content: flex-start; }
+  .menu button:hover:not(:disabled), .menu button:focus-visible { background: #635bff; outline: none; }
+  .menu-status { padding: 4px 10px 6px; color: #9a9aa1; font-size: 12px; max-width: 320px; }
+  .menu hr { border: 0; border-top: 1px solid #ffffff1a; margin: 4px 6px; }
+  .overlay { position: absolute; inset: 0 0 44px 0; display: grid; place-content: center; justify-items: center; gap: 14px;
+             color: #d8d8dc; font-size: 15px; text-align: center; padding: 24px; pointer-events: none; }
+  .overlay[hidden], .overlay [hidden] { display: none; }
+  .spinner { width: 28px; height: 28px; border-radius: 50%; border: 3px solid #ffffff2a; border-top-color: #fff;
+             animation: spin .9s linear infinite; }
+  @keyframes spin { to { transform: rotate(1turn); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 3s; } }
+  .overlay small { color: #9a9aa1; font-size: 13px; max-width: 420px; }
+  .note { color: var(--muted); font-size: 14px; margin: 12px 0 0; }
+
+  #unavailable { margin: -8px 0 40px; padding: 12px 16px; border: 1px solid var(--line); border-radius: 10px;
+                 background: var(--card); color: var(--muted); font-size: 15px; max-width: 720px; }
+
+  .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; padding: 8px 0 56px; }
+  .features div { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
+  .features h2 { font-size: 16px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  .features p { margin: 0; color: var(--muted); font-size: 15px; }
+  kbd { font: 12px ui-monospace, monospace; padding: 1px 5px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); }
+
+  footer { border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 24px; justify-content: space-between; padding-top: 20px; padding-bottom: 32px; }
+
+  @media (max-width: 600px) { .wrap { padding: 0 16px; } .intro { padding-top: 36px; } }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <!-- assets/quarter.svg -->
+  <defs>
+    <linearGradient id="quarter-gradient" x1="18" y1="18" x2="82" y2="82" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A5B4FC"/><stop offset="100%" stop-color="#635BFF"/>
+    </linearGradient>
+  </defs>
+  <symbol id="logo" viewBox="0 0 100 100" fill="none">
+    <path d="M82 50 A32 32 0 1 0 50 82" stroke="url(#quarter-gradient)" stroke-width="13"/>
+    <path d="M52 52 L82 82" stroke="#7775FF" stroke-width="11"/>
+  </symbol>
+</svg>
+<header>
+  <div class="wrap">
+    <a class="brand" href="./">
+      <svg aria-hidden="true"><use href="#logo"/></svg>
+      Quarter
+    </a>
+    <a class="button" href="https://github.com/artulloss/quarter/releases/latest">Download for macOS</a>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="intro">
+    <h1>Time tracking you drive from the keyboard.</h1>
+    <p>Quarter lives in your Mac's menu bar. Press <kbd>⌘⇧Space</kbd>, type a few letters of a task and hit
+       Return: the timer is running. At the end of the day, review what you tracked, round it, add notes, and
+       submit it to Teamwork. It works offline and never logs the same time twice.</p>
+    <div class="cta">
+      <a class="button" href="https://github.com/artulloss/quarter/releases/latest">Download for macOS</a>
+      <button type="button" class="button secondary" id="try" hidden>Try it in your browser</button>
+      <small>Free, from GitHub Releases</small>
+    </div>
+  </section>
+
+  <figure class="reel" id="reel">
+    <!-- AV1 where the browser decodes it, else H.264 (codecs from ffprobe). -->
+    <video autoplay muted loop playsinline preload="auto" width="2000" height="1400" poster="media/demo.webp"
+           aria-label="Quarter in use: open the task picker, start a timer, then review and submit the day">
+      <source src="media/demo.av1.mp4" type='video/mp4; codecs="av01.0.12M.08"'>
+      <source src="media/demo.h264.mp4" type='video/mp4; codecs="avc1.640033"'>
+    </video>
+  </figure>
+
+  <section id="demo" hidden aria-label="Live demo">
+    <div class="toolbar">
+      <span class="live">Live demo</span>
+      <button type="button" id="reset">Reset Demo</button>
+    </div>
+    <div class="screen">
+      <div id="desktop"></div>
+      <div class="overlay" id="overlay" role="status" aria-live="polite">
+        <div class="spinner" id="spinner"></div>
+        <span id="status">Starting the demo…</span>
+        <small id="detail">The real Quarter, compiled to WebAssembly, starting inside this page.</small>
+      </div>
+      <nav class="taskbar" aria-label="Taskbar">
+        <div class="tray">
+          <button type="button" id="tray" class="tray-button" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">
+            <svg aria-hidden="true"><use href="#logo"/></svg><span id="tray-title">Quarter</span>
+          </button>
+          <div id="menu" class="menu" role="menu" aria-label="Quarter" hidden>
+            <div class="menu-status" id="menu-status">Not tracking</div>
+            <button type="button" role="menuitem" data-cmd="palette">Open Task Picker…</button>
+            <button type="button" role="menuitem" data-cmd="stop" id="stop" disabled>Stop Timer</button>
+            <hr>
+            <button type="button" role="menuitem" data-cmd="history">Review Time…</button>
+            <button type="button" role="menuitem" data-cmd="settings">Settings…</button>
+          </div>
+        </div>
+        <div class="tasks" id="tasks"></div>
+        <time class="clock" id="clock"></time>
+      </nav>
+    </div>
+    <p class="note">This is Quarter itself, the same Rust code as the Mac app, running in your browser with
+       sample tasks and a week of sample time. Your changes stay in this browser; Reset Demo starts over.
+       Quarter's menu, which lives in the Mac menu bar, is in the taskbar.</p>
+  </section>
+
+  <p id="unavailable" hidden></p>
+
+  <section class="features" aria-label="Features">
+    <div>
+      <h2>A task in a keystroke</h2>
+      <p>Fuzzy search across tasks, projects and clients. <kbd>↵</kbd> starts the timer; <kbd>⌘.</kbd> stops it.
+         Projects open with <kbd>⇥</kbd>, and new tasks are one line away.</p>
+    </div>
+    <div>
+      <h2>Review before it's billed</h2>
+      <p>Every session keeps its actual time, a rounded time and your override. Edit, note and submit a day
+         or the whole week from Review Time.</p>
+    </div>
+    <div>
+      <h2>Offline first</h2>
+      <p>Tasks are cached locally in SQLite. Tracking never waits for the network, and submission survives
+         restarts and failures without duplicates.</p>
+    </div>
+    <div>
+      <h2>Fix a day in plain words</h2>
+      <p>Optionally, tell the AI “I took lunch 12:10–12:55” and review its proposed edits before anything
+         changes. Originals are always kept.</p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Quarter, a menu bar time tracker for macOS, built in Rust with GPUI.</span>
+    <span><a href="https://github.com/artulloss/quarter">Source on GitHub</a> ·
+          <a href="https://github.com/artulloss/quarter/releases/latest">Download</a></span>
+  </div>
+</footer>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const reel = $("reel"), video = reel.querySelector("video"), tryButton = $("try");
+const demo = $("demo"), overlay = $("overlay"), status = $("status"), detail = $("detail"), spinner = $("spinner");
+const reset = $("reset"), tray = $("tray"), menu = $("menu"), tasks = $("tasks");
+
+// The reel loops on its own; with reduced motion it waits for Play.
+if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+  video.autoplay = false;
+  video.pause();
+  video.controls = true;
+}
+
+function unavailable(why) {
+  demo.hidden = true;
+  reel.hidden = false;
+  tryButton.hidden = true;
+  const note = $("unavailable");
+  note.textContent = `The live demo can't run here (${why}). It needs a desktop browser with WebGPU or WebGL2, ` +
+    "such as a recent Chrome, Edge, Safari or Firefox. Download Quarter to try it on your Mac.";
+  note.hidden = false;
+}
+
+// Offer the live demo only where it can run: small screens can't fit
+// Quarter's windows. demo.mjs is small; the app (several MB) loads on click.
+if (matchMedia("(min-width: 720px) and (min-height: 560px)").matches) {
+  import("./demo.mjs").then(async ({ unsupported }) => {
+    if (await unsupported()) return;
+    tryButton.hidden = false;
+    // #demo (set on click) survives Reset Demo's reload.
+    if (location.hash === "#demo") tryLive();
+  }).catch((e) => console.warn("quarter: demo unavailable", e));
+}
+
+let started = false;
+function tryLive() {
+  if (started) return;
+  started = true;
+  tryButton.hidden = true;
+  video.pause();
+  reel.hidden = true;
+  demo.hidden = false;
+  history.replaceState(null, "", "#demo");
+  start().catch((e) => { console.error(e); unavailable("it failed to start"); });
+  demo.scrollIntoView({ block: "start", behavior: "smooth" });
+}
+tryButton.addEventListener("click", tryLive);
+
+async function start() {
+  const { boot } = await import("./demo.mjs");
+  demo.dataset.state = "starting";
+
+  let session = null, ready = false;
+  const show = (text, { busy = true, sub = "" } = {}) => {
+    overlay.hidden = false;
+    spinner.hidden = !busy;
+    status.textContent = text;
+    detail.textContent = sub;
+    detail.hidden = !sub;
+  };
+  const enable = (on) => demo.querySelectorAll(".taskbar button:not(#stop)").forEach((b) => (b.disabled = !on));
+  enable(false);
+  reset.disabled = true;
+
+  // The taskbar must not take focus from Quarter: the Task Picker closes
+  // when its window loses focus, as it does on the Mac.
+  demo.querySelector(".taskbar").addEventListener("pointerdown", (e) => {
+    if (e.target.closest("button")) e.preventDefault();
+  });
+
+  // Quarter's menu (the menu bar item on the Mac).
+  const setMenu = (open) => {
+    menu.hidden = !open;
+    tray.setAttribute("aria-expanded", String(open));
+  };
+  tray.addEventListener("click", () => setMenu(menu.hidden));
+  document.addEventListener("pointerdown", (e) => { if (!e.target.closest(".tray")) setMenu(false); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !menu.hidden) setMenu(false); });
+  for (const b of menu.querySelectorAll("[data-cmd]")) {
+    b.addEventListener("click", () => {
+      setMenu(false);
+      session?.send(b.dataset.cmd);
+    });
+  }
+  const showTray = (title = "", info = "") => {
+    $("tray-title").textContent = title || "Quarter";
+    $("menu-status").textContent = info || "Not tracking";
+    $("stop").disabled = !info;
+  };
+
+  // One button per window, as on a desktop taskbar.
+  function showWindows(windows) {
+    if (windows.length && !ready) {
+      ready = true;
+      demo.dataset.state = "ready";
+      enable(true);
+    }
+    if (!ready) return;
+    tasks.replaceChildren(...windows.map((w) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.setAttribute("aria-pressed", String(w.focused));
+      const label = document.createElement("span");
+      label.textContent = w.title;
+      b.append(label);
+      b.addEventListener("click", () => w.focus());
+      return b;
+    }));
+    if (windows.length) overlay.hidden = true;
+    else show("Quarter is still running.", { busy: false, sub: "Open it from the Quarter button in the taskbar." });
+  }
+
+  const clock = $("clock");
+  const tick = () => {
+    const now = new Date();
+    clock.textContent = now.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    clock.dateTime = now.toISOString();
+  };
+  tick();
+  setInterval(tick, 10_000);
+
+  // The demo is saved in this browser (IndexedDB); Reset Demo forgets it,
+  // and the API key, then starts fresh.
+  reset.addEventListener("click", async () => {
+    reset.disabled = true;
+    show("Resetting…");
+    try {
+      await session?.reset();
+    } catch (e) {
+      console.warn("quarter: reset failed", e);
+    }
+    location.reload();
+  });
+
+  show("Downloading Quarter…", { sub: detail.textContent });
+  session = await boot({ container: $("desktop"), onTray: showTray, onWindows: showWindows });
+  reset.disabled = false;
+}
+</script>
+</body>
+</html>

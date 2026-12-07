@@ -1,0 +1,90 @@
+# Quarter
+
+**A keyboard-first time tracker that lives in your macOS menu bar.**
+
+Press **⌘⇧Space**, type a few letters of a task, hit **↵**. You're tracking.
+Quarter syncs with [Teamwork](https://www.teamwork.com), works offline, and
+lets you review and fix your day before anything is submitted.
+
+Native and fast: built in Rust with [GPUI](https://www.gpui.rs). It opens in
+under 40 ms, responds to keystrokes in under 7 ms and idles at 14 MB.
+
+[**Download**](https://github.com/artulloss/quarter/releases/latest) ·
+[Try the web demo](https://quarter-1ix.pages.dev)
+
+![Quarter: start a timer from the keyboard, then review and submit the day](assets/demo.gif)
+
+## Features
+
+- **Start a timer from anywhere.** A global hotkey opens a fuzzy search over
+  your tasks, projects and clients. Create a task right from the search box.
+- **Never lose time.** Sleep pauses the timer, wake resumes it, and a crash
+  or restart picks up where you left off.
+- **Review before you submit.** Each entry keeps its actual time, a rounded
+  time (nearest 15 minutes by default) and an optional billable override.
+  Submissions survive network failures and never log the same time twice.
+- **Fix your day in plain English** (optional AI). "I took lunch 12:10–12:55",
+  "merge the two design entries". Quarter shows a preview and changes nothing
+  until you apply it. Every edit can be undone.
+- **Tasks from email.** Drag a message out of Mail and Quarter fills in the
+  task, attachments included, and suggests the project.
+- **Comment on and complete tasks** without opening a browser.
+- **Updates itself** from GitHub Releases and checks the new build's signature
+  first.
+
+## Install
+
+1. Download the latest `.zip` from
+   [Releases](https://github.com/artulloss/quarter/releases/latest), unzip it,
+   and move **Quarter.app** to Applications.
+2. Open it. A **Q** appears in the menu bar.
+3. Press **⌘,**, pick **Teamwork** as the provider, then enter your site
+   (`yourcompany` or `yourcompany.eu.teamwork.com`) and your API key
+   (Teamwork: avatar › Edit my details › API & Mobile).
+
+Requires macOS on Apple Silicon. Without Teamwork set up, Quarter runs on mock
+data so you can try it out.
+
+## Keyboard
+
+| Where | Key | Action |
+|---|---|---|
+| Anywhere | **⌘⇧Space** | Open the task picker |
+| Picker | type | Search tasks, projects and clients (`@` = projects only) |
+| | **↵** | Start tracking (on a project: open it) |
+| | **⇥** | Open a project's tasks; type a name to create one |
+| | **⌘.** | Stop the timer |
+| | **⌘I** | Open the task: comments, files, complete |
+| | **⌘Y** | Review Time |
+| | **⌘⇧E** | New task from email |
+| | **⌘,** | Settings |
+| Review Time | **↵** | Edit billable time (`1:15`, `75m`, `1.5h`) and note |
+| | **S** / **⇧S** | Submit entry / submit all drafts |
+| | **/** | Ask AI to fix the day |
+| | **⌘Z** | Undo the last AI edit |
+
+## AI (optional)
+
+AI is off until you choose a provider in **Settings › AI**: sign in with your
+ChatGPT account (Plus or Pro), or use an OpenAI API key. Credentials stay in
+the macOS Keychain. Requests contain only what the feature needs and are sent
+with `store: false`.
+
+## Privacy
+
+Your data lives on your Mac in
+`~/Library/Application Support/Quarter/quarter.db`. Quarter only talks to
+Teamwork, GitHub (update checks, which you can turn off) and, if you turn it
+on, the AI provider you chose.
+
+## Building from source
+
+```sh
+xcodebuild -downloadComponent MetalToolchain   # once, on Xcode 26
+cargo run -p quarter
+```
+
+## License
+
+[MIT](LICENSE). Vendored crates in `vendor/` keep their own licenses (GPUI is
+Apache-2.0).

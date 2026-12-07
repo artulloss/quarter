@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/storage", "crates/platform", "crates/teamwork", "crates/updater", "crates/ai", "crates/desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+quarter-core = { path = "crates/core" }
+quarter-storage = { path = "crates/storage" }
+quarter-platform = { path = "crates/platform" }
+quarter-teamwork = { path = "crates/teamwork" }
+quarter-updater = { path = "crates/updater" }
+quarter-ai = { path = "crates/ai" }
+gpui = { package = "gpui-ce", version = "0.3.0" }
+# No default `multithreaded`: it only affects the web build, where it needs
+# nightly and shared-memory wasm. The website demo runs single-threaded on stable.
+gpui_platform = { package = "gpui_ce_platform", version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+
+# The web platform with several windows, one canvas each, for the website's
+# live demo (see vendor/gpui_ce_web/QUARTER_PATCHES.md).
+[patch.crates-io]
+gpui_ce_web = { path = "vendor/gpui_ce_web" }
+# One-line fix for blurred windows crashing debug builds (see vendor/gpui_ce_macos/QUARTER_PATCHES.md).
+gpui_ce_macos = { path = "vendor/gpui_ce_macos" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+debug = false
+panic = "unwind"
+
+# The website's wasm build (website/build.mjs): optimized for download size.
+# A panic in the browser ends the app either way, so abort instead of unwind.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+panic = "abort"
+# Symbol names go in wasm-bindgen (--remove-name-section): a full strip would
+# also drop the target_features section it reads.

@@ -1,0 +1,36 @@
+[package]
+name = "quarter-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# global-hotkey (from the Tauri project) also provides the key types the
+# shared shortcut parser produces; on Linux it pulls only pure-Rust x11rb.
+[dependencies]
+global-hotkey = "=0.11.0"
+libc = "0.2"
+
+# The browser (web build): local time zone, opening links in a new tab, and
+# the encrypted secret store and the demo database snapshot (IndexedDB + Web Crypto, see web_store.js).
+[target.'cfg(target_family = "wasm")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+
+# macOS-only glue. tray-icon would pull GTK and libappindicator on Linux, and
+# other platforms have no menu bar integration yet (see `unsupported.rs`).
+# The objc2 crates are already in the graph through tray-icon/global-hotkey;
+# we only enable a few extra AppKit/Foundation classes.
+[target.'cfg(target_os = "macos")'.dependencies]
+tray-icon = "=0.28.0"
+objc2 = "=0.6.5"
+block2 = "=0.6.2"
+objc2-foundation = { version = "=0.3.2", features = ["NSError", "NSNotification", "NSOperation", "NSString", "NSTimer", "NSRunLoop", "NSDate", "block2"] }
+# Keychain access for provider API keys; already in the graph via rustls-native-certs.
+security-framework = { version = "=3.7.0", default-features = false }
+# The Keychain item holding all secrets is a JSON map (see keychain.rs).
+serde_json = "1"
+objc2-app-kit = { version = "=0.3.2", features = ["NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace", "NSAccessibility", "NSImage", "NSButton", "NSStatusItem"] }
+# Open at login (SMAppService.mainApp, macOS 13+). Small binding crate, same objc2 family.
+objc2-service-management = { version = "=0.3.2", default-features = false, features = ["std", "objc2", "objc2-foundation", "SMAppService"] }

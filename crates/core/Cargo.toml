@@ -1,0 +1,13 @@
+[package]
+name = "quarter-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nucleo-matcher = "=0.3.1"
+# Parsing AI-proposed edits; already in the graph via the provider crates.
+serde_json = "1"
+# std::time on native; the browser clock on wasm (std::time panics there).
+web-time = "1"

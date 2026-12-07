@@ -1,0 +1,13 @@
+{
+  "name": "quarter-website",
+  "private": true,
+  "description": "Quarter's website: the app itself, compiled to WebAssembly, running in the page",
+  "type": "module",
+  "scripts": {
+    "start": "node build.mjs && node serve.mjs --dist",
+    "dev": "node build.mjs app && node serve.mjs",
+    "app": "node build.mjs app",
+    "build": "node build.mjs",
+    "preview": "node serve.mjs --dist"
+  }
+}

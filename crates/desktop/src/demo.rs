@@ -1,0 +1,321 @@
+//! Demo mode, used by the website's live demo (the web build, where it is
+//! always on) and natively with `QUARTER_DEMO=1`, with the mock provider.
+//!
+//! * [`seed`] fills an empty database with a believable working week, so
+//!   Review Time has something to show.
+//! * [`listen`] takes the menu commands: the page's taskbar stands in for the
+//!   menu bar, which the browser does not have. On the web the page calls the
+//!   exported `quarterCommand`; natively they are lines on stdin.
+//! * [`report_tray`] tells the page what the menu bar would show.
+
+use quarter_core::{HOUR, MINUTE, Millis, TaskId, Tracker, TrackerConfig, now_ms};
+use quarter_platform::{EventSink, PlatformEvent, TrayStatus, utc_offset_secs};
+use quarter_storage::{NewSessions, Store, TaskLabel};
+
+use crate::settings::MOCK_TASKS;
+
+pub fn enabled() -> bool {
+    cfg!(target_family = "wasm") || std::env::var_os("QUARTER_DEMO").is_some()
+}
+
+/// One working day: (start, minutes, task slot, note). Starts are minutes
+/// after local midnight; slots index the user's tasks.
+type Day = &'static [(i64, i64, usize, &'static str)];
+
+const DAYS: &[Day] = &[
+    &[
+        (9 * 60 + 5, 50, 0, "Kickoff call with the client"),
+        (10 * 60, 95, 1, ""),
+        (12 * 60 + 45, 120, 2, "Second pass after feedback"),
+        (15 * 60, 40, 3, ""),
+        (15 * 60 + 50, 70, 0, "Follow-up notes"),
+    ],
+    &[
+        (8 * 60 + 50, 35, 4, "Inbox and planning"),
+        (9 * 60 + 30, 140, 5, ""),
+        (13 * 60, 85, 1, "Pairing session"),
+        (14 * 60 + 35, 110, 6, ""),
+    ],
+    &[
+        (9 * 60 + 15, 60, 7, "Weekly sync"),
+        (10 * 60 + 20, 100, 2, ""),
+        (13 * 60 + 10, 45, 8, "Estimate for the change request"),
+        (14 * 60, 125, 5, ""),
+        (16 * 60 + 15, 25, 4, ""),
+    ],
+    &[
+        (9 * 60, 115, 9, ""),
+        (11 * 60 + 5, 50, 3, "Review with the team"),
+        (13 * 60 + 30, 150, 6, "Implementation"),
+    ],
+    &[
+        (8 * 60 + 45, 30, 4, "Plan the week"),
+        (9 * 60 + 20, 90, 0, ""),
+        (11 * 60, 55, 7, "Client call"),
+        (13 * 60 + 15, 105, 9, ""),
+        (15 * 60 + 10, 65, 8, ""),
+    ],
+];
+
+/// How many of the user's tasks the week draws from.
+const SLOTS: usize = 10;
+
+/// Seeds an empty database with the mock catalog and about a week of
+/// recorded time: drafts for the last two working days and today, entries
+/// already submitted before that. Does nothing once anything was tracked.
+pub fn seed(store: &mut Store) {
+    if let Err(e) = try_seed(store) {
+        eprintln!("quarter: demo data not seeded: {e}");
+    }
+}
+
+fn try_seed(store: &mut Store) -> Result<(), Box<dyn std::error::Error>> {
+    if store.session_count()? > 0 {
+        return Ok(());
+    }
+    let (projects, tasks) = quarter_core::mock::mock_remote(MOCK_TASKS);
+    store.sync_projects("mock", &projects)?;
+    let mine: Vec<_> = tasks.into_iter().filter(|t| t.mine).collect();
+    store.sync_my_tasks("mock", &mine)?;
+    let catalog = store.load_catalog("mock")?;
+    // Spread the slots over different clients so the week looks varied.
+    let mut slots: Vec<TaskId> = Vec::new();
+    let mut clients: Vec<&str> = Vec::new();
+    for task in catalog.tasks.iter().filter(|t| t.mine) {
+        if !clients.contains(&task.client.as_str()) {
+            clients.push(&task.client);
+            slots.push(task.id);
+        }
+        if slots.len() == SLOTS {
+            break;
+        }
+    }
+    if slots.is_empty() {
+        return Err("no tasks in the mock catalog".into());
+    }
+
+    let now = now_ms();
+    let mut tracker = Tracker::new(TrackerConfig::default(), Default::default());
+    let mut days = working_days_before(now, DAYS.len());
+    days.push(local_midnight(now)); // today, up to now
+    let today = days.len() - 1;
+    for (age, midnight) in days.iter().rev().enumerate() {
+        let day = DAYS[(today - age) % DAYS.len()];
+        let mut ids = Vec::new();
+        for &(start, minutes, slot, note) in day {
+            let started = midnight + start * MINUTE;
+            let ended = started + minutes * MINUTE + (slot as Millis * 37_000) % MINUTE;
+            if ended > now {
+                break;
+            }
+            let task = slots[slot % slots.len()];
+            let label = |id: TaskId| {
+                catalog.task(id).map(|t| TaskLabel {
+                    name: &t.name,
+                    project: &t.project,
+                    client: &t.client,
+                })
+            };
+            let new = NewSessions {
+                provider: "mock",
+                auto_submit: false,
+                align_ms: 0,
+                utc_offset_ms: Millis::from(utc_offset_secs(started)) * 1000,
+            };
+            store.apply(&tracker.start(task, started)?, label, new)?;
+            if let Some(id) = store.apply(&tracker.stop(ended)?, label, new)? {
+                if !note.is_empty() {
+                    store.set_note(id, note)?;
+                }
+                ids.push(id);
+            }
+        }
+        // Older days were already submitted; the recent ones await review.
+        if age >= 3 {
+            store.queue(&ids)?;
+            for &id in &ids {
+                store.mark_sending(id)?;
+                store.mark_sent(id, &format!("demo-{id}"), now)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Local midnight of the day containing `ts`.
+fn local_midnight(ts: Millis) -> Millis {
+    let offset = Millis::from(utc_offset_secs(ts)) * 1000;
+    let day = 24 * HOUR;
+    (ts + offset).div_euclid(day) * day - offset
+}
+
+/// The local midnights of the `count` working days before `ts`, oldest first.
+fn working_days_before(ts: Millis, count: usize) -> Vec<Millis> {
+    let mut days = Vec::with_capacity(count);
+    let mut midnight = local_midnight(ts);
+    while days.len() < count {
+        // Step back a day; noon avoids landing on the wrong side of a DST change.
+        midnight = local_midnight(midnight - 12 * HOUR);
+        let weekday = (midnight + Millis::from(utc_offset_secs(midnight)) * 1000)
+            .div_euclid(24 * HOUR)
+            .rem_euclid(7); // 0 = Thursday (1970-01-01)
+        if weekday != 2 && weekday != 3 {
+            days.push(midnight); // not Saturday or Sunday
+        }
+    }
+    days.reverse();
+    days
+}
+
+/// What the menu bar shows now: (title, detail), as last reported.
+static LAST: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+/// The menu bar title as last reported ("" when idle), for the demo reel.
+#[cfg_attr(not(feature = "reel"), allow(dead_code))]
+pub fn tray_title() -> String {
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    last.as_ref().map(|(title, _)| title.clone()).unwrap_or_default()
+}
+
+/// Tells the page what the menu bar would show, whenever it changes: on the
+/// web through `window.quarterTray(title, detail)`, natively as a stdout line
+/// `tray<TAB><title><TAB><detail>` (both empty when idle).
+pub fn report_tray(status: &TrayStatus) {
+    let clean = |s: &Option<String>| s.as_deref().unwrap_or("").trim().replace(['\t', '\n'], " ");
+    let next = (clean(&status.title), clean(&status.detail));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref() == Some(&next) {
+        return;
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = web::tray(&next.0, &next.1); // no page listening is fine
+    #[cfg(not(target_family = "wasm"))]
+    println!("tray\t{}\t{}", next.0, next.1);
+    *last = Some(next);
+}
+
+/// The event the menu bar would send for one of the page's commands.
+fn command(name: &str) -> Option<PlatformEvent> {
+    Some(match name.trim() {
+        "palette" => PlatformEvent::OpenPalette,
+        "history" => PlatformEvent::ShowHistory,
+        "settings" => PlatformEvent::ShowSettings,
+        "email" => PlatformEvent::ImportEmail,
+        "stop" => PlatformEvent::StopTimer,
+        "quit" => PlatformEvent::Quit,
+        _ => return None,
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn listen(sink: EventSink) {
+    use std::io::BufRead;
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            match command(&line) {
+                Some(event) => sink(event),
+                None => eprintln!("quarter: unknown demo command {line:?}"),
+            }
+        }
+    });
+}
+
+#[cfg(target_family = "wasm")]
+pub fn listen(sink: EventSink) {
+    web::SINK.with(|s| *s.borrow_mut() = Some(sink));
+}
+
+/// The page bridge of the web build.
+#[cfg(target_family = "wasm")]
+mod web {
+    use std::cell::RefCell;
+
+    use quarter_platform::EventSink;
+    use wasm_bindgen::prelude::*;
+
+    thread_local! {
+        pub static SINK: RefCell<Option<EventSink>> = const { RefCell::new(None) };
+    }
+
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(catch, js_namespace = window, js_name = quarterTray)]
+        pub fn tray(title: &str, detail: &str) -> Result<(), JsValue>;
+    }
+
+    /// Reset Demo: forgets the saved database and API key. The page reloads
+    /// once the returned promise resolves.
+    #[wasm_bindgen(js_name = quarterReset)]
+    pub fn quarter_reset() -> js_sys::Promise {
+        quarter_platform::web_store::reset()
+    }
+
+    /// A menu command from the page: `palette`, `history`, `settings`,
+    /// `email` or `stop`. Returns false for an unknown one, or before
+    /// Quarter has started.
+    #[wasm_bindgen(js_name = quarterCommand)]
+    pub fn quarter_command(name: &str) -> bool {
+        let Some(event) = super::command(name) else { return false };
+        SINK.with(|s| s.borrow().as_ref().map(|sink| sink(event))).is_some()
+    }
+}
+
+/// How often the web demo checks for changes to save.
+#[cfg(target_family = "wasm")]
+const AUTOSAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The web demo's database is in memory; save a snapshot in the browser
+/// whenever it has changed, checked every second (one cheap counter read,
+/// whichever code path wrote).
+#[cfg(target_family = "wasm")]
+pub fn autosave(model: gpui::Entity<crate::model::AppModel>, cx: &mut gpui::App) {
+    cx.spawn(async move |cx| {
+        let mut saved = None;
+        loop {
+            cx.background_executor().timer(AUTOSAVE_EVERY).await;
+            let snapshot = model.update(cx, |m, _| {
+                let changes = m.store.total_changes();
+                if saved == Some(changes) {
+                    return None;
+                }
+                saved = Some(changes);
+                m.store.snapshot().inspect_err(|e| log::warn!("quarter: demo not saved: {e}")).ok()
+            });
+            if let Some(bytes) = snapshot {
+                quarter_platform::web_store::save_db(&bytes);
+            }
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seeds_a_week_once() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed(&mut store);
+        let count = store.session_count().unwrap();
+        assert!(count >= 20, "expected a week of sessions, got {count}");
+        seed(&mut store);
+        assert_eq!(store.session_count().unwrap(), count);
+        assert_eq!(store.load_state().unwrap(), Default::default());
+    }
+
+    #[test]
+    fn working_days_skip_weekends() {
+        // Monday 2026-11-30 12:00 UTC: the five working days before it are
+        // Mon 23 … Fri 27, never the weekend in between.
+        let monday_noon = 1_796_040_000_000;
+        let days = working_days_before(monday_noon, 5);
+        assert_eq!(days.len(), 5);
+        for d in days {
+            let offset = Millis::from(utc_offset_secs(d)) * 1000;
+            let weekday = (d + offset).div_euclid(24 * HOUR).rem_euclid(7);
+            assert!(weekday != 2 && weekday != 3);
+        }
+    }
+}

@@ -1,0 +1,62 @@
+[package]
+name = "quarter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "quarter"
+path = "src/main.rs"
+
+[dependencies]
+quarter-core.workspace = true
+quarter-storage.workspace = true
+quarter-platform.workspace = true
+quarter-teamwork.workspace = true
+quarter-updater.workspace = true
+quarter-ai.workspace = true
+serde_json = "1"
+mail-parser = "0.11"
+gpui.workspace = true
+gpui_platform.workspace = true
+# Already in the graph via gpui; used for the OS-event channel.
+futures = "0.3"
+# Already in the graph via gpui; used by the autopilot driver.
+anyhow = "1"
+# std::time on native; the browser clock on wasm (std::time panics there).
+web-time = "1"
+# Only for the `snapshot` feature: PNG output of offscreen-rendered windows.
+image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
+# Only for the `reel` feature: draws the demo recording's backdrop, menu bar and
+# key labels. Already in the graph via gpui.
+resvg = { version = "0.48", optional = true, default-features = false, features = ["text"] }
+
+[features]
+# Dev-only: `QUARTER_SNAPSHOT=<dir>` renders the startup windows offscreen to
+# PNGs and quits (see src/snapshot.rs). Not part of release builds.
+snapshot = ["dep:image", "gpui/test-support", "gpui_platform/test-support"]
+# Dev-only: `QUARTER_REEL=<dir>` plays a demo script and records it as frames
+# for the README/website GIF (see src/reel.rs, scripts/demo/record.sh).
+reel = ["snapshot", "dep:resvg"]
+
+# The web build (`website/`): browser bindings for the demo's page bridge and
+# console logging.
+[target.'cfg(target_family = "wasm")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+log = "0.4"
+# ring (rustls, via ureq) needs a random source; in the browser that is
+# crypto.getRandomValues. ureq's network calls fail there (no sockets): the
+# demo uses the mock provider, and AI goes through fetch (quarter-ai).
+ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
+rustls-pki-types = { version = "1", features = ["web"] }
+
+[dev-dependencies]
+# Real text shaping in headless tests (HeadlessAppContext).
+gpui = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# The text system the app uses on macOS, constructible off the main thread.
+gpui_apple = { package = "gpui_ce_apple", version = "0.3.0" }

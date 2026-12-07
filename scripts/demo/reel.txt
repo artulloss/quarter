@@ -1,0 +1,31 @@
+# Quarter's demo reel: the README/website GIF. Run scripts/demo/record.sh.
+# Steps: wait <ms> · pace <ms> · hotkey <keys> · open <window> · key <keys>… · type <text>
+# (see crates/desktop/src/reel.rs). The demo database is seeded fresh each run.
+
+wait 700
+
+# Start a timer from anywhere: hotkey, a few letters, Return.
+hotkey cmd-shift-space
+wait 500
+type analytics
+wait 700
+key enter
+wait 1800
+
+# Review the day: fix a billable time, then submit.
+hotkey cmd-shift-space
+wait 500
+key cmd-y
+wait 1400
+key down down
+wait 500
+key enter
+wait 600
+key cmd-a
+wait 300
+type 1:30
+wait 500
+key enter
+wait 1000
+key s
+wait 900

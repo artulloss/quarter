@@ -1,0 +1,22 @@
+[package]
+name = "quarter-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Everything here is already in the dependency graph (ureq/serde_json via the
+# provider crates, ring via rustls): PKCE, randomness and ID-token signature
+# checks need no new crates.
+[dependencies]
+serde_json = "1"
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+ring = "0.17"
+
+# The web build: requests go through the browser's `fetch` (ureq's sockets
+# don't exist there). Already in the graph via gpui's web platform.
+[target.'cfg(target_family = "wasm")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Window", "Request", "RequestInit", "Headers", "Response", "AbortSignal"] }

@@ -1,0 +1,16 @@
+[package]
+name = "quarter-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+quarter-core.workspace = true
+# `serialize`: the web demo saves the in-memory database as a snapshot.
+rusqlite = { version = "=0.43.0", features = ["bundled", "serialize"] }
+
+# On the web, rusqlite's bundled SQLite is sqlite-wasm-rs; its host hooks
+# (clock, local time, randomness) come from the browser through wasm-bindgen.
+[target.'cfg(target_family = "wasm")'.dependencies]
+sqlite-wasm-rs = { version = "0.6", features = ["wasm-bindgen"] }

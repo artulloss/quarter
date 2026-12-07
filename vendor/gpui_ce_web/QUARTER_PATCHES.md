@@ -1,0 +1,29 @@
+# gpui_ce_web 0.3.0, patched for Quarter
+
+Upstream gpui_ce_web draws one top-level window into one canvas and refuses
+a second window or reopening a closed one. Quarter is a menu bar app whose
+windows (Task Picker, Review Time, Settings, task, email import) come and go,
+so the website's demo needs several at once. Every change is marked
+`QUARTER PATCH` in the source.
+
+- `platform.rs` `open_window`: any number of windows and every window kind
+  (anchored popups still fail). The first window takes the canvas graphics
+  started with; later ones get a new canvas and a surface from the same
+  `wgpu::Instance`, so all windows share one device.
+- `window.rs`: each window lives in a host `<div data-gpui-window>` holding
+  its canvas and IME mirror, absolutely positioned and sized to the window's
+  content, inside the page's `[data-gpui-windows]` element (or the body).
+  - Active status follows DOM focus inside the host (and page focus), so only
+    one window is active; changes are reported after the focus event, never
+    from inside a GPUI call such as `activate`, which would re-enter GPUI.
+  - `activate` focuses the window's IME mirror; `set_title` sets the host's
+    `data-title` (the page frames windows) instead of `document.title`;
+    `resize` and `set_visible` act on the host; dropping the window removes it.
+  - A `gpui-close` event on the host asks `should_close` and then closes the
+    window, like a native close button.
+- `events.rs`: focus listeners are `focusin`/`focusout` (plus window `blur`)
+  and only schedule the active-status refresh.
+
+The page must not transform a host or its ancestors: the IME mirror inside is
+`position: fixed`. To update, copy the new upstream release here, then reapply
+the changes above.

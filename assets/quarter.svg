@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none">
+  <defs>
+    <linearGradient id="quarter" x1="18" y1="18" x2="82" y2="82" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A5B4FC"/>
+      <stop offset="100%" stop-color="#635BFF"/>
+    </linearGradient>
+  </defs>
+  <path d="M82 50 A32 32 0 1 0 50 82" stroke="url(#quarter)" stroke-width="13" stroke-linecap="butt"/>
+  <path d="M52 52 L82 82" stroke="#7775FF" stroke-width="11" stroke-linecap="butt"/>
+</svg>
