@@ -89,9 +89,13 @@ QUARTER_SIGN_IDENTITY="$identity" QUARTER_SIGN_TIMESTAMP=1 QUARTER_UPDATE_REPO="
 app="dist/Quarter.app"
 
 codesign --verify --deep --strict "$app"
-codesign -dvv "$app" 2>&1 | grep -q '^Timestamp=' \
+# Capture first: with pipefail, `codesign | grep -q` fails when grep exits
+# early and codesign dies of SIGPIPE.
+details="$(codesign -dvv "$app" 2>&1)"
+grep -q '^Timestamp=' <<<"$details" \
   || die "the app's signature has no secure timestamp; notarization would reject it"
-codesign -d -r- "$app" 2>&1 | grep -q 'subject.OU' \
+requirement="$(codesign -d -r- "$app" 2>&1)"
+grep -q 'subject.OU' <<<"$requirement" \
   || die "the app's signature does not pin a team; updates would be refused"
 
 echo "==> notarizing (usually a few minutes)"

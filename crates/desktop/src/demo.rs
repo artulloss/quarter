@@ -19,13 +19,14 @@ pub fn enabled() -> bool {
 }
 
 /// One working day: (start, minutes, task slot, note). Starts are minutes
-/// after local midnight; slots index the user's tasks.
+/// after local midnight; slots index the user's tasks, or [`MEETING`].
 type Day = &'static [(i64, i64, usize, &'static str)];
 
 const DAYS: &[Day] = &[
     &[
         (9 * 60 + 5, 50, 0, "Kickoff call with the client"),
         (10 * 60, 95, 1, ""),
+        (11 * 60 + 45, 30, MEETING, "Internal team meeting"),
         (12 * 60 + 45, 120, 2, "Second pass after feedback"),
         (15 * 60, 40, 3, ""),
         (15 * 60 + 50, 70, 0, "Follow-up notes"),
@@ -60,6 +61,10 @@ const DAYS: &[Day] = &[
 /// How many of the user's tasks the week draws from.
 const SLOTS: usize = 10;
 
+/// The slot of an internal meeting: a task of the "Internal" client that is
+/// billable by default, so the reel can show marking it non-billable (B).
+const MEETING: usize = usize::MAX;
+
 /// Seeds an empty database with the mock catalog and about a week of
 /// recorded time: drafts for the last two working days and today, entries
 /// already submitted before that. Does nothing once anything was tracked.
@@ -78,6 +83,12 @@ fn try_seed(store: &mut Store) -> Result<(), Box<dyn std::error::Error>> {
     let mine: Vec<_> = tasks.into_iter().filter(|t| t.mine).collect();
     store.sync_my_tasks("mock", &mine)?;
     let catalog = store.load_catalog("mock")?;
+    let internal = |p: &str| projects.iter().any(|rp| rp.id == p && rp.client == "Internal");
+    let meeting = mine
+        .iter()
+        .find(|t| t.billable == Some(true) && internal(&t.project_id))
+        .and_then(|rt| catalog.tasks.iter().find(|t| t.client == "Internal" && t.name == rt.name))
+        .map(|t| t.id);
     // Spread the slots over different clients so the week looks varied.
     let mut slots: Vec<TaskId> = Vec::new();
     let mut clients: Vec<&str> = Vec::new();
@@ -104,11 +115,15 @@ fn try_seed(store: &mut Store) -> Result<(), Box<dyn std::error::Error>> {
         let mut ids = Vec::new();
         for &(start, minutes, slot, note) in day {
             let started = midnight + start * MINUTE;
-            let ended = started + minutes * MINUTE + (slot as Millis * 37_000) % MINUTE;
+            let jitter = (slot % SLOTS) as Millis * 37_000 % MINUTE;
+            let ended = started + minutes * MINUTE + jitter;
             if ended > now {
                 break;
             }
-            let task = slots[slot % slots.len()];
+            let task = match slot {
+                MEETING => meeting.unwrap_or(slots[0]),
+                _ => slots[slot % slots.len()],
+            };
             let label = |id: TaskId| {
                 catalog.task(id).map(|t| TaskLabel {
                     name: &t.name,
@@ -303,6 +318,17 @@ mod tests {
         seed(&mut store);
         assert_eq!(store.session_count().unwrap(), count);
         assert_eq!(store.load_state().unwrap(), Default::default());
+    }
+
+    #[test]
+    fn seeds_a_billable_internal_meeting() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed(&mut store);
+        let sessions = store.recent_sessions(1000).unwrap();
+        let meeting = sessions.iter().find(|s| s.note == "Internal team meeting").unwrap();
+        assert_eq!(meeting.client, "Internal");
+        // Billable by default, so the reel can mark it non-billable.
+        assert!(meeting.billable);
     }
 
     #[test]

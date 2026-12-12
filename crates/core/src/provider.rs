@@ -35,6 +35,9 @@ pub struct RemoteTask {
     pub name: String,
     /// Assigned to the signed-in user.
     pub mine: bool,
+    /// Whether time logged on it is billable by default (Teamwork: the task
+    /// list's setting, else the project's). `None` = unknown; billable.
+    pub billable: Option<bool>,
 }
 
 /// A time entry to be logged against a task.

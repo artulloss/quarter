@@ -68,7 +68,7 @@ pub enum LocalItem {
     Task(TaskId),
 }
 
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -208,6 +208,37 @@ ALTER TABLE sessions ADD COLUMN prev_remote_id TEXT;
 UPDATE sessions SET sent_start = COALESCE(submit_start, started_at)
 WHERE status = 'sent' AND sent_ms IS NOT NULL;
 "#;
+
+/// v10: billable or not. `tasks.billable` is the provider's default for time
+/// on the task (NULL = unknown); `sessions.billable` the choice made in
+/// review (NULL = the task's default, see [`BILLABLE`]); `sent_billable` what
+/// the provider has. Everything sent so far went out billable.
+const MIGRATE_V10: &str = r#"
+ALTER TABLE tasks    ADD COLUMN billable      INTEGER;
+ALTER TABLE sessions ADD COLUMN billable      INTEGER;
+ALTER TABLE sessions ADD COLUMN sent_billable INTEGER;
+UPDATE sessions SET billable = 1
+WHERE remote_id IS NOT NULL OR prev_remote_id IS NOT NULL
+   OR status NOT IN ('draft', 'queued', 'failed', 'discarded', 'superseded');
+UPDATE sessions SET sent_billable = 1 WHERE sent_ms IS NOT NULL;
+"#;
+
+/// Whether a session (the `sessions` row in scope) is billable: the choice
+/// made in review, else its task's default, else billable.
+const BILLABLE: &str = "COALESCE(sessions.billable,
+    (SELECT t.billable FROM tasks t WHERE t.id = sessions.task_id), 1)";
+
+/// A sent session's values match what the provider has. `ms`, `note` and
+/// `billable` are the SQL for the values to compare (current or new).
+fn in_sync(ms: &str, note: &str, billable: &str) -> String {
+    format!(
+        "(sent_ms IS NOT NULL
+          AND (sent_ms + 30000) / 60000 = ({ms} + 30000) / 60000
+          AND sent_note = {note}
+          AND COALESCE(sent_billable, 1) = {billable}
+          AND (sent_start IS NULL OR sent_start = COALESCE(submit_start, started_at)))"
+    )
+}
 
 /// Denormalised task labels stored with each session, so history stays readable
 /// even if the task later disappears from the provider.
@@ -389,6 +420,8 @@ pub struct SessionRecord {
     /// What will be submitted: the user's edit, else `rounded_ms`.
     pub billable_ms: Millis,
     pub edited: bool,
+    /// Logged as billable: the choice made in review, else the task's default.
+    pub billable: bool,
     pub note: String,
     pub status: SubmitStatus,
     pub error: Option<String>,
@@ -547,6 +580,9 @@ impl Store {
         if version < 9 {
             tx.execute_batch(MIGRATE_V9)?;
         }
+        if version < 10 {
+            tx.execute_batch(MIGRATE_V10)?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self { conn })
@@ -625,7 +661,7 @@ impl Store {
             "SELECT id, task_id, provider, task_name, project, client, started_at, ended_at,
                     actual_ms, rounded_ms, billable_ms, note, status, error, remote_id, end_reason,
                     COALESCE(submit_start, started_at), edit_id IS NOT NULL, sent_ms, sent_note,
-                    sent_start
+                    sent_start, {BILLABLE}
              FROM sessions {tail}"
         ))?;
         let rows = stmt.query_map(params, |r| {
@@ -645,6 +681,7 @@ impl Store {
                 rounded_ms,
                 billable_ms: billable.unwrap_or(rounded_ms),
                 edited: billable.is_some_and(|b| b != rounded_ms),
+                billable: r.get(21)?,
                 note: r.get(11)?,
                 status: SubmitStatus::parse(&r.get::<_, String>(12)?)
                     .unwrap_or(SubmitStatus::Draft),
@@ -802,8 +839,10 @@ impl Store {
             tx.prepare_cached(
                 "INSERT INTO sessions (task_id, task_name, project, client, started_at, ended_at,
                                        actual_ms, rounded_ms, billable_ms, note, end_reason,
-                                       provider, status, submit_start, edit_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'edited', ?11, ?12, ?13, ?14)",
+                                       provider, status, submit_start, edit_id, billable)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'edited', ?11, ?12, ?13, ?14,
+                         -- A piece of the same task keeps the billable choice.
+                         (SELECT billable FROM sessions WHERE id = ?15 AND task_id = ?1))",
             )?
             .execute(params![
                 e.task_id.0,
@@ -820,13 +859,16 @@ impl Store {
                 status,
                 submit_start,
                 edit,
+                source,
             ])?;
             if let Some(r) = heir[i] {
                 // Take over the remote entry and the record of what it holds.
                 let new_id = tx.last_insert_rowid();
                 tx.execute(
-                    "UPDATE sessions SET (remote_id, sent_at, sent_ms, sent_note, sent_start) =
-                         (SELECT prev_remote_id, sent_at, sent_ms, sent_note, sent_start
+                    "UPDATE sessions SET (remote_id, sent_at, sent_ms, sent_note, sent_start,
+                                          sent_billable) =
+                         (SELECT prev_remote_id, sent_at, sent_ms, sent_note, sent_start,
+                                 sent_billable
                           FROM sessions WHERE id = ?2)
                      WHERE id = ?1",
                     params![new_id, remote[r].0],
@@ -905,17 +947,14 @@ impl Store {
         release: bool,
     ) -> Result<bool> {
         let n = self.conn.execute(
-            "UPDATE sessions
+            &format!(
+                "UPDATE sessions
              SET status = CASE
                      WHEN status = 'failed' THEN 'draft'
                      WHEN status NOT IN ('sent', 'edited', 'resync', 'update_failed') THEN status
                      -- In sync with the provider: known remote values match, or
                      -- (unknown) a sent entry keeps its current values.
-                     WHEN (sent_ms IS NOT NULL
-                           AND (sent_ms + 30000) / 60000 = (?2 + 30000) / 60000
-                           AND sent_note = ?3
-                           AND (sent_start IS NULL
-                                OR sent_start = COALESCE(submit_start, started_at)))
+                     WHEN {}
                        OR (sent_ms IS NULL AND status = 'sent'
                            AND (COALESCE(billable_ms, rounded_ms) + 30000) / 60000
                                    = (?2 + 30000) / 60000
@@ -930,7 +969,37 @@ impl Store {
              WHERE id = ?1
                AND (status IN ('draft', 'queued', 'failed')
                     OR (status IN ('sent', 'edited', 'resync', 'update_failed') AND ?2 >= 30000))",
+                in_sync("?2", "?3", BILLABLE)
+            ),
             params![id, billable_ms.max(0), note.trim(), release],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Logs the session as billable or not. Same status rules as
+    /// [`Store::edit_session`]: a sent session is staged (`edited`), or
+    /// `resync` with `release`, unless this puts it back in sync.
+    pub fn set_billable(&mut self, id: i64, billable: bool, release: bool) -> Result<bool> {
+        let n = self.conn.execute(
+            &format!(
+                "UPDATE sessions
+             SET status = CASE
+                     WHEN status = 'failed' THEN 'draft'
+                     WHEN status NOT IN ('sent', 'edited', 'resync', 'update_failed') THEN status
+                     WHEN {}
+                       OR (sent_ms IS NULL AND status = 'sent' AND {BILLABLE} = ?2) THEN 'sent'
+                     WHEN status = 'resync' OR ?3 THEN 'resync'
+                     ELSE 'edited' END,
+                 next_attempt_at = CASE WHEN status IN ('sent', 'edited', 'resync', 'update_failed')
+                                        THEN NULL ELSE next_attempt_at END,
+                 billable = ?2,
+                 error = NULL
+             WHERE id = ?1
+               AND status IN ('draft', 'queued', 'failed', 'sent', 'edited', 'resync',
+                              'update_failed')",
+                in_sync("COALESCE(billable_ms, rounded_ms)", "note", "?2")
+            ),
+            params![id, billable, release],
         )?;
         Ok(n == 1)
     }
@@ -1010,22 +1079,19 @@ impl Store {
         self.transition_with(
             ids,
             release,
-            "UPDATE sessions
+            &format!(
+                "UPDATE sessions
              SET status = CASE
                      WHEN status = 'discarded' THEN 'draft'
-                     WHEN sent_ms IS NOT NULL
-                          AND (sent_ms + 30000) / 60000
-                              = (COALESCE(billable_ms, rounded_ms) + 30000) / 60000
-                          AND sent_note = note
-                          AND (sent_start IS NULL
-                               OR sent_start = COALESCE(submit_start, started_at))
-                          THEN 'sent'
+                     WHEN {} THEN 'sent'
                      WHEN ?2 THEN 'resync'
                      ELSE 'edited' END,
                  error = CASE WHEN status = 'discarded' THEN error END,
                  next_attempt_at = CASE WHEN status = 'discarded' THEN next_attempt_at END
              WHERE id = ?1
                AND status IN ('discarded', 'marked_delete', 'delete', 'delete_failed')",
+                in_sync("COALESCE(billable_ms, rounded_ms)", "note", BILLABLE)
+            ),
         )
     }
 
@@ -1038,7 +1104,8 @@ impl Store {
         let n = self.conn.execute(
             "UPDATE sessions
              SET billable_ms = CASE WHEN sent_ms = rounded_ms THEN NULL ELSE sent_ms END,
-                 note = sent_note, status = 'sent', error = NULL, next_attempt_at = NULL
+                 note = sent_note, billable = COALESCE(sent_billable, billable),
+                 status = 'sent', error = NULL, next_attempt_at = NULL
              WHERE id = ?1 AND sent_ms IS NOT NULL AND sent_note IS NOT NULL
                AND (sent_start IS NULL OR sent_start = COALESCE(submit_start, started_at))
                AND status IN ('edited', 'resync', 'update_failed', 'marked_delete', 'delete',
@@ -1085,7 +1152,8 @@ impl Store {
         self.conn
             .query_row(
                 "SELECT s.id, t.remote_id, p.remote_id, COALESCE(s.submit_start, s.started_at),
-                        COALESCE(s.billable_ms, s.rounded_ms), s.note, s.status, s.remote_id
+                        COALESCE(s.billable_ms, s.rounded_ms), s.note, s.status, s.remote_id,
+                        COALESCE(s.billable, t.billable, 1)
                  FROM sessions s
                  JOIN tasks t ON t.id = s.task_id AND t.provider = s.provider
                  JOIN projects p ON p.id = t.project_id
@@ -1114,7 +1182,7 @@ impl Store {
                             started_at: r.get(3)?,
                             minutes: (ms + 30_000) / 60_000,
                             description: r.get(5)?,
-                            billable: true,
+                            billable: r.get(8)?,
                         },
                         action,
                     })
@@ -1192,11 +1260,14 @@ impl Store {
 
     pub fn mark_sent(&mut self, id: i64, remote_id: &str, now: Millis) -> Result<()> {
         self.conn.execute(
-            "UPDATE sessions SET status = 'sent', remote_id = ?2, sent_at = ?3, error = NULL,
+            &format!(
+                "UPDATE sessions SET status = 'sent', remote_id = ?2, sent_at = ?3, error = NULL,
                                  next_attempt_at = NULL,
                                  sent_ms = COALESCE(billable_ms, rounded_ms), sent_note = note,
-                                 sent_start = COALESCE(submit_start, started_at)
-             WHERE id = ?1 AND status = 'sending'",
+                                 sent_start = COALESCE(submit_start, started_at),
+                                 billable = {BILLABLE}, sent_billable = {BILLABLE}
+             WHERE id = ?1 AND status = 'sending'"
+            ),
             params![id, remote_id, now],
         )?;
         Ok(())
@@ -1205,11 +1276,14 @@ impl Store {
     /// The remote entry now has the session's values.
     pub fn mark_updated(&mut self, id: i64, now: Millis) -> Result<()> {
         self.conn.execute(
-            "UPDATE sessions SET status = 'sent', sent_at = ?2, error = NULL,
+            &format!(
+                "UPDATE sessions SET status = 'sent', sent_at = ?2, error = NULL,
                                  next_attempt_at = NULL,
                                  sent_ms = COALESCE(billable_ms, rounded_ms), sent_note = note,
-                                 sent_start = COALESCE(submit_start, started_at)
-             WHERE id = ?1 AND status = 'updating'",
+                                 sent_start = COALESCE(submit_start, started_at),
+                                 billable = {BILLABLE}, sent_billable = {BILLABLE}
+             WHERE id = ?1 AND status = 'updating'"
+            ),
             params![id, now],
         )?;
         Ok(())
@@ -1221,6 +1295,7 @@ impl Store {
         self.conn.execute(
             "UPDATE sessions SET status = 'discarded', remote_id = NULL, sent_at = NULL,
                                  sent_ms = NULL, sent_note = NULL, sent_start = NULL,
+                                 sent_billable = NULL,
                                  error = NULL, next_attempt_at = NULL
              WHERE id = ?1 AND status = 'deleting'",
             [id],
@@ -1641,13 +1716,15 @@ fn project_row(tx: &Transaction<'_>, provider: &str, remote_id: &str) -> Result<
 /// are skipped.
 fn upsert_tasks(tx: &Transaction<'_>, provider: &str, tasks: &[RemoteTask]) -> Result<()> {
     let mut stmt = tx.prepare_cached(
-        "INSERT INTO tasks (provider, remote_id, project_id, name, mine, active) VALUES (?1, ?2, ?3, ?4, ?5, 1)
+        "INSERT INTO tasks (provider, remote_id, project_id, name, mine, active, billable)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)
          ON CONFLICT (provider, remote_id) DO UPDATE
-         SET project_id = excluded.project_id, name = excluded.name, mine = excluded.mine, active = 1",
+         SET project_id = excluded.project_id, name = excluded.name, mine = excluded.mine,
+             active = 1, billable = COALESCE(excluded.billable, billable)",
     )?;
     for t in tasks {
         if let Some(project) = project_row(tx, provider, &t.project_id)? {
-            stmt.execute(params![provider, t.id, project, t.name, t.mine])?;
+            stmt.execute(params![provider, t.id, project, t.name, t.mine, t.billable])?;
         }
     }
     Ok(())

@@ -3,9 +3,12 @@
 //!
 //! * `[` / `]` page to the previous / next week (the week start is a setting).
 //! * ↑/↓ select · ↵ edit billable time and description · D edit the
-//!   description · S submit · ⇧S submit everything waiting · U unqueue /
-//!   revert · ⌫ discard / restore · T the task's comments / complete it ·
-//!   esc close.
+//!   description · B billable / non-billable · S submit · ⇧S submit
+//!   everything waiting · U unqueue / revert · ⌫ discard / restore · T the
+//!   task's comments / complete it · esc close.
+//! * Whether an entry is billable starts as its task's default from the
+//!   provider (Teamwork: the task list's, else the project's). Non-billable
+//!   time shows struck through and is left out of the billable totals.
 //! * Changes to submitted entries are staged like drafts: an edit shows
 //!   "Edited" and ⌫ shows "Will delete" until S submits it (with auto-submit
 //!   on they go out at once, and deleting takes ⌫ twice). U takes back a
@@ -49,6 +52,7 @@ actions!(
         SelectPrev,
         Edit,
         Describe,
+        ToggleBillable,
         Submit,
         SubmitAll,
         Unqueue,
@@ -398,6 +402,27 @@ impl HistoryView {
         self.open_editor(true, window, cx);
     }
 
+    fn toggle_billable(&mut self, _: &ToggleBillable, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.selected_session(cx) else {
+            return;
+        };
+        if s.provider == LOCAL_PROVIDER {
+            self.notice = Some("This entry is saved locally.".into());
+        } else if !s.status.editable() {
+            self.notice = Some(match s.status {
+                SubmitStatus::Sending => "Being submitted right now".into(),
+                SubmitStatus::Updating => "Being updated right now".into(),
+                SubmitStatus::Deleting => "Being deleted right now".into(),
+                _ => "Restore it first (⌫)".into(),
+            });
+        } else if self.model.update(cx, |m, cx| m.set_billable(s.id, !s.billable, cx)) {
+            self.notice = Some(if s.billable { "Non-billable".into() } else { "Billable".into() });
+        } else {
+            self.notice = Some("This entry can't be changed right now".into());
+        }
+        cx.notify();
+    }
+
     fn open_editor(&mut self, focus_note: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = self.selected_session(cx) else {
             return;
@@ -448,8 +473,7 @@ impl HistoryView {
         };
         let raw = edit.duration.read(cx).text().to_string();
         let Some(ms) = format::parse_duration(&raw) else {
-            edit.error =
-                Some(format!("“{}” is not a duration. Try 1:15, 75m or 1.5h", raw.trim()));
+            edit.error = Some(format!("“{}” is not a duration. Try 1:15, 75m or 1.5h", raw.trim()));
             cx.notify();
             return;
         };
@@ -458,8 +482,7 @@ impl HistoryView {
         let remote = self.sessions(cx).iter().any(|s| s.id == id && s.status.remote());
         if remote && ms < 30_000 {
             if let Some(edit) = &mut self.editing {
-                edit.error =
-                    Some("Already submitted. To remove it, discard it (⌫) instead".into());
+                edit.error = Some("Already submitted. To remove it, discard it (⌫) instead".into());
             }
             cx.notify();
             return;
@@ -1526,6 +1549,7 @@ struct Row {
     start: String,
     actual: String,
     billable: String,
+    non_billable: bool,
     edited: bool,
     status: SubmitStatus,
     waiting: bool,
@@ -1581,7 +1605,9 @@ impl Render for HistoryView {
             .map(|s| {
                 if !s.status.gone() {
                     total_actual += s.actual_ms;
-                    total_billable += s.billable_ms;
+                    if s.billable {
+                        total_billable += s.billable_ms;
+                    }
                 }
                 if s.provider != LOCAL_PROVIDER && s.status.to_submit() && s.billable_ms > 0 {
                     drafts += 1;
@@ -1599,6 +1625,7 @@ impl Render for HistoryView {
                     start: when(s.submit_start),
                     actual: format::human(s.actual_ms),
                     billable: format::human(s.billable_ms),
+                    non_billable: !s.billable,
                     edited: s.edited,
                     status: s.status,
                     waiting: s.error.is_some(),
@@ -1807,6 +1834,10 @@ impl Render for HistoryView {
                                         .when(r.edited && !discarded, |d| {
                                             d.text_color(theme.accent)
                                         })
+                                        // Logged, but not billed.
+                                        .when(r.non_billable, |d| {
+                                            d.text_color(theme.faint).line_through()
+                                        })
                                         .child(r.billable.clone()),
                                     Col::Status => cell(c)
                                         .text_size(px(12.))
@@ -1975,6 +2006,7 @@ impl Render for HistoryView {
                     .on_action(cx.listener(Self::select_prev))
                     .on_action(cx.listener(Self::edit))
                     .on_action(cx.listener(Self::describe))
+                    .on_action(cx.listener(Self::toggle_billable))
                     .on_action(cx.listener(Self::submit))
                     .on_action(cx.listener(Self::submit_all))
                     .on_action(cx.listener(Self::unqueue))
@@ -2060,7 +2092,7 @@ fn time_logs_csv(sessions: &[SessionRecord]) -> (String, usize) {
     }
 
     let mut csv = String::from(
-        "date,start_local,source,project,task,notes,actual_minutes,billable_minutes\r\n",
+        "date,start_local,source,project,task,notes,actual_minutes,billable_minutes,billable\r\n",
     );
     let mut count = 0;
     for session in sessions.iter().rev().filter(|s| !s.status.gone()) {
@@ -2073,9 +2105,10 @@ fn time_logs_csv(sessions: &[SessionRecord]) -> (String, usize) {
         field(&mut csv, &session.note);
         let _ = write!(
             csv,
-            "{:.6},{:.6}\r\n",
+            "{:.6},{:.6},{}\r\n",
             session.actual_ms as f64 / 60_000.0,
-            session.billable_ms as f64 / 60_000.0
+            session.billable_ms as f64 / 60_000.0,
+            if session.billable { "yes" } else { "no" }
         );
         count += 1;
     }

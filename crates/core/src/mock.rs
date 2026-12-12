@@ -132,6 +132,8 @@ pub fn mock_remote(count: usize) -> (Vec<RemoteProject>, Vec<RemoteTask>) {
                 project_id: project.id.clone(),
                 name: format!("{verb} {noun}"),
                 mine: i % 3 == 0,
+                // Some internal work, so non-billable shows up in the demo.
+                billable: Some(i % 7 != 3),
             }
         })
         .collect();
@@ -297,6 +299,7 @@ impl Provider for MockProvider {
             project_id: project_id.into(),
             name: name.into(),
             mine: true,
+            billable: None,
         };
         state.created.push(task.clone());
         Ok(task)

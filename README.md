@@ -10,7 +10,7 @@ Native and fast: built in Rust with [GPUI](https://www.gpui.rs). It opens in
 under 40 ms, responds to keystrokes in under 7 ms and idles at 14 MB.
 
 [**Download**](https://github.com/artulloss/quarter/releases/latest) ·
-[Try the web demo](https://quarter-1ix.pages.dev)
+[Try the web demo](https://quarter.artulloss.dev)
 
 ![Quarter: start a timer from the keyboard, then review and submit the day](assets/demo.gif)
 

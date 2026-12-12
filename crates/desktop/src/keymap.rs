@@ -264,6 +264,16 @@ pub static ENTRIES: &[Entry] = &[
     entry!("review.edit", Review, "Edit", hi::TABLE_CONTEXT, ["enter"], ["e"], true, hi::Edit),
     entry!("review.describe", Review, "Describe", hi::TABLE_CONTEXT, [], ["d"], true, hi::Describe),
     entry!(
+        "review.billable",
+        Review,
+        "Billable / non-billable",
+        hi::TABLE_CONTEXT,
+        [],
+        ["b"],
+        true,
+        hi::ToggleBillable
+    ),
+    entry!(
         "review.submit",
         Review,
         "Submit selected",
@@ -1166,7 +1176,7 @@ mod tests {
 
     #[test]
     fn binding_count_matches_old_bind_keys() {
-        assert_eq!(bindings(&Overrides::default()).len(), 102);
+        assert_eq!(bindings(&Overrides::default()).len(), 103);
     }
 
     #[test]

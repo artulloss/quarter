@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/core", "crates/storage", "crates/platform", "crates/teamwork", "crates/updater", "crates/ai", "crates/desktop"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -26,6 +26,8 @@ gpui_platform = { package = "gpui_ce_platform", version = "0.3.0", default-featu
 gpui_ce_web = { path = "vendor/gpui_ce_web" }
 # One-line fix for blurred windows crashing debug builds (see vendor/gpui_ce_macos/QUARTER_PATCHES.md).
 gpui_ce_macos = { path = "vendor/gpui_ce_macos" }
+# Fixes a future-incompat error in an unmaintained crate (see vendor/block/QUARTER_PATCHES.md).
+block = { path = "vendor/block" }
 
 [profile.release]
 opt-level = 3

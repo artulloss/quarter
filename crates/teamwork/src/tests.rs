@@ -111,10 +111,35 @@ fn parses_tasks_resolving_project_through_tasklist() {
             id: "555".into(),
             project_id: "10".into(),
             name: "Design hero".into(),
-            mine: true
+            mine: true,
+            billable: None,
         }
     );
     assert_eq!(t[1].project_id, "", "unknown list → no project; storage skips it");
+}
+
+#[test]
+fn task_billable_default_prefers_the_task_list() {
+    let body = json!({
+        "tasks": [
+            {"id": 1, "name": "List says no", "tasklistId": 90},
+            {"id": 2, "name": "Project says no", "tasklistId": 91},
+            {"id": 3, "name": "Nothing known", "tasklistId": 92}
+        ],
+        "included": {
+            "tasklists": {
+                "90": {"id": 90, "projectId": 10, "isBillable": false},
+                "91": {"id": 91, "projectId": 11, "isBillable": null},
+                "92": {"id": 92, "projectId": 12}
+            },
+            "projects": {
+                "10": {"id": 10, "isBillable": true},
+                "11": {"id": 11, "isBillable": false}
+            }
+        }
+    });
+    let b: Vec<_> = parse_tasks(&body, false).into_iter().map(|t| t.billable).collect();
+    assert_eq!(b, [Some(false), Some(false), None]);
 }
 
 #[test]

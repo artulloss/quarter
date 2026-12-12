@@ -29,3 +29,11 @@ key enter
 wait 1000
 key s
 wait 900
+
+# Internal meetings aren't billed: B marks one non-billable, then submit it.
+key down
+wait 700
+key b
+wait 1400
+key s
+wait 1200

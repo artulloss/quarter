@@ -39,7 +39,7 @@ pub fn group_by_day(sessions: &[SessionRecord], day_of: impl Fn(Millis) -> Milli
         items.push(Item::Header(DayHeader {
             day,
             actual_ms: counted.clone().map(|s| s.actual_ms).sum(),
-            billable_ms: counted.map(|s| s.billable_ms).sum(),
+            billable_ms: counted.filter(|s| s.billable).map(|s| s.billable_ms).sum(),
             drafts: group.iter().filter(|s| s.status.to_submit() && s.billable_ms > 0).count(),
             mergeable: runs(group).into_iter().filter(|r| r.len() >= 2).map(|r| r.len()).sum(),
         }));
@@ -131,6 +131,7 @@ mod tests {
             rounded_ms: 15 * MIN,
             billable_ms: 15 * MIN,
             edited: false,
+            billable: true,
             note: String::new(),
             status,
             error: None,

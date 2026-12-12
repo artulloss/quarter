@@ -219,8 +219,9 @@ impl AppModel {
                 .filter(|&ss| ss != e.started_at)
                 .map(|ss| format!(" (listed as {})", t(ss)))
                 .unwrap_or_default();
+            let non_billable = self.sessions.iter().any(|x| x.id == e.id && !x.billable);
             s.push_str(&format!(
-                "- entry {}: {}–{}{} ({} min) task_id={} \"{}\" [{}] billable {} min{}{}{}\n",
+                "- entry {}: {}–{}{} ({} min) task_id={} \"{}\" [{}] billable {} min{}{}{}{}\n",
                 e.id,
                 t(e.started_at),
                 t(e.ended_at),
@@ -231,6 +232,7 @@ impl AppModel {
                 project,
                 e.billable_ms / MINUTE,
                 if e.edited { " (set by hand)" } else { "" },
+                if non_billable { " NON-BILLABLE" } else { "" },
                 if e.note.is_empty() { String::new() } else { format!(" note: \"{}\"", e.note) },
                 if e.locked { " LOCKED (being submitted)" } else { "" },
             ));

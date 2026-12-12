@@ -208,9 +208,11 @@ impl TeamworkProvider {
 
     fn tasks(&self, path: &str, filter: &str, mine: bool) -> ProviderResult<Vec<RemoteTask>> {
         let mut out = Vec::new();
+        // Task lists come whole: their billable default (`isBillable`) is not
+        // in the sparse fieldset. The project's is the fallback.
         let query = format!(
-            "{path}?{filter}includeCompletedTasks=false&include=tasklists\
-             &fields[tasks]=id,name,tasklistId&fields[tasklists]=id,projectId"
+            "{path}?{filter}includeCompletedTasks=false&include=tasklists,projects\
+             &fields[tasks]=id,name,tasklistId&fields[projects]=id,isBillable"
         );
         self.paged(&query, |body| out.extend(parse_tasks(body, mine)))?;
         Ok(out)
@@ -318,7 +320,13 @@ impl Provider for TeamworkProvider {
         let id = id_string(resp.pointer("/task/id"))
             .or_else(|| id_string(resp.pointer("/affected/taskIds/0")))
             .ok_or_else(|| ProviderError::Server("task created but no id returned".into()))?;
-        Ok(RemoteTask { id, project_id: project_id.into(), name: name.into(), mine: true })
+        Ok(RemoteTask {
+            id,
+            project_id: project_id.into(),
+            name: name.into(),
+            mine: true,
+            billable: None,
+        })
     }
 
     fn log_time(&self, entry: &TimeEntry) -> ProviderResult<String> {
@@ -424,6 +432,7 @@ impl Provider for TeamworkProvider {
             project_id: task.project_id.clone(),
             name: task.name.clone(),
             mine: true,
+            billable: None,
         })
     }
 }
@@ -523,27 +532,35 @@ fn parse_projects(body: &Value) -> Vec<RemoteProject> {
 }
 
 fn parse_tasks(body: &Value, mine: bool) -> Vec<RemoteTask> {
-    let lists = body.pointer("/included/tasklists");
     let Some(tasks) = body.get("tasks").and_then(Value::as_array) else {
         return Vec::new();
     };
     tasks
         .iter()
         .filter_map(|t| {
-            let list = id_string(t.get("tasklistId"))
+            let list_id = id_string(t.get("tasklistId"))
                 .or_else(|| id_string(t.pointer("/tasklist/id")))
                 .unwrap_or_default();
-            let project_id = lists
-                .and_then(|l| l.get(&list))
+            let list = included(body, "tasklists", &list_id);
+            let project_id = list
                 .and_then(|l| {
                     id_string(l.get("projectId")).or_else(|| id_string(l.pointer("/project/id")))
                 })
                 .unwrap_or_default();
+            // The task list's default overrides the project's; a list set to
+            // "use project setting" has none.
+            let billable =
+                list.and_then(|l| l.get("isBillable")).and_then(Value::as_bool).or_else(|| {
+                    included(body, "projects", &project_id)
+                        .and_then(|p| p.get("isBillable"))
+                        .and_then(Value::as_bool)
+                });
             Some(RemoteTask {
                 id: id_string(t.get("id"))?,
                 project_id,
                 name: str_of(t, "name").to_string(),
                 mine,
+                billable,
             })
         })
         .collect()

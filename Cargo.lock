@@ -694,8 +694,6 @@ dependencies = [
 [[package]]
 name = "block"
 version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d8c1fef690941d3e7788d328517591fecc684c084084702d6ff1641e993699a"
 
 [[package]]
 name = "block-buffer"
@@ -5201,7 +5199,7 @@ dependencies = [
 
 [[package]]
 name = "quarter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -5229,7 +5227,7 @@ dependencies = [
 
 [[package]]
 name = "quarter-ai"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "js-sys",
  "ring",
@@ -5242,7 +5240,7 @@ dependencies = [
 
 [[package]]
 name = "quarter-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nucleo-matcher",
  "serde_json",
@@ -5251,7 +5249,7 @@ dependencies = [
 
 [[package]]
 name = "quarter-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "block2 0.6.2",
  "global-hotkey",
@@ -5270,7 +5268,7 @@ dependencies = [
 
 [[package]]
 name = "quarter-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "quarter-core",
  "rusqlite",
@@ -5279,7 +5277,7 @@ dependencies = [
 
 [[package]]
 name = "quarter-teamwork"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "quarter-core",
  "serde_json",
@@ -5288,7 +5286,7 @@ dependencies = [
 
 [[package]]
 name = "quarter-updater"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "ureq",

@@ -471,7 +471,9 @@ impl AppModel {
         cx: &mut Context<Self>,
     ) -> Result<ProjectId, String> {
         if !self.can_create_local_project() {
-            return Err("Switch the provider to Local in Settings to create a local project.".into());
+            return Err(
+                "Switch the provider to Local in Settings to create a local project.".into()
+            );
         }
         let id = self.store.create_local_project(name).map_err(|e| e.to_string())?;
         self.reload_catalog();
@@ -516,6 +518,19 @@ impl AppModel {
     ) -> bool {
         let release = self.settings.auto_submit;
         let ok = self.store.edit_session(id, billable_ms, note, release).unwrap_or(false);
+        self.reload_sessions();
+        if ok {
+            self.pump_outbox(cx);
+        }
+        cx.notify();
+        ok
+    }
+
+    /// Logs a session as billable or not. Same rules as
+    /// [`AppModel::edit_session`].
+    pub fn set_billable(&mut self, id: i64, billable: bool, cx: &mut Context<Self>) -> bool {
+        let release = self.settings.auto_submit;
+        let ok = self.store.set_billable(id, billable, release).unwrap_or(false);
         self.reload_sessions();
         if ok {
             self.pump_outbox(cx);

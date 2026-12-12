@@ -24,7 +24,13 @@ fn rp(id: &str, name: &str, client: &str) -> RemoteProject {
 }
 
 fn rt(id: &str, project: &str, name: &str, mine: bool) -> RemoteTask {
-    RemoteTask { id: id.into(), project_id: project.into(), name: name.into(), mine }
+    RemoteTask {
+        id: id.into(),
+        project_id: project.into(),
+        name: name.into(),
+        mine,
+        billable: None,
+    }
 }
 
 /// Store with projects p1 "Website" (t1 mine, t2 not) and p2 "Empty" (no
@@ -566,6 +572,9 @@ fn migration_backfills_remote_values_only_for_entries_in_sync() {
                  ALTER TABLE sessions DROP COLUMN sent_note;
                  ALTER TABLE sessions DROP COLUMN sent_start;
                  ALTER TABLE sessions DROP COLUMN prev_remote_id;
+                 ALTER TABLE sessions DROP COLUMN billable;
+                 ALTER TABLE sessions DROP COLUMN sent_billable;
+                 ALTER TABLE tasks DROP COLUMN billable;
                  PRAGMA user_version = 6;",
             )
             .unwrap();
@@ -575,6 +584,8 @@ fn migration_backfills_remote_values_only_for_entries_in_sync() {
     assert_eq!(record_of(&store, pending).remote_values, None, "unknown");
     assert!(!store.revert(pending).unwrap(), "can't revert to unknown values");
     assert_eq!(status(&store, pending), SubmitStatus::Resync);
+    assert!(record_of(&store, in_sync).billable, "sent so far: billable");
+    assert!(record_of(&store, pending).billable);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
@@ -1252,4 +1263,76 @@ fn standalone_catalog_is_separate_and_keeps_time_out_of_the_outbox() {
     assert_eq!(find(named_entry).project, "Internal");
     assert_eq!(find(named_entry).task_name, "Admin");
     assert_eq!(find(remote_entry).status, SubmitStatus::Queued);
+}
+
+// ---- Billable -------------------------------------------------------------------
+
+fn submitted_billable(store: &Store) -> bool {
+    store.next_submission("mock", T0).unwrap().unwrap().entry.billable
+}
+
+#[test]
+fn billable_follows_the_task_default_until_set_in_review() {
+    let (mut store, t1, _) = seeded();
+    let id = record(&mut store, t1, 30, DRAFTS);
+    assert!(record_of(&store, id).billable, "unknown default: billable");
+
+    let mut task = rt("t1", "p1", "Design hero", true);
+    task.billable = Some(false);
+    store.sync_my_tasks("mock", &[task]).unwrap();
+    assert!(!record_of(&store, id).billable, "drafts follow the task's default");
+    store.sync_my_tasks("mock", &[rt("t1", "p1", "Design hero", true)]).unwrap();
+    assert!(!record_of(&store, id).billable, "an unknown default keeps the known one");
+
+    assert!(store.set_billable(id, true, false).unwrap());
+    assert!(record_of(&store, id).billable);
+    store.queue(&[id]).unwrap();
+    assert!(submitted_billable(&store), "the review choice is sent");
+}
+
+#[test]
+fn changing_billable_on_a_sent_entry_is_an_update() {
+    let (mut store, t1, _) = seeded();
+    let id = sent(&mut store, t1, 30);
+    assert!(store.set_billable(id, false, false).unwrap());
+    assert_eq!(status(&store, id), SubmitStatus::Edited, "staged");
+    assert!(store.set_billable(id, true, false).unwrap());
+    assert_eq!(status(&store, id), SubmitStatus::Sent, "back in sync");
+
+    store.set_billable(id, false, true).unwrap();
+    assert_eq!(status(&store, id), SubmitStatus::Resync);
+    assert!(!submitted_billable(&store));
+    store.mark_sending(id).unwrap();
+    store.mark_updated(id, T0).unwrap();
+
+    // The task default changing later doesn't touch what was sent.
+    let mut task = rt("t1", "p1", "Design hero", true);
+    task.billable = Some(true);
+    store.sync_my_tasks("mock", &[task]).unwrap();
+    assert!(!record_of(&store, id).billable);
+    store.edit_session(id, 30 * MINUTE, "", false).unwrap();
+    assert_eq!(status(&store, id), SubmitStatus::Sent, "still in sync");
+
+    store.set_billable(id, true, false).unwrap();
+    assert!(store.revert(id).unwrap());
+    assert!(!record_of(&store, id).billable, "revert restores what the provider has");
+}
+
+#[test]
+fn a_sent_entry_pins_the_default_it_went_out_with() {
+    let (mut store, t1, _) = seeded();
+    let mut task = rt("t1", "p1", "Design hero", true);
+    task.billable = Some(false);
+    store.sync_my_tasks("mock", &[task]).unwrap();
+    let id = record(&mut store, t1, 30, DRAFTS);
+    store.queue(&[id]).unwrap();
+    assert!(!submitted_billable(&store));
+    store.mark_sending(id).unwrap();
+    store.mark_sent(id, "r1", T0).unwrap();
+
+    store.sync_my_tasks("mock", &[rt("t1", "p1", "Design hero", true)]).unwrap();
+    let mut task = rt("t1", "p1", "Design hero", true);
+    task.billable = Some(true);
+    store.sync_my_tasks("mock", &[task]).unwrap();
+    assert!(!record_of(&store, id).billable, "pinned when sent");
 }
