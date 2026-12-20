@@ -15,6 +15,8 @@ const NO_GLOBAL_HOTKEY: &str = "global shortcuts are not available on this platf
 
 pub fn hide_from_dock() {}
 
+pub fn show_in_dock() {}
+
 /// Same surface as the macOS integration; every OS hook is a no-op.
 pub struct Integration {
     pub hotkey_error: Option<String>,

@@ -109,6 +109,8 @@ pub struct Context<'a> {
     pub day_start: Millis,
     /// A running session (task, start) — its time cannot be edited.
     pub running: Option<(TaskId, Millis)>,
+    /// Write times in error messages as `2:05 PM` rather than `14:05`.
+    pub twelve_hour: bool,
     /// Resolves [`TaskRef`]s; `None` = no such task.
     pub resolve: &'a dyn Fn(&TaskRef) -> Option<TaskId>,
 }
@@ -244,7 +246,7 @@ pub fn plan(ctx: &Context<'_>, ops: &[Op]) -> Result<Plan, Vec<String>> {
 }
 
 fn apply(ctx: &Context<'_>, pieces: &mut Vec<Piece>, op: &Op) -> Result<(), String> {
-    let hm = |t: Millis| clock(t - ctx.day_start);
+    let hm = |t: Millis| crate::format::time_of_day(t - ctx.day_start, ctx.twelve_hour);
     let check_range = |start: Millis, end: Millis| -> Result<(), String> {
         if end <= start {
             return Err(format!("{}–{} is not a valid range", hm(start), hm(end)));
@@ -814,7 +816,13 @@ mod tests {
     }
 
     fn run(entries: &[Entry], ops: &[Op]) -> Result<Plan, Vec<String>> {
-        let ctx = Context { entries, day_start: DAY, running: None, resolve: &resolve };
+        let ctx = Context {
+            entries,
+            day_start: DAY,
+            running: None,
+            twelve_hour: false,
+            resolve: &resolve,
+        };
         plan(&ctx, ops)
     }
 
@@ -933,6 +941,7 @@ mod tests {
             entries: &es,
             day_start: DAY,
             running: Some((A, at(10, 0))),
+            twelve_hour: false,
             resolve: &resolve,
         };
         let add = Op::Add {

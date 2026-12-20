@@ -2,3 +2,6 @@ target/
 .DS_Store
 /dist/
 /bench-results/raw/
+.wrangler/
+/quarter.db*
+/quarter.lock

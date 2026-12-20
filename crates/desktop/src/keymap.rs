@@ -229,6 +229,26 @@ pub static ENTRIES: &[Entry] = &[
         false,
         pa::ImportEmail
     ),
+    entry!(
+        "palette.pin_context",
+        Palette,
+        "Pin context to selection",
+        pa::CONTEXT,
+        [],
+        ["cmd-p"],
+        false,
+        pa::PinContext
+    ),
+    entry!(
+        "palette.not_this",
+        Palette,
+        "Not this suggestion",
+        pa::CONTEXT,
+        [],
+        ["cmd-shift-backspace"],
+        false,
+        pa::NotThis
+    ),
     // Review
     entry!("review.close", Review, "Close", hi::CONTEXT, [], ["cmd-w"], false, hi::CloseHistory),
     entry!(
@@ -326,6 +346,26 @@ pub static ENTRIES: &[Entry] = &[
         hi::OpenTask
     ),
     entry!("review.merge", Review, "Merge", hi::TABLE_CONTEXT, [], ["m"], true, hi::Merge),
+    entry!(
+        "review.accept_suggestion",
+        Review,
+        "Add suggested time",
+        hi::TABLE_CONTEXT,
+        [],
+        ["a"],
+        true,
+        hi::AcceptSuggestion
+    ),
+    entry!(
+        "review.dismiss_suggestion",
+        Review,
+        "Dismiss suggestion",
+        hi::TABLE_CONTEXT,
+        [],
+        ["n"],
+        true,
+        hi::DismissSuggestion
+    ),
     entry!(
         "review.prev_week",
         Review,
@@ -571,12 +611,22 @@ pub static ENTRIES: &[Entry] = &[
         se::ShowEmail
     ),
     entry!(
+        "settings.tab_context",
+        Settings,
+        "Context tab",
+        se::CONTEXT,
+        [],
+        ["cmd-5"],
+        false,
+        se::ShowContext
+    ),
+    entry!(
         "settings.tab_shortcuts",
         Settings,
         "Shortcuts tab",
         se::CONTEXT,
         [],
-        ["cmd-5"],
+        ["cmd-6"],
         false,
         se::ShowShortcuts
     ),
@@ -1176,7 +1226,9 @@ mod tests {
 
     #[test]
     fn binding_count_matches_old_bind_keys() {
-        assert_eq!(bindings(&Overrides::default()).len(), 103);
+        // 103 before context awareness added pin, not-this, the Context tab
+        // and the two Review Time suggestion keys.
+        assert_eq!(bindings(&Overrides::default()).len(), 108);
     }
 
     #[test]

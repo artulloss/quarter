@@ -77,6 +77,17 @@ Your data lives on your Mac in
 Teamwork, GitHub (update checks, which you can turn off) and, if you turn it
 on, the AI provider you chose.
 
+**Context awareness** (Settings › Context) is off until you turn it on. It
+notes the app in front, the site of the browser's active tab (Safari and
+Chromium browsers) and the folder name open in your editor or terminal, so the
+picker can put the tasks you are working on first (Smart ordering) and Review
+Time can point out untracked time. It reads no page contents, keystrokes, clipboard or screen, skips
+private windows and anything you exclude, never leaves your Mac and never
+starts or stops a timer. Pause it from the picker (`>`), and forget or pin
+what it learned in Settings. Project learning also uses tracked activity while
+the timeline is enabled. Forget ignores earlier activity for learning while
+keeping it for Review Time.
+
 ## Building from source
 
 ```sh

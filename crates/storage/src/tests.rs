@@ -568,7 +568,25 @@ fn migration_backfills_remote_values_only_for_entries_in_sync() {
         store
             .conn
             .execute_batch(
-                "ALTER TABLE sessions DROP COLUMN sent_ms;
+                "DROP TRIGGER IF EXISTS context_revision_sessions_INSERT;
+DROP TRIGGER IF EXISTS context_revision_sessions_UPDATE;
+DROP TRIGGER IF EXISTS context_revision_sessions_DELETE;
+DROP TRIGGER IF EXISTS context_revision_active_timer_INSERT;
+DROP TRIGGER IF EXISTS context_revision_active_timer_UPDATE;
+DROP TRIGGER IF EXISTS context_revision_active_timer_DELETE;
+DROP TRIGGER IF EXISTS context_revision_context_forget_INSERT;
+DROP TRIGGER IF EXISTS context_revision_context_forget_UPDATE;
+DROP TRIGGER IF EXISTS context_revision_context_forget_DELETE;
+DROP TRIGGER IF EXISTS context_revision_context_exclusions_INSERT;
+DROP TRIGGER IF EXISTS context_revision_context_exclusions_UPDATE;
+DROP TRIGGER IF EXISTS context_revision_context_exclusions_DELETE;
+DROP TRIGGER IF EXISTS context_revision_settings_INSERT;
+DROP TRIGGER IF EXISTS context_revision_settings_UPDATE;
+DROP TRIGGER IF EXISTS context_revision_settings_DELETE;
+DROP TABLE context_forget; DROP TABLE context_revision; DROP TABLE context_associations;
+                 DROP TABLE activity_intervals;
+                 DROP TABLE context_exclusions;
+                 ALTER TABLE sessions DROP COLUMN sent_ms;
                  ALTER TABLE sessions DROP COLUMN sent_note;
                  ALTER TABLE sessions DROP COLUMN sent_start;
                  ALTER TABLE sessions DROP COLUMN prev_remote_id;
@@ -1335,4 +1353,586 @@ fn a_sent_entry_pins_the_default_it_went_out_with() {
     task.billable = Some(true);
     store.sync_my_tasks("mock", &[task]).unwrap();
     assert!(!record_of(&store, id).billable, "pinned when sent");
+}
+
+// ---- Context awareness ------------------------------------------------------
+
+mod context_awareness {
+    use super::*;
+    use quarter_core::context::{
+        ActivityState, Context, ContextKey, ContextKind, Feedback, Interval, Target,
+    };
+
+    fn host(v: &str) -> ContextKey {
+        ContextKey::new(ContextKind::Host, v)
+    }
+
+    fn iv(start: Millis, end: Millis, keys: Vec<ContextKey>, target: Option<Target>) -> Interval {
+        Interval {
+            start,
+            end,
+            state: ActivityState::Active,
+            context: Context {
+                app: "com.google.Chrome".into(),
+                app_name: "Chrome".into(),
+                label: keys.first().map(|k| k.value.clone()).unwrap_or_default(),
+                keys,
+            },
+            suggestion: target,
+            confidence: if target.is_some() { 0.6 } else { 0.0 },
+            source: Default::default(),
+        }
+    }
+
+    #[test]
+    fn guess_source_round_trips_and_old_rows_are_exact() {
+        use quarter_core::context::GuessSource;
+        let path = temp_db("guess-source");
+        let target = Some(Target::Project(ProjectId(1)));
+        let carried = Interval {
+            source: GuessSource::Carry,
+            ..iv(T0, T0 + MINUTE, vec![host("other.example")], target)
+        };
+        let source =
+            |store: &Store| store.intervals_between("mock", T0, T0 + MINUTE).unwrap()[0].source;
+        {
+            let mut store = Store::open(&path).unwrap();
+            store.save_interval("mock", &carried).unwrap();
+            assert_eq!(source(&store), GuessSource::Carry);
+            // Recognized after all: the checkpoint replaces the source too.
+            let exact = Interval { source: GuessSource::Exact, ..carried.clone() };
+            store.save_interval("mock", &exact).unwrap();
+            assert_eq!(source(&store), GuessSource::Exact);
+            store
+                .conn
+                .execute_batch(
+                    "ALTER TABLE activity_intervals DROP COLUMN guess_source;
+                     PRAGMA user_version = 12;",
+                )
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(source(&store), GuessSource::Exact);
+        let version: i32 =
+            store.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(version, 13);
+    }
+
+    #[test]
+    fn migration_creates_empty_tables() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.all_context_associations("mock").unwrap().is_empty());
+        assert_eq!(store.activity_count().unwrap(), 0);
+        assert!(store.context_exclusions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn confirmations_create_and_observations_only_reinforce() {
+        let (mut store, t1, p1) = seeded();
+        let keys = [host("wsp.local")];
+        // Observing alone never creates an association.
+        store.context_feedback("mock", &keys, Target::Project(p1), Feedback::Observed, T0).unwrap();
+        assert!(store.context_associations("mock", &keys).unwrap().is_empty());
+        store.context_feedback("mock", &keys, Target::Task(t1), Feedback::Confirmed, T0).unwrap();
+        store
+            .context_feedback("mock", &keys, Target::Task(t1), Feedback::Confirmed, T0 + 1)
+            .unwrap();
+        store
+            .context_feedback("mock", &keys, Target::Task(t1), Feedback::Observed, T0 + 2)
+            .unwrap();
+        store
+            .context_feedback("mock", &keys, Target::Task(t1), Feedback::Rejected, T0 + 3)
+            .unwrap();
+        let a = &store.context_associations("mock", &keys).unwrap()[0];
+        assert_eq!((a.positive, a.observations, a.negative), (2, 1, 1));
+        assert_eq!(a.last_confirmed, Some(T0 + 1));
+        assert_eq!(a.last_seen, T0 + 3);
+        // Scoped by provider.
+        assert!(store.context_associations("teamwork", &keys).unwrap().is_empty());
+    }
+
+    #[test]
+    fn several_targets_per_context_and_pins() {
+        let (mut store, t1, p1) = seeded();
+        let k = host("wsp.local");
+        store
+            .context_feedback(
+                "mock",
+                std::slice::from_ref(&k),
+                Target::Task(t1),
+                Feedback::Confirmed,
+                T0,
+            )
+            .unwrap();
+        store.pin_context("mock", &k, Target::Project(p1), T0 + 5).unwrap();
+        let rows = store.all_context_associations("mock").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].association.pinned, "pinned first");
+        assert_eq!(rows[0].association.target, Target::Project(p1));
+        assert!(store.set_association_pinned(rows[0].id, false, T0 + 6).unwrap());
+        assert!(store.forget_association(rows[1].id).unwrap());
+        assert_eq!(store.all_context_associations("mock").unwrap().len(), 1);
+        assert_eq!(store.forget_context("mock", &k).unwrap(), 1);
+        assert!(store.all_context_associations("mock").unwrap().is_empty());
+    }
+
+    #[test]
+    fn exclusions_remove_what_was_learned_and_recorded() {
+        let (mut store, _, p1) = seeded();
+        let keys = [
+            ContextKey::new(ContextKind::Path, "app.bank.com/accounts"),
+            ContextKey::new(ContextKind::Host, "app.bank.com"),
+        ];
+        let other = [host("wsp.local")];
+        store
+            .context_feedback("mock", &keys, Target::Project(p1), Feedback::Confirmed, T0)
+            .unwrap();
+        store
+            .context_feedback("mock", &other, Target::Project(p1), Feedback::Confirmed, T0)
+            .unwrap();
+        store.save_interval("mock", &iv(T0, T0 + MINUTE, keys.to_vec(), None)).unwrap();
+        store
+            .save_interval("mock", &iv(T0 + MINUTE, T0 + 2 * MINUTE, other.to_vec(), None))
+            .unwrap();
+        store.add_exclusion(ExclusionKind::Host, " Bank.com ").unwrap();
+        assert_eq!(store.context_exclusions().unwrap().hosts, ["bank.com"]);
+        let left = store.all_context_associations("mock").unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].association.key, other[0]);
+        assert_eq!(store.activity_count().unwrap(), 1);
+        assert!(store.remove_exclusion(ExclusionKind::Host, "bank.com").unwrap());
+        assert!(store.context_exclusions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn intervals_checkpoint_by_start_and_prune_by_retention() {
+        let (mut store, t1, _) = seeded();
+        let keys = vec![host("wsp.local")];
+        let mut a = iv(T0, T0 + MINUTE, keys.clone(), Some(Target::Task(t1)));
+        store.save_interval("mock", &a).unwrap();
+        a.end = T0 + 5 * MINUTE;
+        store.save_interval("mock", &a).unwrap(); // a checkpoint replaces
+        store.save_interval("mock", &iv(T0 + 5 * MINUTE, T0 + 9 * MINUTE, vec![], None)).unwrap();
+        assert_eq!(store.activity_count().unwrap(), 2);
+        let got = store.intervals_between("mock", T0, T0 + HOUR).unwrap();
+        assert_eq!(got[0], a);
+        // Another provider's ids are not suggestions there.
+        let other = store.intervals_between("teamwork", T0, T0 + HOUR).unwrap();
+        assert_eq!(other[0].suggestion, None);
+        assert_eq!(
+            store.recent_context_keys(T0, T0 + HOUR).unwrap(),
+            [(keys[0].clone(), 5 * MINUTE)]
+        );
+        assert_eq!(store.prune_activity(T0 + 6 * MINUTE).unwrap(), 1);
+        assert_eq!(store.clear_activity().unwrap(), 1);
+    }
+
+    #[test]
+    fn task_usage_counts_recent_sessions() {
+        let (mut store, t1, _) = seeded();
+        let mut tracker = Tracker::new(TrackerConfig::default(), TimerState::Idle);
+        for start in [T0, T0 + 10 * HOUR] {
+            let c = tracker.start(t1, start).unwrap();
+            store.apply(&c, label, DRAFTS).unwrap();
+            let c = tracker.stop(start + HOUR).unwrap();
+            store.apply(&c, label, DRAFTS).unwrap();
+        }
+        let usage = store.task_usage("mock", T0 + HOUR).unwrap();
+        assert_eq!(usage[&t1].count, 1);
+        assert_eq!(usage[&t1].last_used, T0 + 10 * HOUR);
+    }
+}
+
+#[test]
+fn tracked_context_sessions_follow_provider_moves_and_discard() {
+    let (mut store, task, _) = seeded();
+    let id = record(&mut store, task, 60, DRAFTS);
+    assert_eq!(store.context_tracked_sessions("mock", T0).unwrap().len(), 1);
+    assert!(store.context_tracked_sessions("elsewhere", T0).unwrap().is_empty());
+    store.conn.execute("UPDATE tasks SET active = 0 WHERE id = ?1", [task.0]).unwrap();
+    assert_eq!(store.context_tracked_sessions("mock", T0).unwrap()[0].0, task);
+    store.conn.execute("UPDATE sessions SET status = 'discarded' WHERE id = ?1", [id]).unwrap();
+    assert!(store.context_tracked_sessions("mock", T0).unwrap().is_empty());
+    store.conn.execute("UPDATE sessions SET status = 'superseded' WHERE id = ?1", [id]).unwrap();
+    assert!(store.context_tracked_sessions("mock", T0).unwrap().is_empty());
+}
+
+#[test]
+fn migrate_context_v11_and_cache_revision() {
+    let path = temp_db("context-v12");
+    {
+        let mut store = Store::open(&path).unwrap();
+        let key = quarter_core::context::ContextKey::new(
+            quarter_core::context::ContextKind::Host,
+            "legacy.example",
+        );
+        store
+            .context_feedback(
+                "mock",
+                &[key],
+                quarter_core::context::Target::Project(ProjectId(1)),
+                quarter_core::context::Feedback::Wrong,
+                T0,
+            )
+            .unwrap();
+        store.conn.execute_batch("DROP TRIGGER IF EXISTS context_revision_sessions_INSERT;
+DROP TRIGGER IF EXISTS context_revision_sessions_UPDATE;
+DROP TRIGGER IF EXISTS context_revision_sessions_DELETE;
+DROP TRIGGER IF EXISTS context_revision_active_timer_INSERT;
+DROP TRIGGER IF EXISTS context_revision_active_timer_UPDATE;
+DROP TRIGGER IF EXISTS context_revision_active_timer_DELETE;
+DROP TRIGGER IF EXISTS context_revision_context_forget_INSERT;
+DROP TRIGGER IF EXISTS context_revision_context_forget_UPDATE;
+DROP TRIGGER IF EXISTS context_revision_context_forget_DELETE;
+DROP TRIGGER IF EXISTS context_revision_context_exclusions_INSERT;
+DROP TRIGGER IF EXISTS context_revision_context_exclusions_UPDATE;
+DROP TRIGGER IF EXISTS context_revision_context_exclusions_DELETE;
+DROP TRIGGER IF EXISTS context_revision_settings_INSERT;
+DROP TRIGGER IF EXISTS context_revision_settings_UPDATE;
+DROP TRIGGER IF EXISTS context_revision_settings_DELETE;
+DROP TABLE context_forget; DROP TABLE context_revision; ALTER TABLE context_associations DROP COLUMN wrong_block; ALTER TABLE activity_intervals DROP COLUMN guess_source; PRAGMA user_version=11;").unwrap();
+    }
+    let mut store = Store::open(&path).unwrap();
+    assert!(store.all_context_associations("mock").unwrap()[0].association.wrong_block);
+    assert!(store.context_cutoffs("mock").unwrap().is_empty());
+    let revision = store.context_revision().unwrap();
+    store.clear_activity().unwrap();
+    assert!(store.context_revision().unwrap() > revision);
+    let key = quarter_core::context::ContextKey::new(
+        quarter_core::context::ContextKind::Host,
+        "studio.example",
+    );
+    store.forget_time("mock", Some(&key), None, T0).unwrap();
+    assert_eq!(store.context_cutoffs("mock").unwrap()[0].at, T0);
+    assert!(store.context_cutoffs("elsewhere").unwrap().is_empty());
+}
+
+#[test]
+fn tracked_learning_mutations_and_exclusion_are_persistent() {
+    use quarter_core::context::{
+        ActivityState, Context, ContextKey, ContextKind, Feedback, Interval, Target,
+    };
+    let (mut store, _, project) = seeded();
+    let key = ContextKey::new(ContextKind::Host, "studio.example");
+    let target = Target::Project(project);
+    store
+        .context_feedback("mock", std::slice::from_ref(&key), target, Feedback::Rejected, T0)
+        .unwrap();
+    let a = store.context_associations("mock", std::slice::from_ref(&key)).unwrap();
+    assert_eq!(a[0].negative, 1);
+    assert!(!a[0].wrong_block);
+    let iv = Interval {
+        start: T0,
+        end: T0 + HOUR,
+        state: ActivityState::Active,
+        context: Context { keys: vec![key.clone()], ..Context::default() },
+        suggestion: None,
+        confidence: 0.0,
+        source: Default::default(),
+    };
+    let revision = store.context_revision().unwrap();
+    store.save_interval("mock", &iv).unwrap();
+    assert_eq!(store.context_revision().unwrap(), revision);
+    store.add_exclusion(ExclusionKind::Host, "studio.example").unwrap();
+    assert!(store.context_revision().unwrap() > revision);
+    store.remove_exclusion(ExclusionKind::Host, "studio.example").unwrap();
+    assert!(store.intervals_between("mock", T0, T0 + HOUR).unwrap().is_empty());
+    store
+        .context_feedback("mock", std::slice::from_ref(&key), target, Feedback::Wrong, T0)
+        .unwrap();
+    let row = store.all_context_associations("mock").unwrap().remove(0);
+    assert!(row.association.wrong_block);
+    store.forget_association(row.id).unwrap();
+    assert!(store.context_cutoffs("mock").unwrap()[0].at >= T0);
+    assert!(store.context_associations("mock", &[key]).unwrap().is_empty());
+}
+
+#[test]
+fn wrong_forget_covers_companion_keys_and_gone_sessions() {
+    use quarter_core::context::{
+        ActivityState, Context, ContextKey, ContextKind, Feedback, Interval, Target,
+    };
+    let (mut store, task, project) = seeded();
+    let id = record(&mut store, task, 60, DRAFTS);
+    for status in ["superseded", "discarded", "marked_delete", "delete", "deleting"] {
+        store
+            .conn
+            .execute("UPDATE sessions SET status=?1 WHERE id=?2", rusqlite::params![status, id])
+            .unwrap();
+        assert!(store.context_tracked_sessions("mock", 0).unwrap().is_empty());
+    }
+    let moved_project = store.create_local_project("New studio").unwrap();
+    let moved_task = store.create_local_task("local", moved_project, "Design").unwrap();
+    store.conn.execute("UPDATE sessions SET status='superseded' WHERE id=?1", [id]).unwrap();
+    store.conn.execute("INSERT INTO sessions (task_id,task_name,project,client,started_at,ended_at,actual_ms,rounded_ms,end_reason,provider,status)
+        SELECT ?1,task_name,project,client,started_at,ended_at,actual_ms,rounded_ms,end_reason,provider,'draft' FROM sessions WHERE id=?2",rusqlite::params![moved_task.0,id]).unwrap();
+    let spans = store.context_tracked_sessions("mock", 0).unwrap();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].1, moved_project);
+    let host = ContextKey::new(ContextKind::Host, "studio.example");
+    let path = ContextKey::new(ContextKind::Path, "studio.example/design");
+    let iv = Interval {
+        start: T0,
+        end: T0 + HOUR,
+        state: ActivityState::Active,
+        context: Context { keys: vec![host.clone(), path.clone()], ..Context::default() },
+        suggestion: None,
+        confidence: 0.0,
+        source: Default::default(),
+    };
+    store.save_interval("mock", &iv).unwrap();
+    store.context_feedback("mock", &[path], Target::Project(project), Feedback::Wrong, T0).unwrap();
+    let row = store.all_context_associations("mock").unwrap().remove(0);
+    store.forget_association(row.id).unwrap();
+    assert!(store.context_cutoffs("mock").unwrap().iter().any(|c| c.key.as_ref() == Some(&host)));
+    store.add_exclusion(ExclusionKind::Host, "studio.example").unwrap();
+    assert!(store.context_cutoffs("mock").unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "SQL and derivation timing"]
+fn tracked_rebuild_with_sql_timing() {
+    use quarter_core::context::{
+        ActivityState, Context, ContextKey, ContextKind, Interval, TrackedSpan,
+    };
+    let (mut store, task, _) = seeded();
+    for i in 0..600 {
+        store.conn.execute("INSERT INTO sessions (task_id,task_name,project,client,started_at,ended_at,actual_ms,rounded_ms,end_reason,provider,status) VALUES (?1,'Design','Studio','Example',?2,?3,?4,?4,'manual','mock','draft')",rusqlite::params![task.0,T0+i*18*MINUTE,T0+(i*18+17)*MINUTE,17*MINUTE]).unwrap();
+    }
+    for i in 0..10500 {
+        store
+            .save_interval(
+                "mock",
+                &Interval {
+                    start: T0 + i * MINUTE,
+                    end: T0 + (i + 1) * MINUTE,
+                    state: ActivityState::Active,
+                    context: Context {
+                        keys: vec![
+                            ContextKey::new(ContextKind::Host, "studio.example"),
+                            ContextKey::new(ContextKind::Path, "studio.example/design"),
+                            ContextKey::new(ContextKind::Workspace, "studio"),
+                        ],
+                        ..Context::default()
+                    },
+                    suggestion: None,
+                    confidence: 0.0,
+                    source: Default::default(),
+                },
+            )
+            .unwrap();
+    }
+    let start = std::time::Instant::now();
+    let intervals = store.intervals_between("mock", T0, T0 + 11000 * MINUTE).unwrap();
+    let spans: Vec<_> = store
+        .context_tracked_sessions("mock", T0)
+        .unwrap()
+        .into_iter()
+        .map(|(task, project, start, end)| TrackedSpan { task, project, start, end })
+        .collect();
+    let result = quarter_core::context::tracked::derive(&intervals, &spans, T0 + 11000 * MINUTE);
+    eprintln!("SQL + parsing + rebuild: {:?}, {} totals", start.elapsed(), result.len());
+    assert_eq!(result.len(), 3);
+}
+
+#[test]
+fn v12_migration_blocks_only_rejections_that_confirmations_do_not_outweigh() {
+    let path = temp_db("context-v12-outweighed");
+    {
+        let store = Store::open(&path).unwrap();
+        for (value, positive) in [("outweighed.example", 4), ("wrong.example", 3)] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO context_associations (provider, kind, value, target_kind,
+                         target_id, positive, negative, observations, last_seen, pinned)
+                     VALUES ('mock', 'host', ?1, 'project', 1, ?2, 3, 0, ?3, 0)",
+                    rusqlite::params![value, positive, T0],
+                )
+                .unwrap();
+        }
+        for table in
+            ["sessions", "active_timer", "context_forget", "context_exclusions", "settings"]
+        {
+            for op in ["INSERT", "UPDATE", "DELETE"] {
+                store
+                    .conn
+                    .execute_batch(&format!("DROP TRIGGER IF EXISTS context_revision_{table}_{op}"))
+                    .unwrap();
+            }
+        }
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE context_forget; DROP TABLE context_revision;
+                 ALTER TABLE context_associations DROP COLUMN wrong_block;
+                 ALTER TABLE activity_intervals DROP COLUMN guess_source;
+                 PRAGMA user_version = 11;",
+            )
+            .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let blocked: Vec<_> = store
+        .all_context_associations("mock")
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.association.wrong_block)
+        .map(|r| r.association.key.value)
+        .collect();
+    assert_eq!(blocked, ["wrong.example"]);
+}
+
+mod tracked_learning {
+    use super::*;
+    use quarter_core::context::{
+        ActivityState, Context, ContextKey, ContextKind, Feedback, Interval, Target,
+    };
+
+    fn host() -> ContextKey {
+        ContextKey::new(ContextKind::Host, "studio.example")
+    }
+
+    fn path() -> ContextKey {
+        ContextKey::new(ContextKind::Path, "studio.example/design")
+    }
+
+    fn active(start: Millis, keys: &[ContextKey]) -> Interval {
+        Interval {
+            start,
+            end: start + MINUTE,
+            state: ActivityState::Active,
+            context: Context { keys: keys.to_vec(), ..Context::default() },
+            suggestion: None,
+            confidence: 0.0,
+            source: Default::default(),
+        }
+    }
+
+    #[test]
+    fn forgetting_a_wrong_row_writes_each_companion_key_once() {
+        let (mut store, _, project) = seeded();
+        for i in 0..5 {
+            store.save_interval("mock", &active(T0 + i * MINUTE, &[host(), path()])).unwrap();
+        }
+        store
+            .context_feedback("mock", &[path()], Target::Project(project), Feedback::Wrong, T0)
+            .unwrap();
+        let row = store.all_context_associations("mock").unwrap().remove(0);
+        let before = store.context_revision().unwrap();
+        assert!(store.forget_association(row.id).unwrap());
+        assert_eq!(store.context_revision().unwrap() - before, 2, "one write per key");
+        assert_eq!(store.context_cutoffs("mock").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn forgetting_a_task_row_stores_no_cutoff() {
+        let (mut store, task, _) = seeded();
+        store
+            .context_feedback("mock", &[host()], Target::Task(task), Feedback::Confirmed, T0)
+            .unwrap();
+        let row = store.all_context_associations("mock").unwrap().remove(0);
+        assert!(store.forget_association(row.id).unwrap());
+        let n: i64 =
+            store.conn.query_row("SELECT COUNT(*) FROM context_forget", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn pruning_a_cutoff_keeps_cached_totals() {
+        let (mut store, ..) = seeded();
+        store.forget_time("mock", Some(&host()), None, T0).unwrap();
+        let before = (store.context_revision().unwrap(), store.context_privacy_revision().unwrap());
+        store.prune_activity(T0 + HOUR).unwrap();
+        assert!(store.context_cutoffs("mock").unwrap().is_empty());
+        let after = (store.context_revision().unwrap(), store.context_privacy_revision().unwrap());
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn clearing_activity_removes_site_names_from_cutoffs() {
+        let (mut store, ..) = seeded();
+        store.save_interval("mock", &active(T0, &[host()])).unwrap();
+        store.forget_time("mock", Some(&host()), None, T0).unwrap();
+        store.forget_time("", None, None, T0).unwrap();
+        let privacy = store.context_privacy_revision().unwrap();
+        assert_eq!(store.clear_activity().unwrap(), 1);
+        assert!(store.context_privacy_revision().unwrap() > privacy);
+        let left = store.context_cutoffs("mock").unwrap();
+        assert!(left.iter().all(|c| c.key.is_none()), "no identifiers are left");
+    }
+
+    #[test]
+    fn moving_a_sent_session_teaches_only_the_new_project() {
+        let (mut store, task, _) = seeded();
+        let id = sent(&mut store, task, 60);
+        let project = store.create_local_project("New studio").unwrap();
+        let other = store.create_local_task("local", project, "Design").unwrap();
+        store.apply_edit(&edit_input(&[id], &[piece(other, 0, 60, &[id])])).unwrap().unwrap();
+        assert_eq!(status(&store, id), SubmitStatus::MarkedDelete);
+        let spans = store.context_tracked_sessions("mock", 0).unwrap();
+        assert_eq!(spans.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), [(other, project)]);
+    }
+}
+
+#[test]
+fn last_tracked_end_ignores_gone_sessions_and_caps_at_now() {
+    let (mut store, task, _) = seeded();
+    let now = T0 + 10 * HOUR;
+    assert_eq!(store.last_tracked_end(now).unwrap(), None);
+    record(&mut store, task, 30, DRAFTS);
+    let id = record(&mut store, task, 60, NewSessions::drafts("elsewhere"));
+    assert_eq!(store.last_tracked_end(now).unwrap(), Some(T0 + HOUR), "any provider");
+    assert_eq!(store.last_tracked_end(T0 + 45 * MINUTE).unwrap(), Some(T0 + 45 * MINUTE));
+    for status in SubmitStatus::ALL.into_iter().filter(|s| s.gone()) {
+        store
+            .conn
+            .execute("UPDATE sessions SET status = ?1 WHERE id = ?2", params![status.as_str(), id])
+            .unwrap();
+        assert_eq!(store.last_tracked_end(now).unwrap(), Some(T0 + 30 * MINUTE), "{status:?}");
+    }
+}
+
+/// Task 1 from T0, switched to task 2 as of an hour later. Returns the
+/// recorded session of task 1.
+fn switched(store: &mut Store, new: NewSessions<'_>) -> i64 {
+    let mut t = Tracker::new(TrackerConfig::default(), TimerState::Idle);
+    store.apply(&t.start(TaskId(1), T0).unwrap(), label, new).unwrap();
+    store.apply(&t.start(TaskId(2), T0 + HOUR).unwrap(), label, new).unwrap().unwrap()
+}
+
+#[test]
+fn undoing_a_switch_rejoins_an_untouched_session() {
+    let from = ActiveTimer { task_id: TaskId(1), started_at: T0 };
+    for new in [DRAFTS, AUTO] {
+        let mut store = Store::open_in_memory().unwrap();
+        let id = switched(&mut store, new);
+        assert_eq!(store.undo_switch(Some(id), from, T0 + HOUR).unwrap(), from);
+        assert_eq!(store.load_state().unwrap(), TimerState::Running(from));
+        assert_eq!(store.session_count().unwrap(), 0);
+    }
+    // The first part was too short to be recorded.
+    let mut store = Store::open_in_memory().unwrap();
+    assert_eq!(store.undo_switch(None, from, T0 + 1).unwrap(), from);
+}
+
+#[test]
+fn undoing_a_switch_keeps_a_session_that_was_changed_or_sent() {
+    let from = ActiveTimer { task_id: TaskId(1), started_at: T0 };
+    for change in [
+        "note = 'Header'",
+        "billable_ms = 60000",
+        "billable = 0",
+        "status = 'sending'",
+        "status = 'sent', remote_id = '9'",
+        "status = 'queued', attempts = 1",
+        "status = 'discarded'",
+    ] {
+        let mut store = Store::open_in_memory().unwrap();
+        let id = switched(&mut store, DRAFTS);
+        store.conn.execute(&format!("UPDATE sessions SET {change}"), []).unwrap();
+        let resumed = ActiveTimer { started_at: T0 + HOUR, ..from };
+        assert_eq!(store.undo_switch(Some(id), from, T0 + HOUR).unwrap(), resumed, "{change}");
+        assert_eq!(store.load_state().unwrap(), TimerState::Running(resumed));
+        assert_eq!(store.session_count().unwrap(), 1, "{change}");
+    }
 }

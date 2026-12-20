@@ -14,8 +14,8 @@
 #          --apple-id <you@example.com> --team-id <TEAMID> --password <app-specific-password>
 #   3. gh auth login. Development happens in the private `origin` repository;
 #      releases go to a separate public repository (QUARTER_PUBLIC_REPO) whose
-#      `main` is a single squashed commit holding the tree of the released HEAD,
-#      replaced (force-pushed) on every release. Releases must be readable
+#      `main` has one commit per release: the tree of the released HEAD,
+#      squashed, on top of the previous release. Releases must be readable
 #      without a token, so that repository has to be public.
 #   4. Website prerequisites in website/README.md, plus Node.js/npm and:
 #        npx --yes wrangler@4 login
@@ -28,7 +28,11 @@
 #   QUARTER_PAGES_PROJECT   default: quarter
 #   QUARTER_PAGES_BRANCH    default: main (must match the Pages production branch)
 #
-# Per release: bump `version` in the root Cargo.toml, commit, push, run this.
+# Per release: bump `version` in the root Cargo.toml, add a `## <version>`
+# section to CHANGELOG.md summarizing what changed since the last release
+# (`git log v<previous>..`), commit, push, run this. That section becomes the
+# release notes and the public commit's message, and HEAD is tagged
+# v<version> in `origin`.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -61,10 +65,20 @@ version="$(cargo metadata --no-deps --format-version 1 \
   | python3 -I -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="quarter"))')"
 tag="v$version"
 
+# This release's section of CHANGELOG.md, without its heading.
+notes="$(awk -v v="$version" '
+  /^## / { if (found) exit; found = ($2 == v); next }
+  found' CHANGELOG.md | sed -e '/./,$!d' | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}')"
+[[ -n "$notes" ]] || die "CHANGELOG.md has no '## $version' section; summarize what changed since the last release"
+
 if (( upload )); then
   [[ -z "$(git status --porcelain)" ]] || die "working tree is not clean"
   git fetch --quiet origin
   [[ -n "$(git branch -r --contains HEAD)" ]] || die "HEAD is not pushed to origin"
+  if git rev-parse -q --verify "refs/tags/$tag" >/dev/null \
+    || git ls-remote --exit-code --tags origin "$tag" >/dev/null; then
+    die "$tag is already tagged in origin — bump the version in Cargo.toml"
+  fi
   if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
     die "$tag already exists on $repo — bump the version in Cargo.toml"
   fi
@@ -113,7 +127,7 @@ ditto -c -k --keepParent "$app" "$zip"
 echo "==> $zip ($(du -h "$zip" | cut -f1))"
 
 if (( upload )); then
-  echo "==> publishing source to $repo as one squashed commit"
+  echo "==> publishing source to $repo as one commit on top of the last release"
   # The released tree minus the private paths listed in .publicignore.
   public_index="$(mktemp)"
   GIT_INDEX_FILE="$public_index" git read-tree HEAD
@@ -122,11 +136,20 @@ if (( upload )); then
   done
   public_tree="$(GIT_INDEX_FILE="$public_index" git write-tree)"
   rm -f "$public_index"
-  public_commit="$(git commit-tree "$public_tree" -m "Quarter $version")"
-  git push --force "https://github.com/$repo.git" "$public_commit:refs/heads/main"
-  gh release create "$tag" "$zip" --repo "$repo" --target main \
-    --title "Quarter $version" --notes "Quarter $version"
-  echo "==> published $tag on $repo"
+  public_url="https://github.com/$repo.git"
+  parent=()
+  if git fetch --quiet "$public_url" main 2>/dev/null; then
+    parent=(-p FETCH_HEAD)
+  fi
+  public_commit="$(printf 'Quarter %s\n\n%s\n' "$version" "$notes" \
+    | git commit-tree "$public_tree" ${parent[@]+"${parent[@]}"})"
+  # Not forced: a release only ever adds a commit.
+  git push "$public_url" "$public_commit:refs/heads/main"
+  gh release create "$tag" "$zip" --repo "$repo" --target "$public_commit" \
+    --title "Quarter $version" --notes "$notes"
+  git tag "$tag" HEAD
+  git push --quiet origin "refs/tags/$tag"
+  echo "==> published $tag on $repo (tagged $tag in origin)"
   if (( website )); then
     QUARTER_PAGES_PROJECT="$pages_project" QUARTER_PAGES_BRANCH="$pages_branch" \
       scripts/deploy-website.sh --no-build \

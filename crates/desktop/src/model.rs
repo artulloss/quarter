@@ -20,17 +20,19 @@ use gpui::{
     WindowHandle, WindowKind, WindowOptions, point, px, size,
 };
 use quarter_core::{
-    Catalog, ClosedSession, EndReason, HOUR, MINUTE, Millis, ProjectId, Provider, SECOND,
-    Task as TodoTask, TaskId, TimerChange, TimerError, TimerState, Tracker, TrackerConfig, format,
-    now_ms, reconcile_end,
+    ActiveTimer, Catalog, ClosedSession, EndReason, HOUR, MINUTE, Millis, ProjectId, Provider,
+    SECOND, Task as TodoTask, TaskId, TimerChange, TimerError, TimerState, Tracker, TrackerConfig,
+    format, now_ms, reconcile_end,
 };
 use quarter_platform::{Integration, PlatformEvent, TrayStatus, secrets, utc_offset_secs};
 use quarter_storage::{LOCAL_PROVIDER, LocalItem, NewSessions, SessionRecord, Store, TaskLabel};
 use web_time::Instant;
 
+use crate::context::PickerContext;
 use crate::email_view::EmailView;
 use crate::history::HistoryView;
 use crate::palette::PaletteView;
+use crate::reminder::{Backdate, PickerRequest};
 use crate::review_ai::{next_week, week_start};
 use crate::settings::{self, Settings};
 use crate::settings_view::SettingsView;
@@ -109,6 +111,25 @@ pub struct AppModel {
     /// AI backend; `None` when AI is off or not set up.
     pub(crate) ai: Option<Arc<dyn quarter_ai::AiProvider>>,
     pub ai_state: crate::ai::AiState,
+    /// Context awareness (opt-in): monitor, activity timeline, learning.
+    pub(crate) context: crate::context::ContextState,
+    /// The last backdated switch, while it can be undone.
+    switch: Option<Switch>,
+    /// The reminders to start tracking and to switch (opt-in).
+    pub(crate) reminder: crate::reminder::ReminderState,
+    /// What the Debug tab shows (`QUARTER_DEBUG`).
+    pub(crate) debug: crate::debug::DebugState,
+}
+
+/// A switch that took time from the timer before it. Undone with "Undo
+/// Switch" in the picker until the new timer changes.
+struct Switch {
+    from: ActiveTimer,
+    to: ActiveTimer,
+    /// What was recorded for `from`; `None` if it was too short.
+    session: Option<i64>,
+    /// Learned from only once the switch can no longer be undone.
+    picked: PickerContext,
 }
 
 /// Global handle so platform events and views can reach the model.
@@ -169,10 +190,16 @@ impl AppModel {
             updater: crate::update::Updater::new(),
             ai: None,
             ai_state: Default::default(),
+            context: Default::default(),
+            switch: None,
+            reminder: Default::default(),
+            debug: Default::default(),
         };
         this.rebuild_ai();
         this.reload_catalog();
         this.reload_sessions();
+        this.install_reminders(cx);
+        this.sync_context(cx);
         this.after_state_change(cx);
         this.start_background(cx);
         this.refresh_update_menu();
@@ -239,6 +266,93 @@ impl AppModel {
         self.transition(result, cx);
     }
 
+    /// Starts `id` as if it had been started at `backdate.since`, ending the
+    /// timer that ran then at that time, and learns from the choice. If the
+    /// timer has changed since, this is an ordinary start or switch.
+    pub fn start_from(
+        &mut self,
+        id: TaskId,
+        backdate: Backdate,
+        picked: &PickerContext,
+        cx: &mut Context<Self>,
+    ) {
+        if !backdate.applies(self.tracker.state()) {
+            self.start(id, cx);
+            self.learn_start(id, picked);
+            return;
+        }
+        let now = self.end_time();
+        let start = self.backdated_start(backdate, now);
+        let result = self.tracker.start(id, start);
+        if result.is_ok() {
+            // Backdated too, or stopping would see a clock jump.
+            self.mono_anchor =
+                Instant::now().checked_sub(Duration::from_millis((now - start) as u64));
+        }
+        let switched = result.is_ok();
+        let session = self.transition(result, cx);
+        let to = ActiveTimer { task_id: id, started_at: start };
+        match backdate.from {
+            Some(from) if switched && self.tracker.state() == TimerState::Running(to) => {
+                self.switch = Some(Switch { from, to, session, picked: picked.clone() });
+            }
+            _ => self.learn_start(id, picked),
+        }
+    }
+
+    /// The name of the task "Undo Switch" goes back to, if it can.
+    pub(crate) fn undo_switch_label(&self) -> Option<&str> {
+        let switch = self.switch.as_ref()?;
+        self.catalog.task(switch.from.task_id).map(|t| t.name.as_str())
+    }
+
+    /// Gives the time since a backdated switch back to the timer before it.
+    pub fn undo_switch(&mut self, cx: &mut Context<Self>) {
+        let Some(Switch { from, to, session, .. }) =
+            self.switch.take_if(|s| self.tracker.state() == TimerState::Running(s.to))
+        else {
+            return;
+        };
+        let timer = match self.store.undo_switch(session, from, to.started_at) {
+            Ok(timer) => timer,
+            Err(e) => {
+                eprintln!("quarter: could not undo the switch: {e}");
+                return;
+            }
+        };
+        if session.is_some() && self.describe.as_ref().map(|d| d.session_id) == session {
+            self.describe = None;
+        }
+        let earlier = Duration::from_millis((to.started_at - timer.started_at).max(0) as u64);
+        self.mono_anchor = self.mono_anchor.and_then(|a| a.checked_sub(earlier));
+        self.tracker = Tracker::new(*self.tracker.config(), TimerState::Running(timer));
+        self.reload_sessions();
+        self.reload_catalog();
+        self.after_state_change(cx);
+        // The suggestion was wrong: not again during this timer.
+        if let Some(project) = self.catalog.task(to.task_id).map(|t| t.project_id) {
+            self.reminder_declined(project);
+        }
+    }
+
+    /// Where a backdated timer begins: inside the timer it cuts short, if
+    /// any, and after everything else tracked.
+    pub(crate) fn backdated_start(&self, backdate: Backdate, now: Millis) -> Millis {
+        let since = backdate.from.map_or(backdate.since, |f| backdate.since.max(f.started_at));
+        self.earliest_start(since, now)
+    }
+
+    /// `since`, moved to where a new session may begin: after the last
+    /// tracked one, and not in the future.
+    fn earliest_start(&self, since: Millis, now: Millis) -> Millis {
+        let end = self.store.last_tracked_end(now).unwrap_or_else(|e| {
+            eprintln!("quarter: could not read the last session: {e}");
+            // Unknown: don't backdate rather than risk an overlap.
+            Some(now)
+        });
+        since.max(end.unwrap_or(since)).min(now)
+    }
+
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         let now = self.end_time();
         let result = self.tracker.stop(now);
@@ -279,15 +393,24 @@ impl AppModel {
         end
     }
 
-    fn transition(&mut self, result: Result<TimerChange, TimerError>, cx: &mut Context<Self>) {
+    /// Saves and shows a timer change. Returns the session it recorded.
+    fn transition(
+        &mut self,
+        result: Result<TimerChange, TimerError>,
+        cx: &mut Context<Self>,
+    ) -> Option<i64> {
         let change = match result {
             Ok(change) => change,
-            Err(TimerError::AlreadyTracking) => return,
+            Err(TimerError::AlreadyTracking) => return None,
             Err(e) => {
                 eprintln!("quarter: ignored timer command: {e}");
-                return;
+                return None;
             }
         };
+        // The timer moves on, so the switch to it was right.
+        if let Some(switch) = self.switch.take() {
+            self.learn_start(switch.to.task_id, &switch.picked);
+        }
         let catalog = self.catalog.clone();
         let label = |id: TaskId| {
             catalog.task(id).map(|t| TaskLabel {
@@ -308,6 +431,7 @@ impl AppModel {
                 .map_or(0, |s| Millis::from(utc_offset_secs(s.started_at)) * SECOND),
         };
         let t0 = Instant::now();
+        let mut session = None;
         match self.store.apply(&change, label, new) {
             Err(e) => {
                 // Persisting failed: roll the in-memory state back so memory and
@@ -317,6 +441,7 @@ impl AppModel {
                 self.tracker = Tracker::new(*self.tracker.config(), restored);
             }
             Ok(id) => {
+                session = id;
                 if self.bench {
                     eprintln!("[bench] persist_us={}", t0.elapsed().as_micros());
                 }
@@ -337,10 +462,13 @@ impl AppModel {
             self.mono_anchor = None;
         }
         self.after_state_change(cx);
+        session
     }
 
     /// Refreshes the menu bar and (re)schedules the once-a-minute tick.
     fn after_state_change(&mut self, cx: &mut Context<Self>) {
+        self.withdraw_reminder();
+        self.follow_timer();
         self.refresh_tray();
         self.tick = self.tracker.state().running().map(|active| {
             cx.spawn(async move |this, cx| {
@@ -733,6 +861,10 @@ impl AppModel {
         let provider_changed = new.provider != self.settings.provider
             || new.teamwork_site != self.settings.teamwork_site;
         let updates_changed = new.auto_update != self.settings.auto_update;
+        if provider_changed || !new.collecting_context() || !new.context_timeline {
+            // Its suggestion ids belong to the old provider.
+            self.flush_context();
+        }
         self.tracker.set_config(TrackerConfig { rounding: new.rounding, ..*self.tracker.config() });
         if new.week_starts_monday != self.settings.week_starts_monday {
             // Keep showing the week around the same days under the new start.
@@ -741,6 +873,16 @@ impl AppModel {
         }
         self.settings = new;
         self.rebuild_ai();
+        if provider_changed {
+            self.reset_reminders();
+        }
+        self.sync_context(cx);
+        if self.settings.context_enabled
+            && (self.settings.remind_enabled || self.settings.remind_switch_enabled)
+        {
+            // macOS prompts only the first time.
+            quarter_platform::notify::request_permission();
+        }
         // Results of in-flight syncs for the old provider are dropped.
         self.work.reset_for_new_provider();
         match settings::build_provider(&self.settings, &crate::keymap::settings_token()) {
@@ -804,10 +946,14 @@ impl AppModel {
                     cx.notify();
                     return;
                 }
+                self.flush_context();
+                self.withdraw_reminder();
                 self.install_pending_update();
                 cx.quit()
             }
             PlatformEvent::WillSleep => {
+                self.record_activity(now_ms(), quarter_core::context::Activity::Away);
+                self.end_stretch();
                 self.integration.set_sleeping(true);
                 self.sleep(cx);
             }
@@ -841,6 +987,18 @@ impl AppModel {
     }
 
     pub fn open_palette(&mut self, cx: &mut Context<Self>) {
+        self.open_palette_with(None, cx);
+    }
+
+    /// Opens the picker for a reminder, in place of one that is open.
+    pub(crate) fn open_palette_for(&mut self, request: PickerRequest, cx: &mut Context<Self>) {
+        // Closing a description prompt skips it.
+        self.finish_describe(None, cx);
+        self.close_palette(cx);
+        self.open_palette_with(Some(request), cx);
+    }
+
+    fn open_palette_with(&mut self, request: Option<PickerRequest>, cx: &mut Context<Self>) {
         if self.palette_window_alive(cx) {
             // Never create a second palette; just bring the existing one forward.
             if let Some(handle) = self.palette {
@@ -849,6 +1007,7 @@ impl AppModel {
             return;
         }
         self.sync_if_stale(cx);
+        self.poke_context();
         let opened_at = Instant::now();
         let size = size(px(640.), px(424.));
         let bounds = cx
@@ -885,7 +1044,7 @@ impl AppModel {
         // locked while we are inside its update — so open it right after.
         cx.defer(move |cx| {
             let result = cx.open_window(options, |window, cx| {
-                cx.new(|cx| PaletteView::new(model.clone(), opened_at, bench, window, cx))
+                cx.new(|cx| PaletteView::new(model.clone(), request, opened_at, bench, window, cx))
             });
             match result {
                 Ok(handle) => model.update(cx, |m, _| m.palette = Some(handle)),
@@ -940,7 +1099,10 @@ impl AppModel {
                 cx.new(|cx| HistoryView::new(model.clone(), window, cx))
             }) {
                 Ok(handle) => {
-                    model.update(cx, |m, _| m.history = Some(handle));
+                    model.update(cx, |m, _| {
+                        m.history = Some(handle);
+                        m.sync_dock();
+                    });
                     // Accessory apps are not activated automatically.
                     cx.activate(true);
                 }
@@ -975,7 +1137,10 @@ impl AppModel {
                 cx.new(|cx| TaskView::new(model.clone(), task, window, cx))
             }) {
                 Ok(handle) => {
-                    model.update(cx, |m, _| m.task_window = Some(handle));
+                    model.update(cx, |m, _| {
+                        m.task_window = Some(handle);
+                        m.sync_dock();
+                    });
                     cx.activate(true);
                 }
                 Err(e) => eprintln!("quarter: failed to open task: {e}"),
@@ -1009,7 +1174,10 @@ impl AppModel {
                 cx.new(|cx| EmailView::new(model.clone(), window, cx))
             }) {
                 Ok(handle) => {
-                    model.update(cx, |m, _| m.email_window = Some(handle));
+                    model.update(cx, |m, _| {
+                        m.email_window = Some(handle);
+                        m.sync_dock();
+                    });
                     if let Some(p) = path {
                         let _ = handle.update(cx, |v, window, cx| v.load_path(p, window, cx));
                     }
@@ -1048,7 +1216,7 @@ impl AppModel {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(540.), px(760.)),
+                size(px(600.), px(760.)),
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
@@ -1060,7 +1228,7 @@ impl AppModel {
             show: true,
             kind: WindowKind::Normal,
             is_resizable: false,
-            is_minimizable: false,
+            is_minimizable: true,
             ..Default::default()
         };
         let model = cx.entity();
@@ -1072,7 +1240,10 @@ impl AppModel {
                 cx.new(|cx| SettingsView::new(model.clone(), window, cx))
             }) {
                 Ok(handle) => {
-                    model.update(cx, |m, _| m.settings_window = Some(handle));
+                    model.update(cx, |m, _| {
+                        m.settings_window = Some(handle);
+                        m.sync_dock();
+                    });
                     cx.activate(true);
                 }
                 Err(e) => eprintln!("quarter: failed to open settings: {e}"),
@@ -1088,14 +1259,28 @@ impl AppModel {
     /// Return focus to whatever app was active before, unless another of our
     /// normal windows is still open or the palette (which never activated
     /// us) is up.
-    fn hide_if_no_windows(&mut self, cx: &mut Context<Self>) {
-        if self.history.is_none()
-            && self.settings_window.is_none()
-            && self.task_window.is_none()
-            && self.email_window.is_none()
-            && !self.palette_window_alive(cx)
-        {
+    pub(crate) fn hide_if_no_windows(&mut self, cx: &mut Context<Self>) {
+        self.sync_dock();
+        if !self.has_normal_window() && !self.palette_window_alive(cx) {
             cx.hide();
+        }
+    }
+
+    fn has_normal_window(&self) -> bool {
+        self.history.is_some()
+            || self.settings_window.is_some()
+            || self.task_window.is_some()
+            || self.email_window.is_some()
+    }
+
+    /// Show the Dock icon (and a Cmd-Tab entry) only while a normal window is
+    /// open, so minimized windows have somewhere to go and can be reached
+    /// again. The menu bar item is the app's home the rest of the time.
+    fn sync_dock(&self) {
+        if self.has_normal_window() {
+            quarter_platform::show_in_dock();
+        } else {
+            quarter_platform::hide_from_dock();
         }
     }
 }
@@ -1139,7 +1324,7 @@ pub(crate) fn aux_window_options(
     }
 }
 
-fn truncate(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
     } else {

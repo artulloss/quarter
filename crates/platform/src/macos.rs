@@ -65,6 +65,36 @@ pub fn hide_from_dock() {
         .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 }
 
+/// Switches the app to "regular" mode: Dock icon and a Cmd-Tab entry. Used
+/// while a normal window is open, so it can be minimized to and restored
+/// from the Dock, and reached with Cmd-Tab.
+pub fn show_in_dock() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    NSApplication::sharedApplication(mtm)
+        .setActivationPolicy(NSApplicationActivationPolicy::Regular);
+}
+
+/// Brings the app to the front for a menu item that shows a window.
+///
+/// This must run inside the menu item's action. macOS only lets an app take
+/// focus while it is handling the user's click, and the application handles
+/// menu events later, on its own executor. By then the request is ignored,
+/// and an already open window stays behind the active app. Switching to
+/// `Regular` first matters too: an `Accessory` app's request is refused.
+/// The window that opens keeps the Dock icon (see the desktop crate's
+/// `sync_dock`).
+fn activate_app() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+}
+
 /// Owns every OS resource; dropping it removes the menu bar item, unregisters
 /// the hotkey and removes the notification observers.
 pub struct Integration {
@@ -136,6 +166,14 @@ impl Integration {
                 ID_QUIT => PlatformEvent::Quit,
                 _ => return,
             };
+            if matches!(
+                ev,
+                PlatformEvent::ShowHistory
+                    | PlatformEvent::ShowSettings
+                    | PlatformEvent::ImportEmail
+            ) {
+                activate_app();
+            }
             menu_sink(ev);
         })));
         // We don't use tray click events, but without a handler tray-icon queues

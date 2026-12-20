@@ -1348,9 +1348,8 @@ mod tests {
         assert_ne!(lh, root_lh, "the fixture's text size must differ from the window's");
         let window = f.window;
         for row in 0..8 {
-            let ix = f
-                .cx
-                .update_window(window, |_, w, cx| {
+            let ix =
+                f.cx.update_window(window, |_, w, cx| {
                     let i = f.input.read(cx);
                     let b = i.last_bounds.unwrap();
                     let at = point(b.left() + px(1.), b.top() + lh * (row as f32 + 0.5));

@@ -184,7 +184,7 @@ impl EmailView {
         };
         let date = mail.date.map_or(String::new(), |d| {
             let off = utc_offset_secs(d);
-            format!("{} {}", format::local_date(d, off), format::local_hm(d, off))
+            format!("{} {}", format::local_date(d, off), self.model.read(cx).settings.time(d))
         });
         let name = mail.task_name();
         let description = mail.plain_description(&date);

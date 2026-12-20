@@ -26,7 +26,7 @@ js-sys = "0.3"
 tray-icon = "=0.28.0"
 objc2 = "=0.6.5"
 block2 = "=0.6.2"
-objc2-foundation = { version = "=0.3.2", features = ["NSError", "NSNotification", "NSOperation", "NSString", "NSTimer", "NSRunLoop", "NSDate", "block2"] }
+objc2-foundation = { version = "=0.3.2", features = ["NSError", "NSNotification", "NSDistributedNotificationCenter", "NSDictionary", "NSValue", "NSProcessInfo", "NSOperation", "NSString", "NSTimer", "NSRunLoop", "NSDate", "NSArray", "NSBundle", "NSSet", "block2"] }
 # Keychain access for provider API keys; already in the graph via rustls-native-certs.
 security-framework = { version = "=3.7.0", default-features = false }
 # The Keychain item holding all secrets is a JSON map (see keychain.rs).
@@ -34,3 +34,5 @@ serde_json = "1"
 objc2-app-kit = { version = "=0.3.2", features = ["NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace", "NSAccessibility", "NSImage", "NSButton", "NSStatusItem"] }
 # Open at login (SMAppService.mainApp, macOS 13+). Small binding crate, same objc2 family.
 objc2-service-management = { version = "=0.3.2", default-features = false, features = ["std", "objc2", "objc2-foundation", "SMAppService"] }
+# Reminder notifications (see notify_macos.rs). The version gpui already uses.
+objc2-user-notifications = { version = "=0.3.2", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationAction", "UNNotificationCategory", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationTrigger", "UNUserNotificationCenter"] }

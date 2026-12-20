@@ -243,10 +243,7 @@ pub fn install(staged: &Path, target: &Path) -> Result<(), String> {
     run(Command::new("/usr/bin/ditto").arg(staged).arg(&incoming)).map_err(|e| {
         let _ = std::fs::remove_dir_all(&incoming);
         if e.contains("Permission denied") {
-            format!(
-                "Quarter can't replace itself in {}. Move it to Applications",
-                parent.display()
-            )
+            format!("Quarter can't replace itself in {}. Move it to Applications", parent.display())
         } else {
             e
         }

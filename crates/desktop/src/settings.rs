@@ -7,8 +7,9 @@
 use std::sync::Arc;
 
 use quarter_ai::AiProvider;
-use quarter_core::{MINUTE, MockProvider, Provider, RoundingMode, RoundingPolicy};
-use quarter_platform::secrets;
+use quarter_core::context::Ordering;
+use quarter_core::{MINUTE, Millis, MockProvider, Provider, RoundingMode, RoundingPolicy, format};
+use quarter_platform::{secrets, utc_offset_secs};
 use quarter_storage::Store;
 use quarter_teamwork::{TeamworkProvider, normalize_site};
 
@@ -20,6 +21,15 @@ pub const INCREMENTS: &[i64] = &[0, 1, 5, 6, 10, 15, 30, 60];
 
 /// Start-time alignment grids offered in Settings (minutes; 0 = off).
 pub const ALIGN_INCREMENTS: &[i64] = &[0, 5, 10, 15, 30, 60];
+
+/// Activity history retention offered in Settings (days).
+pub const RETENTION_DAYS: &[i64] = &[1, 3, 7, 14, 30];
+
+/// Context polling intervals offered in Settings (seconds).
+pub const POLL_SECS: &[u64] = &[5, 10, 15, 30, 60];
+
+/// Minutes before a reminder, as offered in Settings.
+pub const REMIND_MINUTES: &[i64] = &[2, 3, 5, 10, 15];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -137,6 +147,8 @@ pub struct Settings {
     pub ai_fallback: bool,
     /// Review Time pages by week starting Monday (else Sunday).
     pub week_starts_monday: bool,
+    /// Show times as `2:05 PM` (else `14:05`).
+    pub twelve_hour: bool,
     /// New Task from Email: let the AI draft (⌘E) fill in a due date the
     /// email states or implies.
     pub email_infer_due: bool,
@@ -147,6 +159,36 @@ pub struct Settings {
     /// New Task from Email: the editable part of the AI draft's prompt (how
     /// the name and description read). Empty = [`DEFAULT_EMAIL_PROMPT`].
     pub email_ai_prompt: String,
+    /// Context awareness: observe the front app, window and browser tab
+    /// (locally) to learn which projects they belong to. Off by default.
+    pub context_enabled: bool,
+    /// Context awareness is on but collection is paused for now.
+    pub context_paused: bool,
+    /// The picker's order for an empty query. Smart needs context awareness.
+    pub task_ordering: Ordering,
+    /// Keep the last recognized project for a few minutes when the context
+    /// says nothing (see `quarter_core::context::guess`).
+    pub smart_matching: bool,
+    /// Read the active browser tab's URL (asks for Automation access).
+    pub context_browser: bool,
+    /// Read window titles (needs Accessibility access).
+    pub context_titles: bool,
+    /// Keep a local timeline of activity for Review Time suggestions.
+    pub context_timeline: bool,
+    /// Days of activity history kept; learned associations are kept apart.
+    pub context_retention_days: i64,
+    /// Seconds between context polls (app switches are seen at once).
+    pub context_poll_secs: u64,
+    /// Notify when work Quarter recognizes goes on without a timer. Needs
+    /// context awareness and notification permission.
+    pub remind_enabled: bool,
+    /// Minutes of untracked work before the reminder.
+    pub remind_minutes: i64,
+    /// Notify when work goes on in another project than the running timer's.
+    /// Same needs as `remind_enabled`, but independent of it.
+    pub remind_switch_enabled: bool,
+    /// Minutes in the other project before that reminder.
+    pub remind_switch_minutes: i64,
 }
 
 /// The editable part of the email AI draft's prompt. Due date, estimate, the
@@ -160,6 +202,21 @@ line 'Requested by <sender> on <date if known>'. \"project_id\": the most likely
 from the list below, or null if unsure.";
 
 impl Settings {
+    /// A timestamp's local time of day, in the chosen clock format.
+    pub fn time(&self, ts: Millis) -> String {
+        format::local_time(ts, utc_offset_secs(ts), self.twelve_hour)
+    }
+
+    /// Whether the picker uses Smart ordering right now.
+    pub fn smart_ordering(&self) -> bool {
+        self.context_enabled && self.task_ordering == Ordering::Smart
+    }
+
+    /// Whether context is being collected right now.
+    pub fn collecting_context(&self) -> bool {
+        self.context_enabled && !self.context_paused && quarter_platform::context::supported()
+    }
+
     /// The email AI draft's prompt, falling back to the default.
     pub fn email_prompt(&self) -> &str {
         match self.email_ai_prompt.trim() {
@@ -183,10 +240,24 @@ impl Default for Settings {
             ai_model: String::new(),
             ai_fallback: false,
             week_starts_monday: true,
+            twelve_hour: true,
             email_infer_due: true,
             email_infer_estimate: true,
             email_auto_draft: false,
             email_ai_prompt: String::new(),
+            context_enabled: false,
+            context_paused: false,
+            task_ordering: Ordering::MostRecent,
+            smart_matching: true,
+            context_browser: true,
+            context_titles: true,
+            context_timeline: true,
+            context_retention_days: 7,
+            context_poll_secs: 10,
+            remind_enabled: false,
+            remind_minutes: 3,
+            remind_switch_enabled: false,
+            remind_switch_minutes: 5,
         }
     }
 }
@@ -252,10 +323,38 @@ impl Settings {
             ai_model: get("ai.model").unwrap_or_default(),
             ai_fallback: get("ai.fallback").is_some_and(|v| v == "1"),
             week_starts_monday: get("review.week_start").is_none_or(|v| v != "sunday"),
+            twelve_hour: get("display.clock").is_none_or(|v| v != "24"),
             email_infer_due: get("email.infer_due").is_none_or(|v| v != "0"),
             email_infer_estimate: get("email.infer_estimate").is_none_or(|v| v != "0"),
             email_auto_draft: get("email.auto_draft").is_some_and(|v| v == "1"),
             email_ai_prompt: get("email.ai_prompt").unwrap_or_default(),
+            context_enabled: get("context.enabled").is_some_and(|v| v == "1"),
+            context_paused: get("context.paused").is_some_and(|v| v == "1"),
+            task_ordering: get("picker.ordering")
+                .and_then(|v| Ordering::parse(&v))
+                .unwrap_or(d.task_ordering),
+            smart_matching: get("context.smart_matching").is_none_or(|v| v != "0"),
+            context_browser: get("context.browser").is_none_or(|v| v != "0"),
+            context_titles: get("context.titles").is_none_or(|v| v != "0"),
+            context_timeline: get("context.timeline").is_none_or(|v| v != "0"),
+            context_retention_days: get("context.retention_days")
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|v| RETENTION_DAYS.contains(v))
+                .unwrap_or(d.context_retention_days),
+            context_poll_secs: get("context.poll_secs")
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|v| POLL_SECS.contains(v))
+                .unwrap_or(d.context_poll_secs),
+            remind_enabled: get("context.remind").is_some_and(|v| v == "1"),
+            remind_minutes: get("context.remind_minutes")
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|v| REMIND_MINUTES.contains(v))
+                .unwrap_or(d.remind_minutes),
+            remind_switch_enabled: get("context.remind_switch").is_some_and(|v| v == "1"),
+            remind_switch_minutes: get("context.remind_switch_minutes")
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|v| REMIND_MINUTES.contains(v))
+                .unwrap_or(d.remind_switch_minutes),
         }
     }
 
@@ -276,6 +375,7 @@ impl Settings {
             "review.week_start",
             if self.week_starts_monday { "monday" } else { "sunday" },
         )?;
+        store.set_setting("display.clock", if self.twelve_hour { "12" } else { "24" })?;
         store.set_setting("email.infer_due", if self.email_infer_due { "1" } else { "0" })?;
         store.set_setting(
             "email.infer_estimate",
@@ -285,7 +385,21 @@ impl Settings {
         // The default is stored as empty so it follows future app updates.
         let prompt = self.email_ai_prompt.trim();
         let prompt = if prompt == DEFAULT_EMAIL_PROMPT { "" } else { prompt };
-        store.set_setting("email.ai_prompt", prompt)
+        store.set_setting("email.ai_prompt", prompt)?;
+        let flag = |b: bool| if b { "1" } else { "0" };
+        store.set_setting("context.enabled", flag(self.context_enabled))?;
+        store.set_setting("context.paused", flag(self.context_paused))?;
+        store.set_setting("picker.ordering", self.task_ordering.key())?;
+        store.set_setting("context.smart_matching", flag(self.smart_matching))?;
+        store.set_setting("context.browser", flag(self.context_browser))?;
+        store.set_setting("context.titles", flag(self.context_titles))?;
+        store.set_setting("context.timeline", flag(self.context_timeline))?;
+        store.set_setting("context.retention_days", &self.context_retention_days.to_string())?;
+        store.set_setting("context.poll_secs", &self.context_poll_secs.to_string())?;
+        store.set_setting("context.remind", flag(self.remind_enabled))?;
+        store.set_setting("context.remind_minutes", &self.remind_minutes.to_string())?;
+        store.set_setting("context.remind_switch", flag(self.remind_switch_enabled))?;
+        store.set_setting("context.remind_switch_minutes", &self.remind_switch_minutes.to_string())
     }
 }
 
@@ -417,10 +531,24 @@ mod tests {
             ai_model: "gpt-x".into(),
             ai_fallback: true,
             week_starts_monday: false,
+            twelve_hour: false,
             email_infer_due: false,
             email_infer_estimate: false,
             email_auto_draft: true,
             email_ai_prompt: "Write tasks in Spanish.\n- Keep it short".into(),
+            context_enabled: true,
+            context_paused: true,
+            task_ordering: Ordering::Smart,
+            smart_matching: false,
+            context_browser: false,
+            context_titles: false,
+            context_timeline: false,
+            context_retention_days: 14,
+            context_poll_secs: 30,
+            remind_enabled: true,
+            remind_minutes: 10,
+            remind_switch_enabled: true,
+            remind_switch_minutes: 15,
         };
         s.save(&mut store).unwrap();
         if std::env::var_os("QUARTER_PROVIDER").is_none()
@@ -428,6 +556,33 @@ mod tests {
         {
             assert_eq!(Settings::load(&store), s);
         }
+    }
+
+    #[test]
+    fn context_awareness_is_off_and_ordering_most_recent_by_default() {
+        let store = Store::open_in_memory().unwrap();
+        let s = Settings::load(&store);
+        assert!(!s.context_enabled);
+        assert_eq!(s.task_ordering, Ordering::MostRecent);
+        assert_eq!(s.context_retention_days, 7);
+        assert!(s.smart_matching);
+        assert!(!s.smart_ordering());
+        // Smart needs context awareness.
+        let s = Settings { task_ordering: Ordering::Smart, ..s };
+        assert!(!s.smart_ordering());
+        assert!(Settings { context_enabled: true, ..s }.smart_ordering());
+    }
+
+    #[test]
+    fn remind_settings_are_off_by_default_and_reject_unknown_delays() {
+        let mut store = Store::open_in_memory().unwrap();
+        let s = Settings::load(&store);
+        assert_eq!((s.remind_enabled, s.remind_minutes), (false, 3));
+        store.set_setting("context.remind_minutes", "7").unwrap();
+        assert_eq!(Settings::load(&store).remind_minutes, 3);
+        assert_eq!((s.remind_switch_enabled, s.remind_switch_minutes), (false, 5));
+        store.set_setting("context.remind_switch_minutes", "7").unwrap();
+        assert_eq!(Settings::load(&store).remind_switch_minutes, 5);
     }
 
     #[test]

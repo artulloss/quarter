@@ -5,6 +5,7 @@
 //! function of its inputs and therefore trivially testable.
 
 pub mod catalog;
+pub mod context;
 pub mod format;
 pub mod mock;
 pub mod provider;

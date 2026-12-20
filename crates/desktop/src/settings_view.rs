@@ -1,11 +1,16 @@
 //! Settings window, in tabs: General (provider and credentials, open at
 //! login, updates), Time (rounding, start alignment, description prompt,
 //! auto-submit, week start), AI, Email (the AI draft for tasks from
-//! emails) and Shortcuts (view, record, revert and restore key bindings;
-//! changes apply at once, not with Save & Sync). One draft covers the other
+//! emails), Context (context awareness, Smart ordering, privacy controls,
+//! learned associations and exclusions) and Shortcuts (view, record, revert and restore key bindings;
+//! changes apply at once, not with Save & Sync). With `QUARTER_DEBUG` set there
+//! is also Debug (`debug_view.rs`). One draft covers the other
 //! tabs; Save & Sync saves them all.
 //!
-//! Keyboard: ⌘1–⌘5 pick a tab, ⌃⇥/⌃⇧⇥ cycle tabs, ⇥/⇧⇥ move between the
+//! On Context, the choices are saved like any setting; the lists below them
+//! (pin, forget, exclusions, clear history) apply at once.
+//!
+//! Keyboard: ⌘1–⌘6 pick a tab, ⌃⇥/⌃⇧⇥ cycle tabs, ⇥/⇧⇥ move between the
 //! current tab's fields, ←/→/space change a choice, ↵ or ⌘S
 //! saves and syncs, ⌘U checks for updates, ⌘L signs in to / out of ChatGPT,
 //! ⌘T tests AI, esc closes. On Shortcuts, ↑/↓ pick a row, ↵ records a new
@@ -15,18 +20,22 @@
 use gpui::ColorExt;
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Keystroke, SharedString,
-    Subscription, Window, actions, div, prelude::*, px,
+    Subscription, Task, Window, actions, div, prelude::*, px,
 };
 use quarter_core::{MINUTE, RoundingMode, RoundingPolicy};
 use quarter_platform::login_item::{self, LoginItemStatus};
+use quarter_platform::notify::{self, Permission};
 
 use crate::keymap::{self, GLOBAL_DEFAULT, GLOBAL_NAME, GLOBAL_PALETTE, Group, Keymap};
 use crate::model::{AppModel, SyncState};
 use crate::settings::{
-    self, ALIGN_INCREMENTS, AiKind, DEFAULT_EMAIL_PROMPT, INCREMENTS, ProviderKind, Settings,
+    self, ALIGN_INCREMENTS, AiKind, DEFAULT_EMAIL_PROMPT, INCREMENTS, POLL_SECS, ProviderKind,
+    REMIND_MINUTES, RETENTION_DAYS, Settings,
 };
 use crate::text_input::{InputChanged, InputColors, TextInput};
 use crate::theme::{Ellipsize, Theme};
+use quarter_core::context::{Ordering, Target};
+use quarter_storage::ExclusionKind;
 
 actions!(
     settings_view,
@@ -46,6 +55,7 @@ actions!(
         ShowTime,
         ShowAi,
         ShowEmail,
+        ShowContext,
         ShowShortcuts,
         RecordShortcut,
         RevertShortcut,
@@ -66,11 +76,19 @@ enum Tab {
     Time,
     Ai,
     Email,
+    Context,
     Shortcuts,
+    Debug,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [Tab::General, Tab::Time, Tab::Ai, Tab::Email, Tab::Shortcuts];
+    const ALL: [Tab; 7] =
+        [Tab::General, Tab::Time, Tab::Ai, Tab::Email, Tab::Context, Tab::Shortcuts, Tab::Debug];
+
+    /// The tabs to show; Debug is last and only there when `debug`.
+    fn visible(debug: bool) -> &'static [Tab] {
+        &Self::ALL[..Self::ALL.len() - usize::from(!debug)]
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -78,7 +96,9 @@ impl Tab {
             Tab::Time => "Time",
             Tab::Ai => "AI",
             Tab::Email => "Email",
+            Tab::Context => "Context",
             Tab::Shortcuts => "Shortcuts",
+            Tab::Debug => "Debug",
         }
     }
 
@@ -87,8 +107,9 @@ impl Tab {
     }
 
     fn step(self, delta: isize) -> Tab {
-        let n = Self::ALL.len() as isize;
-        Self::ALL[(self.index() as isize + delta).rem_euclid(n) as usize]
+        let tabs = Self::visible(crate::debug::enabled());
+        let n = tabs.len() as isize;
+        tabs[(self.index() as isize + delta).rem_euclid(n) as usize]
     }
 }
 
@@ -113,7 +134,7 @@ fn fields_for(tab: Tab, d: &Settings) -> Vec<Field> {
             if d.provider != ProviderKind::Local {
                 f.push(Field::AutoSubmit);
             }
-            f.push(Field::WeekStart);
+            f.extend([Field::WeekStart, Field::Clock]);
         }
         Tab::Ai => {
             f.push(Field::Ai);
@@ -140,8 +161,34 @@ fn fields_for(tab: Tab, d: &Settings) -> Vec<Field> {
                 ]);
             }
         }
+        Tab::Context => {
+            if quarter_platform::context::supported() {
+                f.push(Field::ContextEnabled);
+                if d.context_enabled {
+                    f.extend([
+                        Field::TaskOrdering,
+                        Field::SmartMatching,
+                        Field::ContextBrowser,
+                        Field::ContextTitles,
+                        Field::ContextTimeline,
+                    ]);
+                    if d.context_timeline {
+                        f.push(Field::ContextRetention);
+                    }
+                    f.push(Field::RemindEnabled);
+                    if d.remind_enabled {
+                        f.push(Field::RemindAfter);
+                    }
+                    f.push(Field::RemindSwitch);
+                    if d.remind_switch_enabled {
+                        f.push(Field::RemindSwitchAfter);
+                    }
+                    f.extend([Field::ContextPoll, Field::ExcludeKind, Field::ExcludeValue]);
+                }
+            }
+        }
         // Rows, not fields: see `shortcut_rows`.
-        Tab::Shortcuts => {}
+        Tab::Shortcuts | Tab::Debug => {}
     }
     f
 }
@@ -169,6 +216,7 @@ enum Field {
     AskDescription,
     AutoSubmit,
     WeekStart,
+    Clock,
     OpenAtLogin,
     Updates,
     Ai,
@@ -179,6 +227,31 @@ enum Field {
     EmailDue,
     EmailEstimate,
     EmailPrompt,
+    ContextEnabled,
+    TaskOrdering,
+    SmartMatching,
+    ContextBrowser,
+    ContextTitles,
+    ContextTimeline,
+    ContextRetention,
+    RemindEnabled,
+    RemindAfter,
+    RemindSwitch,
+    RemindSwitchAfter,
+    ContextPoll,
+    ExcludeKind,
+    ExcludeValue,
+}
+
+const EXCLUDE_KINDS: [ExclusionKind; 3] =
+    [ExclusionKind::Host, ExclusionKind::App, ExclusionKind::Workspace];
+
+fn exclude_kind_label(k: ExclusionKind) -> &'static str {
+    match k {
+        ExclusionKind::Host => "Site",
+        ExclusionKind::App => "App (bundle id)",
+        ExclusionKind::Workspace => "Workspace",
+    }
 }
 
 struct ShortcutState {
@@ -213,17 +286,21 @@ pub struct SettingsView {
     model: Entity<AppModel>,
     draft: Settings,
     tab: Tab,
+    /// Keeps the Debug tab current while it is open.
+    refresh: Option<Task<()>>,
     site: Entity<TextInput>,
     api_key: Entity<TextInput>,
     openai_key: Entity<TextInput>,
     ai_model: Entity<TextInput>,
     email_prompt: Entity<TextInput>,
+    exclude_value: Entity<TextInput>,
+    exclude_kind: ExclusionKind,
     notice_focus: FocusHandle,
     /// Tracked by the root element, so Settings keys keep working when the
     /// current tab has no fields or the focused field was just hidden.
     root_focus: FocusHandle,
     /// Focus handles for the choice fields (text fields use their input's).
-    choice_focus: [(Field, FocusHandle); 14],
+    choice_focus: [(Field, FocusHandle); 28],
     /// One handle per `shortcut_rows()` entry.
     row_focus: Vec<FocusHandle>,
     /// The Shortcuts row waiting for its new key, and the app-wide key
@@ -263,6 +340,7 @@ impl SettingsView {
             (Field::AskDescription, cx.focus_handle()),
             (Field::AutoSubmit, cx.focus_handle()),
             (Field::WeekStart, cx.focus_handle()),
+            (Field::Clock, cx.focus_handle()),
             (Field::OpenAtLogin, cx.focus_handle()),
             (Field::Updates, cx.focus_handle()),
             (Field::Ai, cx.focus_handle()),
@@ -270,6 +348,19 @@ impl SettingsView {
             (Field::EmailAutoDraft, cx.focus_handle()),
             (Field::EmailDue, cx.focus_handle()),
             (Field::EmailEstimate, cx.focus_handle()),
+            (Field::ContextEnabled, cx.focus_handle()),
+            (Field::TaskOrdering, cx.focus_handle()),
+            (Field::SmartMatching, cx.focus_handle()),
+            (Field::ContextBrowser, cx.focus_handle()),
+            (Field::ContextTitles, cx.focus_handle()),
+            (Field::ContextTimeline, cx.focus_handle()),
+            (Field::ContextRetention, cx.focus_handle()),
+            (Field::RemindEnabled, cx.focus_handle()),
+            (Field::RemindAfter, cx.focus_handle()),
+            (Field::RemindSwitch, cx.focus_handle()),
+            (Field::RemindSwitchAfter, cx.focus_handle()),
+            (Field::ContextPoll, cx.focus_handle()),
+            (Field::ExcludeKind, cx.focus_handle()),
         ];
         let openai_key = cx.new(|cx| TextInput::new(openai_key_placeholder(), colors, cx).masked());
         let ai_model = cx.new(|cx| {
@@ -282,10 +373,18 @@ impl SettingsView {
             input.set_text(draft.email_prompt(), cx);
             input
         });
+        let exclude_value =
+            cx.new(|cx| TextInput::new("e.g. bank.com, com.example.App, personal", colors, cx));
         let login_status = login_item::status();
         choice_focus[0].1.focus(window, cx);
         let release_model = model.clone();
         let subscriptions = vec![
+            // Notification permission may have changed in System Settings.
+            cx.observe_window_activation(window, |_, window, _| {
+                if window.is_window_active() {
+                    notify::check_permission();
+                }
+            }),
             cx.observe(&model, |_, _, cx| cx.notify()),
             // Shows or hides Reset to default.
             cx.subscribe(&email_prompt, |_, _, _: &InputChanged, cx| cx.notify()),
@@ -293,7 +392,7 @@ impl SettingsView {
                 this.theme = Theme::for_appearance(window.appearance());
                 let colors = input_colors(&this.theme);
                 let inputs = [&this.site, &this.api_key, &this.openai_key, &this.ai_model];
-                for input in inputs.into_iter().chain([&this.email_prompt]) {
+                for input in inputs.into_iter().chain([&this.email_prompt, &this.exclude_value]) {
                     input.update(cx, |i, cx| {
                         i.colors = colors;
                         cx.notify();
@@ -309,11 +408,14 @@ impl SettingsView {
             model,
             draft,
             tab: Tab::General,
+            refresh: None,
             site,
             api_key,
             openai_key,
             ai_model,
             email_prompt,
+            exclude_value,
+            exclude_kind: ExclusionKind::Host,
             notice_focus: cx.focus_handle(),
             root_focus: cx.focus_handle(),
             choice_focus,
@@ -352,6 +454,7 @@ impl SettingsView {
             Field::AiKey => self.openai_key.focus_handle(cx),
             Field::AiModel => self.ai_model.focus_handle(cx),
             Field::EmailPrompt => self.email_prompt.focus_handle(cx),
+            Field::ExcludeValue => self.exclude_value.focus_handle(cx),
             other => {
                 self.choice_focus.iter().find(|(f, _)| *f == other).map(|(_, h)| h.clone()).unwrap()
             }
@@ -416,6 +519,19 @@ impl SettingsView {
             self.message = None;
         }
         self.tab = tab;
+        if tab == Tab::Debug {
+            self.model.update(cx, |m, _| m.measure_accuracy());
+        }
+        self.refresh = (tab == Tab::Debug).then(|| {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
         self.stop_recording();
         self.confirm_restore = false;
         self.focus_first(window, cx);
@@ -545,6 +661,10 @@ impl SettingsView {
         self.set_tab(Tab::Ai, window, cx);
     }
 
+    fn show_context(&mut self, _: &ShowContext, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_tab(Tab::Context, window, cx);
+    }
+
     fn show_email(&mut self, _: &ShowEmail, window: &mut Window, cx: &mut Context<Self>) {
         self.set_tab(Tab::Email, window, cx);
     }
@@ -594,6 +714,7 @@ impl SettingsView {
             Field::AskDescription => d.ask_description = !d.ask_description,
             Field::AutoSubmit => d.auto_submit = !d.auto_submit,
             Field::WeekStart => d.week_starts_monday = !d.week_starts_monday,
+            Field::Clock => d.twelve_hour = !d.twelve_hour,
             Field::OpenAtLogin => self.login = !self.login,
             Field::Updates => d.auto_update = !d.auto_update,
             Field::Ai => d.ai = step(AiKind::ALL, d.ai, delta),
@@ -601,7 +722,34 @@ impl SettingsView {
             Field::EmailAutoDraft => d.email_auto_draft = !d.email_auto_draft,
             Field::EmailDue => d.email_infer_due = !d.email_infer_due,
             Field::EmailEstimate => d.email_infer_estimate = !d.email_infer_estimate,
-            Field::Site | Field::ApiKey | Field::AiKey | Field::AiModel | Field::EmailPrompt => {
+            Field::ContextEnabled => d.context_enabled = !d.context_enabled,
+            Field::TaskOrdering => {
+                d.task_ordering =
+                    step(&[Ordering::MostRecent, Ordering::Smart], d.task_ordering, delta)
+            }
+            Field::ContextBrowser => d.context_browser = !d.context_browser,
+            Field::SmartMatching => d.smart_matching = !d.smart_matching,
+            Field::ContextTitles => d.context_titles = !d.context_titles,
+            Field::ContextTimeline => d.context_timeline = !d.context_timeline,
+            Field::ContextRetention => {
+                d.context_retention_days = step(RETENTION_DAYS, d.context_retention_days, delta)
+            }
+            Field::RemindEnabled => d.remind_enabled = !d.remind_enabled,
+            Field::RemindAfter => d.remind_minutes = step(REMIND_MINUTES, d.remind_minutes, delta),
+            Field::RemindSwitch => d.remind_switch_enabled = !d.remind_switch_enabled,
+            Field::RemindSwitchAfter => {
+                d.remind_switch_minutes = step(REMIND_MINUTES, d.remind_switch_minutes, delta)
+            }
+            Field::ContextPoll => d.context_poll_secs = step(POLL_SECS, d.context_poll_secs, delta),
+            Field::ExcludeKind => {
+                self.exclude_kind = step(&EXCLUDE_KINDS, self.exclude_kind, delta)
+            }
+            Field::Site
+            | Field::ApiKey
+            | Field::AiKey
+            | Field::AiModel
+            | Field::EmailPrompt
+            | Field::ExcludeValue => {
                 return;
             }
         }
@@ -614,6 +762,12 @@ impl SettingsView {
         new.teamwork_site = self.site.read(cx).text().trim().to_string();
         new.ai_model = self.ai_model.read(cx).text().trim().to_string();
         new.email_ai_prompt = self.email_prompt.read(cx).text().trim().to_string();
+        let exclude = self.exclude_value.read(cx).text().trim().to_string();
+        if !exclude.is_empty() {
+            let kind = self.exclude_kind;
+            self.model.update(cx, |m, cx| m.exclude_context(kind, &exclude, cx));
+            self.exclude_value.update(cx, |i, cx| i.set_text("", cx));
+        }
         let openai_key = self.openai_key.read(cx).text().trim().to_string();
         if !openai_key.is_empty() {
             if let Err(e) = self.model.update(cx, |m, _| m.save_openai_key(&openai_key)) {
@@ -755,10 +909,24 @@ impl SettingsView {
                 Field::Align => "align",
                 Field::AskDescription => "ask",
                 Field::WeekStart => "week-start",
+                Field::Clock => "clock",
                 Field::OpenAtLogin => "login",
                 Field::Updates => "updates",
                 Field::Ai => "ai",
                 Field::AiFallback => "ai-fallback",
+                Field::ContextEnabled => "context",
+                Field::TaskOrdering => "ordering",
+                Field::SmartMatching => "smart-matching",
+                Field::ContextBrowser => "context-browser",
+                Field::ContextTitles => "context-titles",
+                Field::ContextTimeline => "context-timeline",
+                Field::ContextRetention => "context-retention",
+                Field::RemindEnabled => "remind",
+                Field::RemindAfter => "remind-after",
+                Field::RemindSwitch => "remind-switch",
+                Field::RemindSwitchAfter => "remind-switch-after",
+                Field::ContextPoll => "context-poll",
+                Field::ExcludeKind => "exclude-kind",
                 _ => "auto",
             })
             .key_context(CHOICE_CONTEXT)
@@ -1083,6 +1251,429 @@ impl SettingsView {
             .into_any_element()
     }
 
+    fn button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        label: impl Into<SharedString>,
+        on_click: impl Fn(&mut App) + 'static,
+    ) -> AnyElement {
+        let theme = &self.theme;
+        div()
+            .id(id.into())
+            .flex_none()
+            .h(px(22.))
+            .px_2()
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.bg)
+            .text_size(px(12.))
+            .text_color(theme.text)
+            .cursor_pointer()
+            .child(label.into())
+            .on_click(move |_, _, cx| on_click(cx))
+            .into_any_element()
+    }
+
+    fn section(&self, title: &str) -> AnyElement {
+        div()
+            .pt_2()
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(self.theme.muted)
+            .child(title.to_string())
+            .into_any_element()
+    }
+
+    fn context_rows(&self, window: &Window, cx: &App) -> Vec<AnyElement> {
+        let theme = self.theme;
+        let d = &self.draft;
+        let model = self.model.read(cx);
+        let mut rows = Vec::new();
+        if !quarter_platform::context::supported() {
+            rows.push(
+                div()
+                    .text_color(theme.muted)
+                    .child("Context awareness is not available on this platform yet")
+                    .into_any_element(),
+            );
+            return rows;
+        }
+        let on_off = |on: bool| if on { "On" } else { "Off" };
+        rows.push(self.row(
+            "Context awareness",
+            self.choice(Field::ContextEnabled, on_off(d.context_enabled).into(), window, cx),
+            Some(
+                "Learns which projects your apps, sites and workspaces belong to. Stays on this \
+                 Mac; no screenshots, keystrokes or page contents"
+                    .into(),
+            ),
+        ));
+        if !d.context_enabled {
+            return rows;
+        }
+        rows.push(self.row(
+            "Task order",
+            self.choice(Field::TaskOrdering, d.task_ordering.label().into(), window, cx),
+            Some(match d.task_ordering {
+                Ordering::MostRecent => "The picker lists recently tracked tasks first".into(),
+                Ordering::Smart => {
+                    "Tasks your current app, site or workspace points to come first (◆)".into()
+                }
+            }),
+        ));
+        rows.push(self.row(
+            "Smart matching",
+            self.choice(Field::SmartMatching, on_off(d.smart_matching).into(), window, cx),
+            Some(
+                "Keeps your last project for up to 3 minutes when Quarter can't tell what you're \
+                 on. Stays on this Mac."
+                    .into(),
+            ),
+        ));
+        let denied = model.context.browser_denied.clone();
+        rows.push(self.row(
+            "Browser tabs",
+            self.choice(Field::ContextBrowser, on_off(d.context_browser).into(), window, cx),
+            Some(match denied {
+                Some(app) if d.context_browser => format!(
+                    "{app} refused access: allow Quarter in System Settings › Privacy & Security › Automation"
+                ),
+                _ => "Site of the active tab in Safari and Chromium browsers (asks once per browser)"
+                    .into(),
+            }),
+        ));
+        let trusted = quarter_platform::context::accessibility_trusted();
+        rows.push(self.row(
+            "Window titles",
+            self.choice(Field::ContextTitles, on_off(d.context_titles).into(), window, cx),
+            Some(if d.context_titles && !trusted {
+                let page =
+                    quarter_platform::context::access_page(quarter_platform::context::os_version());
+                format!(
+                    "Needs access: turn on Quarter in System Settings › Privacy & Security › {page}"
+                )
+            } else {
+                "Finds editor workspaces and terminal folders".into()
+            }),
+        ));
+        if d.context_titles && !trusted {
+            rows.push(self.row(
+                "",
+                self.button("grant-ax", "Open System Settings…", |_| {
+                    quarter_platform::context::request_accessibility()
+                }),
+                None,
+            ));
+        }
+        rows.push(self.row(
+            "Activity timeline",
+            self.choice(
+                Field::ContextTimeline,
+                if d.context_timeline { "Keep" } else { "Don't keep" }.into(),
+                window,
+                cx,
+            ),
+            Some("Learns projects from tracked activity and helps Review Time".into()),
+        ));
+        if d.context_timeline {
+            rows.push(self.row(
+                "Keep history for",
+                self.choice(
+                    Field::ContextRetention,
+                    match d.context_retention_days {
+                        1 => "1 day".to_string(),
+                        n => format!("{n} days"),
+                    },
+                    window,
+                    cx,
+                ),
+                Some(
+                    "Tracked learning uses this history; explicit choices remain until forgotten"
+                        .into(),
+                ),
+            ));
+        }
+        let denied = model.reminder.permission == Permission::Denied;
+        let reminding = d.remind_enabled || d.remind_switch_enabled;
+        rows.push(
+            self.row(
+                "Remind me to track",
+                self.choice(Field::RemindEnabled, on_off(d.remind_enabled).into(), window, cx),
+                Some(
+                    if !notify::supported() {
+                        "Available in the installed app, not in development builds"
+                    } else if denied && d.remind_enabled {
+                        "Notifications are off for Quarter in System Settings"
+                    } else {
+                        "Suggests a task when you work without a timer"
+                    }
+                    .into(),
+                ),
+            ),
+        );
+        if d.remind_enabled {
+            let after = format!("{} minutes", d.remind_minutes);
+            rows.push(self.row(
+                "Remind after",
+                self.choice(Field::RemindAfter, after, window, cx),
+                None,
+            ));
+        }
+        rows.push(
+            self.row(
+                "Remind me to switch",
+                self.choice(
+                    Field::RemindSwitch,
+                    on_off(d.remind_switch_enabled).into(),
+                    window,
+                    cx,
+                ),
+                Some(
+                    if !notify::supported() {
+                        "Available in the installed app, not in development builds"
+                    } else if denied && d.remind_switch_enabled {
+                        "Notifications are off for Quarter in System Settings"
+                    } else {
+                        "When you work on another project than the one being tracked"
+                    }
+                    .into(),
+                ),
+            ),
+        );
+        if d.remind_switch_enabled {
+            let after = format!("{} minutes", d.remind_switch_minutes);
+            rows.push(self.row(
+                "Switch reminder after",
+                self.choice(Field::RemindSwitchAfter, after, window, cx),
+                None,
+            ));
+        }
+        if denied && reminding {
+            rows.push(self.row(
+                "",
+                self.button("notify-settings", "Open System Settings…", |_| {
+                    notify::open_system_settings()
+                }),
+                None,
+            ));
+        }
+        rows.push(self.row(
+            "Check every",
+            self.choice(Field::ContextPoll, format!("{} s", d.context_poll_secs), window, cx),
+            Some("App switches are noticed at once; this catches tab changes".into()),
+        ));
+
+        // ---- Applies at once ----
+        let m = self.model.clone();
+        let paused = model.settings.context_paused;
+        let saved_on = model.settings.context_enabled;
+        let status = if !saved_on {
+            "Not running yet: save to turn on".to_string()
+        } else if paused {
+            "Paused".to_string()
+        } else {
+            "Collecting".to_string()
+        };
+        let count = model.activity_count();
+        rows.push(
+            self.row(
+                "Status",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().ellipsize().child(status))
+                    .when(saved_on, |d| {
+                        let m = m.clone();
+                        d.child(self.button(
+                            "pause",
+                            if paused { "Resume" } else { "Pause" },
+                            move |cx| m.update(cx, |m, cx| m.set_context_paused(!paused, cx)),
+                        ))
+                    })
+                    .into_any_element(),
+                None,
+            ),
+        );
+        rows.push(
+            self.row(
+                "History",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(match count {
+                        0 => "No activity recorded".to_string(),
+                        1 => "1 stretch of activity".to_string(),
+                        n => format!("{n} stretches of activity"),
+                    }))
+                    .when(count > 0, |d| {
+                        let m = m.clone();
+                        d.child(self.button("clear-history", "Clear", move |cx| {
+                            m.update(cx, |m, cx| m.clear_activity(cx))
+                        }))
+                    })
+                    .into_any_element(),
+                None,
+            ),
+        );
+
+        let assocs = model.associations();
+        rows.push(self.section(&format!("Learned ({})", assocs.len())));
+        if assocs.is_empty() {
+            rows.push(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme.faint)
+                    .child(
+                        "Track time while working or start tasks from the picker to teach Quarter \
+                         which project a context belongs to. ⌘P in the picker pins the current \
+                         context to a task.",
+                    )
+                    .into_any_element(),
+            );
+        }
+        for row in crate::context::shown_rows(&assocs) {
+            let a = &row.association;
+            let target =
+                model.target_label(a.target).unwrap_or_else(|| "(no longer available)".into());
+            let level = match a.target {
+                Target::Project(_) => "project",
+                Target::Task(_) => "task",
+            };
+            let detail = if a.pinned {
+                "pinned".to_string()
+            } else {
+                let mut parts = Vec::new();
+                // Learned from time alone: no choices to count.
+                if a.positive > 0 || a.tracked_support <= 0.0 {
+                    parts.push(format!("{}×", a.positive));
+                }
+                if a.wrong_block {
+                    parts.push("marked “Not this”".into());
+                }
+                if a.negative > 0 {
+                    parts.push(format!("{} rejected", a.negative));
+                }
+                if a.tracked_support > 0.0 {
+                    parts.push("learned from tracked time".into());
+                }
+                parts.join(" · ")
+            };
+            // By identity, so a click can't land on another row's button.
+            let id = |action: &str| {
+                let (kind, target) = (a.key.kind.as_str(), a.target.kind_str());
+                SharedString::from(format!(
+                    "{action}-{kind}-{}-{target}-{}",
+                    a.key.value,
+                    a.target.id()
+                ))
+            };
+            let pin_row = row.clone();
+            let forget_row = row.clone();
+            let pinned = a.pinned;
+            let (m1, m2) = (m.clone(), m.clone());
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().ellipsize().child(format!("{} → {target}", a.key.value)))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.faint)
+                                    .ellipsize()
+                                    .child(format!("{} · {level} · {detail}", a.key.kind.label())),
+                            ),
+                    )
+                    .child(self.button(
+                        id("pin"),
+                        if pinned { "Unpin" } else { "Pin" },
+                        move |cx| {
+                            m1.update(cx, |m, cx| m.set_association_pinned(&pin_row, !pinned, cx))
+                        },
+                    ))
+                    .child(self.button(id("forget"), "Forget", move |cx| {
+                        m2.update(cx, |m, cx| m.forget_association(&forget_row, cx))
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if !assocs.is_empty() {
+            let m = m.clone();
+            rows.push(self.row(
+                "",
+                self.button("forget-all", "Forget Everything Learned", move |cx| {
+                    m.update(cx, |m, cx| m.forget_all_associations(cx))
+                }),
+                None,
+            ));
+        }
+
+        let ex = &model.context.exclusions;
+        rows.push(self.section("Never observe"));
+        let excluded: Vec<(ExclusionKind, String)> = ex
+            .hosts
+            .iter()
+            .map(|v| (ExclusionKind::Host, v.clone()))
+            .chain(ex.apps.iter().map(|v| (ExclusionKind::App, v.clone())))
+            .chain(ex.workspaces.iter().map(|v| (ExclusionKind::Workspace, v.clone())))
+            .collect();
+        for (i, (kind, value)) in excluded.into_iter().enumerate() {
+            let m = m.clone();
+            let v = value.clone();
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .ellipsize()
+                            .child(format!("{value}  ·  {}", exclude_kind_label(kind))),
+                    )
+                    .child(self.button(("unexclude", i as u64), "Remove", move |cx| {
+                        m.update(cx, |m, cx| m.remove_exclusion(kind, &v, cx))
+                    }))
+                    .into_any_element(),
+            );
+        }
+        rows.push(self.row(
+            "Exclude",
+            self.choice(
+                Field::ExcludeKind,
+                exclude_kind_label(self.exclude_kind).into(),
+                window,
+                cx,
+            ),
+            None,
+        ));
+        rows.push(self.row(
+            "",
+            self.text_field(&self.exclude_value, window, cx),
+            Some(
+                "Added on Save; also forgets what was recorded for it. In the picker, > Exclude \
+                 excludes what you are looking at. Private browser windows are always skipped"
+                    .into(),
+            ),
+        ));
+        rows
+    }
+
     fn tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = &self.theme;
         div()
@@ -1094,12 +1685,13 @@ impl SettingsView {
             .gap_1()
             .border_b_1()
             .border_color(theme.border)
-            .children(Tab::ALL.into_iter().enumerate().map(|(i, tab)| {
+            .children(Tab::visible(crate::debug::enabled()).iter().enumerate().map(|(i, &tab)| {
                 let active = tab == self.tab;
                 div()
                     .id(tab.label())
                     .h(px(26.))
-                    .px_3()
+                    // Seven tabs only just fit.
+                    .px(px(if crate::debug::enabled() { 7. } else { 12. }))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1108,18 +1700,23 @@ impl SettingsView {
                     .when(active, |d| d.bg(theme.selection).font_weight(FontWeight::MEDIUM))
                     .text_color(if active { theme.text } else { theme.muted })
                     .child(tab.label())
-                    .child(div().text_size(px(11.)).text_color(theme.faint).child(
-                        crate::keymap::label(
-                            [
-                                "settings.tab_general",
-                                "settings.tab_time",
-                                "settings.tab_ai",
-                                "settings.tab_email",
-                                "settings.tab_shortcuts",
-                            ][i],
-                            cx,
-                        ),
-                    ))
+                    .children(
+                        [
+                            "settings.tab_general",
+                            "settings.tab_time",
+                            "settings.tab_ai",
+                            "settings.tab_email",
+                            "settings.tab_context",
+                            "settings.tab_shortcuts",
+                        ]
+                        .get(i)
+                        .map(|id| {
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme.faint)
+                                .child(crate::keymap::label(id, cx))
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| this.set_tab(tab, window, cx)))
             }))
             .into_any_element()
@@ -1235,6 +1832,12 @@ impl SettingsView {
                     format!("Review Time pages by week: {}", keys.join(", "))
                 }
             }),
+        ));
+        let clock = if d.twelve_hour { "12-hour (2:30 PM)" } else { "24-hour (14:30)" };
+        rows.push(self.row(
+            "Show times as",
+            self.choice(Field::Clock, clock.into(), window, cx),
+            None,
         ));
         rows
     }
@@ -1433,7 +2036,9 @@ impl Render for SettingsView {
             Tab::Time => self.time_rows(window, cx),
             Tab::Ai => self.ai_rows(window, cx),
             Tab::Email => self.email_rows(window, cx),
+            Tab::Context => self.context_rows(window, cx),
             Tab::Shortcuts => vec![self.shortcut_tab(window, cx)],
+            Tab::Debug => crate::debug_view::rows(&self.model, &theme, cx),
         };
         if let Some(row) = self.recording
             && !self.row_focus[row].is_focused(window)
@@ -1469,6 +2074,7 @@ impl Render for SettingsView {
             .on_action(cx.listener(Self::show_time))
             .on_action(cx.listener(Self::show_ai))
             .on_action(cx.listener(Self::show_email))
+            .on_action(cx.listener(Self::show_context))
             .on_action(cx.listener(Self::show_shortcuts))
             .on_action(cx.listener(Self::record_shortcut))
             .on_action(cx.listener(Self::revert_shortcut))
@@ -1578,6 +2184,13 @@ mod tests {
     }
 
     #[test]
+    fn debug_tab_is_last_and_only_when_enabled() {
+        assert!(!Tab::visible(false).contains(&Tab::Debug));
+        assert_eq!(Tab::visible(false).len(), 6);
+        assert_eq!(Tab::visible(true).last(), Some(&Tab::Debug));
+    }
+
+    #[test]
     fn time_tab_order() {
         assert_eq!(
             fields_for(
@@ -1590,7 +2203,8 @@ mod tests {
                 Field::Align,
                 Field::AskDescription,
                 Field::AutoSubmit,
-                Field::WeekStart
+                Field::WeekStart,
+                Field::Clock
             ]
         );
     }
@@ -1599,7 +2213,13 @@ mod tests {
     fn local_time_settings_omit_submission_fields() {
         assert_eq!(
             fields_for(Tab::Time, &Settings::default()),
-            vec![Field::Increment, Field::Mode, Field::AskDescription, Field::WeekStart]
+            vec![
+                Field::Increment,
+                Field::Mode,
+                Field::AskDescription,
+                Field::WeekStart,
+                Field::Clock
+            ]
         );
     }
 
@@ -1629,6 +2249,49 @@ mod tests {
         assert_eq!(
             fields_for(Tab::Email, &d),
             vec![Field::EmailAutoDraft, Field::EmailDue, Field::EmailEstimate, Field::EmailPrompt]
+        );
+    }
+
+    #[test]
+    fn context_tab_shows_details_only_when_on() {
+        if !quarter_platform::context::supported() {
+            return;
+        }
+        let mut d = Settings::default();
+        assert_eq!(fields_for(Tab::Context, &d), vec![Field::ContextEnabled]);
+        d.context_enabled = true;
+        assert_eq!(
+            fields_for(Tab::Context, &d),
+            vec![
+                Field::ContextEnabled,
+                Field::TaskOrdering,
+                Field::SmartMatching,
+                Field::ContextBrowser,
+                Field::ContextTitles,
+                Field::ContextTimeline,
+                Field::ContextRetention,
+                Field::RemindEnabled,
+                Field::RemindSwitch,
+                Field::ContextPoll,
+                Field::ExcludeKind,
+                Field::ExcludeValue
+            ]
+        );
+        d.context_timeline = false;
+        assert!(!fields_for(Tab::Context, &d).contains(&Field::ContextRetention));
+        d.remind_enabled = true;
+        let fields = fields_for(Tab::Context, &d);
+        let at = fields.iter().position(|f| *f == Field::ContextTimeline).unwrap();
+        assert_eq!(
+            fields[at + 1..at + 4],
+            [Field::RemindEnabled, Field::RemindAfter, Field::RemindSwitch]
+        );
+        d.remind_enabled = false;
+        d.remind_switch_enabled = true;
+        let fields = fields_for(Tab::Context, &d);
+        assert_eq!(
+            fields[at + 1..at + 4],
+            [Field::RemindEnabled, Field::RemindSwitch, Field::RemindSwitchAfter]
         );
     }
 

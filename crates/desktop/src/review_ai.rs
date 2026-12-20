@@ -126,6 +126,7 @@ impl AppModel {
             entries: &day.entries,
             day_start: day.start,
             running: day.running,
+            twelve_hour: self.settings.twelve_hour,
             resolve: &resolve,
         };
         timeedit::plan(&ctx, ops)
@@ -192,6 +193,12 @@ impl AppModel {
             "\n\nDAY UNDER REVIEW: {} (times below are local, 24-hour).\n",
             format::local_date(day.start + 12 * HOUR, off)
         ));
+        if self.settings.twelve_hour {
+            s.push_str(
+                "In \"reply\", write times as 12-hour with AM/PM (2:05 PM). Operations \
+                 still use 24-hour \"HH:MM\".\n",
+            );
+        }
         let now = now_ms();
         if now >= day.start && now < day.start + 24 * HOUR {
             s.push_str(&format!("Current time: {}\n", t(now)));

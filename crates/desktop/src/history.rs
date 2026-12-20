@@ -25,6 +25,12 @@
 //!   in follow-ups, then ⌘↵ (or ↵ on an empty line) applies it and esc
 //!   discards it. ⌘Z undoes the last applied edit.
 //!
+//! * With Context Awareness and its activity timeline on, a strip above the
+//!   table points out time that looks worked but untracked ("You appear to
+//!   have worked on WSP between 14:15 and 15:00 without a timer") or tracked
+//!   on another project. `A` adds untracked time as a draft (an edit, so ⌘Z
+//!   undoes it), `N` dismisses. Nothing is added without that confirmation.
+//!
 //! Actual time is never changed: the edit bar sets the billable override, and
 //! chat edits supersede entries (kept and restorable) with new ones.
 
@@ -71,7 +77,9 @@ actions!(
         MergeApply,
         MergeCancel,
         PrevWeek,
-        NextWeek
+        NextWeek,
+        AcceptSuggestion,
+        DismissSuggestion
     ]
 );
 
@@ -1121,6 +1129,136 @@ impl HistoryView {
     }
 
     /// `T`: comments and completion for the selected entry's task.
+    /// Untracked / misfiled time in the shown week, from the activity timeline.
+    fn suggestions(&self, cx: &App) -> Vec<quarter_core::context::ReviewSuggestion> {
+        let model = self.model.read(cx);
+        let (start, end) = model.history_week();
+        model.review_suggestions(start, end)
+    }
+
+    /// `A`: add the first suggestion's time as a draft.
+    fn accept_suggestion(&mut self, _: &AcceptSuggestion, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self
+            .suggestions(cx)
+            .into_iter()
+            .find(|s| s.kind == quarter_core::context::SuggestionKind::Untracked)
+        else {
+            return;
+        };
+        let result = self.model.update(cx, |m, cx| m.accept_suggestion(&s, cx));
+        self.notice = Some(match result {
+            Ok(summary) => format!("{summary}{}", undo_suffix()),
+            Err(e) => e,
+        });
+        cx.notify();
+    }
+
+    /// `N`: dismiss the first suggestion.
+    fn dismiss_suggestion(
+        &mut self,
+        _: &DismissSuggestion,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(s) = self.suggestions(cx).into_iter().next() {
+            self.model.update(cx, |m, cx| m.dismiss_suggestion(&s, cx));
+        }
+    }
+
+    fn render_suggestion(
+        &self,
+        s: &quarter_core::context::ReviewSuggestion,
+        more: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use quarter_core::context::SuggestionKind;
+        let theme = self.theme;
+        let model = self.model.read(cx);
+        let when = |ts| model.settings.time(ts);
+        let day = format::local_day_label(s.start, utc_offset_secs(s.start));
+        let project = model
+            .catalog
+            .project(s.project)
+            .map_or_else(|| "a project".to_string(), |p| p.name.clone());
+        let span = format!("{day} {}–{}", when(s.start), when(s.end));
+        let (text, can_add) = match s.kind {
+            SuggestionKind::Untracked => {
+                let task = model
+                    .suggestion_task(s)
+                    .and_then(|t| model.catalog.task(t))
+                    .map(|t| t.name.clone());
+                (
+                    format!(
+                        "You appear to have worked on {project} ({}) {span} without a timer{}",
+                        s.label,
+                        task.map_or(String::new(), |t| format!(" · add to “{t}”?")),
+                    ),
+                    model.suggestion_task(s).is_some(),
+                )
+            }
+            SuggestionKind::Misclassified { tracked, .. } => {
+                let other = model.catalog.project(tracked).map_or("another project", |p| &p.name);
+                (
+                    format!(
+                        "{span} was tracked on {other}, but your activity ({}) points to {project}",
+                        s.label
+                    ),
+                    false,
+                )
+            }
+        };
+        let add = crate::keymap::label("review.accept_suggestion", cx);
+        let dismiss = crate::keymap::label("review.dismiss_suggestion", cx);
+        let button = |id: &'static str, label: String| {
+            div()
+                .id(id)
+                .flex_none()
+                .h(px(22.))
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.bg)
+                .text_size(px(12.))
+                .cursor_pointer()
+                .child(label)
+        };
+        let with_key = |text: &str, key: &str| {
+            if key.is_empty() { text.to_string() } else { format!("{text}  {key}") }
+        };
+        div()
+            .flex_none()
+            .px(px(PAD_X))
+            .py_2()
+            .flex()
+            .items_center()
+            .gap_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.surface)
+            .text_size(px(12.))
+            .child(div().flex_none().text_color(theme.accent).child("◆"))
+            .child(div().flex_1().min_w_0().child(text))
+            .when(more > 0, |d| {
+                d.child(div().flex_none().text_color(theme.faint).child(format!("+{more} more")))
+            })
+            .when(can_add, |d| {
+                d.child(button("accept-suggestion", with_key("Add draft", &add)).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.accept_suggestion(&AcceptSuggestion, window, cx)
+                    }),
+                ))
+            })
+            .child(button("dismiss-suggestion", with_key("Dismiss", &dismiss)).on_click(
+                cx.listener(|this, _, window, cx| {
+                    this.dismiss_suggestion(&DismissSuggestion, window, cx)
+                }),
+            ))
+            .into_any_element()
+    }
+
     fn open_task(&mut self, _: &OpenTask, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(s) = self.selected_session(cx).filter(|s| s.provider != LOCAL_PROVIDER) {
             self.model.update(cx, |m, cx| m.open_task(s.task_id, cx));
@@ -1150,6 +1288,9 @@ impl HistoryView {
         let theme = &self.theme;
         let model = self.model.read(cx);
         let rounding = model.settings.rounding;
+        let twelve_hour = model.settings.twelve_hour;
+        // Fits "12:10 PM–12:55 PM" / "12:10–12:55".
+        let range_width = if twelve_hour { 136. } else { 96. };
         let mut list = div().id("preview").flex_1().min_h_0().overflow_y_scroll().flex().flex_col();
         let header = |text: String, color: Hsla| {
             div()
@@ -1213,10 +1354,10 @@ impl HistoryView {
                         .when(r.change == RowChange::New, |d| d.bg(theme.row_selected))
                         .when(removed, |d| d.text_color(theme.faint).line_through())
                         .child(div().w(px(12.)).flex_none().text_color(color).child(mark))
-                        .child(div().w(px(96.)).flex_none().child(format!(
+                        .child(div().w(px(range_width)).flex_none().child(format!(
                             "{}–{}",
-                            timeedit::clock(r.started_at - day),
-                            timeedit::clock(r.ended_at - day)
+                            format::time_of_day(r.started_at - day, twelve_hour),
+                            format::time_of_day(r.ended_at - day, twelve_hour)
                         )))
                         .child(
                             div()
@@ -1561,9 +1702,17 @@ impl Render for HistoryView {
         let theme = self.theme;
         let cols = visible_columns(f32::from(window.viewport_size().width));
         let selected_ix = self.selected_index(cx);
+        let suggestions = self.suggestions(cx);
+        // Untracked time first: it is the one `A` acts on.
+        let first = suggestions
+            .iter()
+            .find(|s| s.kind == quarter_core::context::SuggestionKind::Untracked)
+            .or(suggestions.first())
+            .cloned();
+        let suggestion_strip = first.map(|s| self.render_suggestion(&s, suggestions.len() - 1, cx));
         let model = self.model.read(cx);
         let now = now_ms();
-        let when = |ts| format::local_hm(ts, utc_offset_secs(ts));
+        let when = |ts| model.settings.time(ts);
         let items = group_by_day(&model.sessions, day_start);
         let today = day_start(now);
         let (week, week_end) = model.history_week();
@@ -1705,7 +1854,7 @@ impl Render for HistoryView {
             };
             let start = match was.started_at {
                 Some(t) if t != s.submit_start => {
-                    format!("{} · ", format::local_hm(t, utc_offset_secs(t)))
+                    format!("{} · ", when(t))
                 }
                 _ => String::new(),
             };
@@ -1714,13 +1863,8 @@ impl Render for HistoryView {
                 theme.muted,
             )
         } else if let Some(s) = selected.filter(|s| s.submit_start != s.started_at) {
-            let off = utc_offset_secs(s.started_at);
             (
-                format!(
-                    "Started {} · submitted as {}",
-                    format::local_hm(s.started_at, off),
-                    format::local_hm(s.submit_start, utc_offset_secs(s.submit_start))
-                ),
+                format!("Started {} · submitted as {}", when(s.started_at), when(s.submit_start)),
                 theme.muted,
             )
         } else if selected.is_some_and(|s| s.provider == LOCAL_PROVIDER) || model.provider.is_none()
@@ -1996,6 +2140,7 @@ impl Render for HistoryView {
                         )))
                     }),
             )
+            .children(suggestion_strip)
             .child(
                 // The table owns keyboard focus; the edit bar sits outside it
                 // so letter shortcuts never fire while typing.
@@ -2019,6 +2164,8 @@ impl Render for HistoryView {
                     .on_action(cx.listener(Self::merge_cancel))
                     .on_action(cx.listener(Self::prev_week))
                     .on_action(cx.listener(Self::next_week))
+                    .on_action(cx.listener(Self::accept_suggestion))
+                    .on_action(cx.listener(Self::dismiss_suggestion))
                     .flex_1()
                     .min_h_0()
                     .flex()

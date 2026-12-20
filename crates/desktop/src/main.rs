@@ -3,6 +3,9 @@
 mod activity;
 mod ai;
 mod autopilot;
+mod context;
+mod debug;
+mod debug_view;
 mod demo;
 mod email;
 mod email_view;
@@ -12,6 +15,7 @@ mod model;
 mod palette;
 #[cfg(feature = "reel")]
 mod reel;
+mod reminder;
 mod review_ai;
 mod review_list;
 mod settings;

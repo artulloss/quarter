@@ -1,5 +1,5 @@
 //! Operating-system integration: menu bar / tray, global hotkey, sleep/wake
-//! notifications, app activation policy, data paths and local time.
+//! events, reminder notifications, app activation policy, data paths and local time.
 //!
 //! The desktop crate only sees [`PlatformEvent`]s and a small control surface
 //! ([`Integration::set_tracking`]). Everything OS-specific lives here.
@@ -7,20 +7,26 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub mod context;
+#[cfg(target_os = "macos")]
+mod context_macos;
 mod hotkey;
 mod icon;
 #[cfg(target_os = "macos")]
 mod keychain;
 #[cfg(target_os = "macos")]
 mod macos;
+pub mod notify;
+#[cfg(target_os = "macos")]
+mod notify_macos;
 #[cfg(not(target_os = "macos"))]
 mod unsupported;
 
 pub use hotkey::parse_hotkey;
 #[cfg(target_os = "macos")]
-pub use macos::{Integration, hide_from_dock, login_item};
+pub use macos::{Integration, hide_from_dock, login_item, show_in_dock};
 #[cfg(not(target_os = "macos"))]
-pub use unsupported::{Integration, hide_from_dock, login_item};
+pub use unsupported::{Integration, hide_from_dock, login_item, show_in_dock};
 
 /// Events forwarded to the application through its event sink, without polling.
 /// OS callbacks originate on the main thread; activity can change on workers.

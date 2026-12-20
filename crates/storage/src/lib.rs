@@ -68,7 +68,21 @@ pub enum LocalItem {
     Task(TaskId),
 }
 
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 13;
+const MIGRATE_V13: &str =
+    "ALTER TABLE activity_intervals ADD COLUMN guess_source TEXT NOT NULL DEFAULT 'exact';";
+const MIGRATE_V12: &str = "
+ALTER TABLE context_associations ADD COLUMN wrong_block INTEGER NOT NULL DEFAULT 0;
+UPDATE context_associations SET wrong_block = 1
+ WHERE negative >= 3 AND pinned = 0 AND 2.0 * positive <= 2.5 * negative;
+CREATE TABLE context_forget (
+ provider TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL,
+ target_kind TEXT NOT NULL, target_id INTEGER NOT NULL, cutoff INTEGER NOT NULL,
+ PRIMARY KEY(provider, kind, value, target_kind, target_id)
+);
+CREATE TABLE context_revision (revision INTEGER NOT NULL);
+INSERT INTO context_revision VALUES (0);
+";
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -223,6 +237,49 @@ WHERE remote_id IS NOT NULL OR prev_remote_id IS NOT NULL
 UPDATE sessions SET sent_billable = 1 WHERE sent_ms IS NOT NULL;
 "#;
 
+/// v11: context awareness (opt-in, local only). Learned context → project/
+/// task associations (kept until forgotten), the activity timeline (pruned
+/// to the retention setting) and the user's exclusions. Targets are local
+/// ids of `provider`.
+const MIGRATE_V11: &str = r#"
+CREATE TABLE context_associations (
+    id              INTEGER PRIMARY KEY,
+    provider        TEXT    NOT NULL,
+    kind            TEXT    NOT NULL,
+    value           TEXT    NOT NULL,
+    target_kind     TEXT    NOT NULL CHECK (target_kind IN ('project', 'task')),
+    target_id       INTEGER NOT NULL,
+    positive        INTEGER NOT NULL DEFAULT 0,
+    negative        INTEGER NOT NULL DEFAULT 0,
+    observations    INTEGER NOT NULL DEFAULT 0,
+    last_confirmed  INTEGER,
+    last_seen       INTEGER NOT NULL,
+    pinned          INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (provider, kind, value, target_kind, target_id)
+);
+CREATE INDEX context_associations_key ON context_associations (provider, kind, value);
+CREATE TABLE activity_intervals (
+    id           INTEGER PRIMARY KEY,
+    started_at   INTEGER NOT NULL UNIQUE,
+    ended_at     INTEGER NOT NULL CHECK (ended_at >= started_at),
+    state        TEXT    NOT NULL CHECK (state IN ('active', 'idle')),
+    app          TEXT    NOT NULL DEFAULT '',
+    app_name     TEXT    NOT NULL DEFAULT '',
+    label        TEXT    NOT NULL DEFAULT '',
+    keys         TEXT    NOT NULL DEFAULT '',
+    provider     TEXT,
+    target_kind  TEXT,
+    target_id    INTEGER,
+    confidence   REAL    NOT NULL DEFAULT 0
+);
+CREATE INDEX activity_intervals_end ON activity_intervals (ended_at);
+CREATE TABLE context_exclusions (
+    kind   TEXT NOT NULL CHECK (kind IN ('app', 'host', 'workspace')),
+    value  TEXT NOT NULL,
+    PRIMARY KEY (kind, value)
+);
+"#;
+
 /// Whether a session (the `sessions` row in scope) is billable: the choice
 /// made in review, else its task's default, else billable.
 const BILLABLE: &str = "COALESCE(sessions.billable,
@@ -298,6 +355,24 @@ pub enum SubmitStatus {
 }
 
 impl SubmitStatus {
+    pub const ALL: [SubmitStatus; 15] = [
+        SubmitStatus::Draft,
+        SubmitStatus::Queued,
+        SubmitStatus::Sending,
+        SubmitStatus::Sent,
+        SubmitStatus::Failed,
+        SubmitStatus::Discarded,
+        SubmitStatus::Superseded,
+        SubmitStatus::Edited,
+        SubmitStatus::Resync,
+        SubmitStatus::Updating,
+        SubmitStatus::UpdateFailed,
+        SubmitStatus::MarkedDelete,
+        SubmitStatus::Delete,
+        SubmitStatus::Deleting,
+        SubmitStatus::DeleteFailed,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             SubmitStatus::Draft => "draft",
@@ -583,6 +658,45 @@ impl Store {
         if version < 10 {
             tx.execute_batch(MIGRATE_V10)?;
         }
+        if version < 11 {
+            tx.execute_batch(MIGRATE_V11)?;
+        }
+        if version < 12 {
+            tx.execute_batch(MIGRATE_V12)?;
+        }
+        if version < 13 {
+            tx.execute_batch(MIGRATE_V13)?;
+        }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS context_privacy_revision (revision INTEGER NOT NULL);
+             INSERT INTO context_privacy_revision SELECT 0
+              WHERE NOT EXISTS (SELECT 1 FROM context_privacy_revision);",
+        )?;
+        // What the learned time totals depend on. Dropping a cutoff changes
+        // nothing by itself: it only happens along with the activity it
+        // covered, and whoever deletes that bumps the revisions when needed.
+        let revisions: [(&str, &str, &[&str]); 2] = [
+            (
+                "context_revision",
+                "context_revision",
+                &["sessions", "active_timer", "context_forget", "context_exclusions", "settings"],
+            ),
+            ("context_privacy_revision", "privacy", &["context_forget", "context_exclusions"]),
+        ];
+        for (revision, prefix, tables) in revisions {
+            for table in tables {
+                for operation in ["INSERT", "UPDATE", "DELETE"] {
+                    if *table == "context_forget" && operation == "DELETE" {
+                        continue;
+                    }
+                    tx.execute_batch(&format!(
+                        "CREATE TRIGGER IF NOT EXISTS {prefix}_{table}_{operation}
+                         AFTER {operation} ON {table}
+                         BEGIN UPDATE {revision} SET revision = revision + 1; END;"
+                    ))?;
+                }
+            }
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self { conn })
@@ -629,6 +743,36 @@ impl Store {
         write_state(&tx, &change.state)?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Undoes a switch made at `at`: `from` runs again. The `session` the
+    /// switch recorded for it (`None`: too short to keep) is removed and the
+    /// timer continues from its start, unless that session was changed or may
+    /// have reached the provider; then it stays and the timer continues from
+    /// `at`. Returns the running timer.
+    pub fn undo_switch(
+        &mut self,
+        session: Option<i64>,
+        from: ActiveTimer,
+        at: Millis,
+    ) -> Result<ActiveTimer> {
+        let tx = self.conn.transaction()?;
+        let rejoined = match session {
+            None => true,
+            Some(id) => {
+                tx.execute(
+                    "DELETE FROM sessions
+                     WHERE id = ?1 AND status IN ('draft', 'queued') AND attempts = 0
+                       AND remote_id IS NULL AND note = '' AND billable_ms IS NULL
+                       AND billable IS NULL AND edit_id IS NULL",
+                    [id],
+                )? == 1
+            }
+        };
+        let timer = if rejoined { from } else { ActiveTimer { started_at: at, ..from } };
+        write_state(&tx, &TimerState::Running(timer))?;
+        tx.commit()?;
+        Ok(timer)
     }
 
     // ---- Sessions / review ------------------------------------------------------
@@ -1799,6 +1943,9 @@ fn write_state(tx: &Transaction<'_>, state: &TimerState) -> Result<()> {
     )?;
     Ok(())
 }
+
+mod context;
+pub use context::{AssociationRow, ExclusionKind};
 
 #[cfg(test)]
 mod tests;

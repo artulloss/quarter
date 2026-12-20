@@ -19,7 +19,25 @@ pub fn human(ms: Millis) -> String {
     }
 }
 
+/// Time of day for an offset from local midnight, as shown to people:
+/// `2:05 PM`, or `14:05` when not `twelve_hour`. Wraps past midnight.
+pub fn time_of_day(since_midnight: Millis, twelve_hour: bool) -> String {
+    let minutes = since_midnight.div_euclid(MINUTE).rem_euclid(24 * 60);
+    let (h, m) = (minutes / 60, minutes % 60);
+    if !twelve_hour {
+        return format!("{h:02}:{m:02}");
+    }
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+    format!("{h12}:{m:02} {}", if h < 12 { "AM" } else { "PM" })
+}
+
+/// [`time_of_day`] for a UTC timestamp shifted by `offset_secs`.
+pub fn local_time(ts: Millis, offset_secs: i32, twelve_hour: bool) -> String {
+    time_of_day(ts + i64::from(offset_secs) * SECOND, twelve_hour)
+}
+
 /// `HH:MM` wall-clock time for a UTC timestamp shifted by `offset_secs`.
+/// For machine-read output (CSV, APIs); use [`local_time`] for display.
 pub fn local_hm(ts: Millis, offset_secs: i32) -> String {
     let secs = ts.div_euclid(1000) + offset_secs as i64;
     let day_secs = secs.rem_euclid(86_400);
@@ -254,6 +272,27 @@ mod tests {
         assert_eq!(local_date(ts, 11 * 3600), "2026-12-04");
         assert_eq!(local_date(0, 0), "1970-01-01");
         assert_eq!(local_date(951_782_400_000, 0), "2000-02-29");
+    }
+
+    #[test]
+    fn time_of_day_follows_the_clock_setting() {
+        let at = |h: i64, m: i64| h * HOUR + m * MINUTE;
+        for (ms, twelve, twenty_four) in [
+            (at(0, 0), "12:00 AM", "00:00"),
+            (at(9, 5), "9:05 AM", "09:05"),
+            (at(11, 59), "11:59 AM", "11:59"),
+            (at(12, 0), "12:00 PM", "12:00"),
+            (at(23, 59), "11:59 PM", "23:59"),
+            (at(24, 30), "12:30 AM", "00:30"),
+        ] {
+            assert_eq!(time_of_day(ms, true), twelve);
+            assert_eq!(time_of_day(ms, false), twenty_four);
+        }
+        // 2026-12-03T14:05:00Z
+        let ts = 1_796_306_700_000;
+        assert_eq!(local_time(ts, 0, true), "2:05 PM");
+        assert_eq!(local_time(ts, -5 * 3600, true), "9:05 AM");
+        assert_eq!(local_time(ts, -5 * 3600, false), "09:05");
     }
 
     #[test]

@@ -14,6 +14,16 @@
 //!
 //! Navigation never touches the timer; only starting a task does.
 //!
+//! With Smart ordering (Settings › Context), an empty query lists the tasks
+//! the current context points at first, each with a faint "◆ reason". The
+//! order is computed when the picker opens and stays put while it is open.
+//! ⌘P pins the current context to the selected task or project; ⌘⇧⌫ says a
+//! suggestion is wrong. Starting a task teaches Quarter the context it was
+//! started in. Typing searches exactly as before.
+//!
+//! Opened from a reminder (`reminder.rs`), what is picked or created starts
+//! from when the work began, shown as "Starts from 10:42".
+//!
 //! When "Ask what you did" is on, ending a session (switch or stop) turns the
 //! palette into a one-line prompt for that session's description: ↵ saves,
 //! esc (or clicking away) skips. It can be filled in later in Review.
@@ -29,6 +39,7 @@ use gpui::{
     ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, actions, canvas,
     div, point, prelude::*, px, uniform_list,
 };
+use quarter_core::context::{ContextKey, ContextKind, GuessSource, Reason, Target};
 use quarter_core::{Catalog, FuzzyIndex, ProjectId, SearchHit, TaskId, TimerState, format};
 use web_time::Instant;
 
@@ -36,7 +47,9 @@ use quarter_platform::PlatformEvent;
 
 use quarter_storage::LocalItem;
 
+use crate::context::PickerContext;
 use crate::model::{AppModel, DescribeRequest, SyncState};
+use crate::reminder::{Backdate, PickerRequest};
 use crate::text_input::{self, InputChanged, InputColors, TextInput};
 use crate::theme::{Ellipsize, Theme};
 
@@ -57,7 +70,9 @@ actions!(
         ShowSettings,
         OpenTask,
         OpenInBrowser,
-        ImportEmail
+        ImportEmail,
+        PinContext,
+        NotThis
     ]
 );
 
@@ -96,12 +111,19 @@ enum RowKey {
 enum Command {
     NewLocalProject,
     StopTimer,
+    UndoSwitch,
     OpenCurrentTask,
     ReviewTime,
     NewTaskFromEmail,
     Settings,
     Update,
     Quit,
+    PauseContext,
+    ResumeContext,
+    /// Index into `AppModel::exclusion_candidates`.
+    ExcludeContext(u8),
+    ForgetContext,
+    ClearActivity,
 }
 
 struct CommandItem {
@@ -138,6 +160,15 @@ fn commands(model: &AppModel) -> Vec<CommandItem> {
             Some("palette.stop"),
         ));
     }
+    if let Some(task) = model.undo_switch_label() {
+        let title = format!("Undo Switch (Back to {})", crate::model::truncate(task, 30));
+        list.push(item(
+            Command::UndoSwitch,
+            &title,
+            "Give the time since the switch back to it",
+            None,
+        ));
+    }
     if let Some(title) = model.open_current_task_label() {
         list.push(item(Command::OpenCurrentTask, &title, "The running task, in the browser", None));
     }
@@ -159,6 +190,45 @@ fn commands(model: &AppModel) -> Vec<CommandItem> {
         "Provider, shortcuts and preferences",
         Some("palette.settings"),
     ));
+    if model.settings.context_enabled && quarter_platform::context::supported() {
+        if model.settings.context_paused {
+            list.push(item(
+                Command::ResumeContext,
+                "Resume Context Awareness",
+                "Observe apps, windows and sites again",
+                None,
+            ));
+        } else {
+            list.push(item(
+                Command::PauseContext,
+                "Pause Context Awareness",
+                "Stop observing until you resume",
+                None,
+            ));
+        }
+        for (i, (_, _, label)) in model.exclusion_candidates().iter().take(3).enumerate() {
+            list.push(item(
+                Command::ExcludeContext(i as u8),
+                &format!("Exclude {label}"),
+                "Never observe it; forget what was recorded",
+                None,
+            ));
+        }
+        if let Some(ctx) = model.current_context().filter(|c| !c.keys.is_empty()) {
+            list.push(item(
+                Command::ForgetContext,
+                &format!("Forget {}", ctx.label),
+                "Forget what Quarter learned about it",
+                None,
+            ));
+        }
+        list.push(item(
+            Command::ClearActivity,
+            "Clear Activity History",
+            "Delete the local activity timeline",
+            None,
+        ));
+    }
     let (update, enabled) = model.update_menu_item();
     if enabled {
         list.push(item(Command::Update, &update, "Quarter updates", None));
@@ -197,12 +267,19 @@ pub struct PaletteView {
     describing: Option<DescribeRequest>,
     local_form: Option<LocalForm>,
     local_notice: Option<String>,
+    /// Context and Smart order captured when the picker opened.
+    picker: PickerContext,
+    /// Start time for what is picked, when opened from a reminder.
+    backdate: Option<Backdate>,
+    /// Result of a context action (pin, not this, exclude, …).
+    context_notice: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl PaletteView {
     pub fn new(
         model: Entity<AppModel>,
+        request: Option<PickerRequest>,
         opened_at: Instant,
         bench: bool,
         window: &mut Window,
@@ -212,6 +289,11 @@ impl PaletteView {
         let input = cx.new(|cx| TextInput::new(ROOT_PLACEHOLDER, input_colors(&theme), cx));
         input.focus_handle(cx).focus(window, cx);
         let catalog = model.read(cx).catalog.clone();
+        let (scope, backdate, picker) = match request {
+            Some(r) => (r.scope, Some(r.backdate), r.picked),
+            None => (None, None, model.read(cx).picker_context()),
+        };
+        let scope = scope.filter(|p| catalog.project(*p).is_some());
 
         let keep_open_on_blur = crate::autopilot::rounds().is_some();
         let subscriptions = vec![
@@ -237,6 +319,11 @@ impl PaletteView {
                 move |this, cx| {
                     if this.describing.is_some() {
                         model.update(cx, |m, cx| m.finish_describe(None, cx));
+                    }
+                    if this.backdate.is_some() {
+                        // Clicking a notification brings Quarter to the
+                        // front; give the focus back.
+                        model.update(cx, |m, cx| m.hide_if_no_windows(cx));
                     }
                 }
             }),
@@ -290,9 +377,15 @@ impl PaletteView {
             describing: None,
             local_form: None,
             local_notice: None,
+            picker,
+            backdate,
+            context_notice: None,
             _subscriptions: subscriptions,
         };
-        this.run_search(cx);
+        match scope {
+            Some(_) => this.set_scope(scope, cx),
+            None => this.run_search(cx),
+        }
         this.sync_describe(window, cx);
         this
     }
@@ -357,9 +450,21 @@ impl PaletteView {
         let q = query.trim();
         self.rows.clear();
         match self.scope {
-            Some(_) => {
+            Some(p) => {
                 self.task_index.search(q, &mut self.task_hits);
-                self.rows.extend(self.task_hits.iter().map(|h| Row::Task(h.index)));
+                match self.picker.order.as_ref().filter(|o| q.is_empty() && o.promoted() > 0) {
+                    Some(order) => {
+                        let tasks = &self.catalog.tasks;
+                        self.rows.extend(
+                            order
+                                .order
+                                .iter()
+                                .filter(|&&i| tasks[i as usize].project_id == p)
+                                .map(|&i| Row::Task(i)),
+                        );
+                    }
+                    None => self.rows.extend(self.task_hits.iter().map(|h| Row::Task(h.index))),
+                }
                 let exists = self.task_hits.iter().any(|h| {
                     let task = &self.catalog.tasks[h.index as usize];
                     !self.catalog.is_project_timer(task.id)
@@ -392,6 +497,15 @@ impl PaletteView {
                             .take(MAX_PROJECT_ROWS)
                             .map(|h| Row::Project(h.index)),
                     );
+                } else if let Some(order) = &self.picker.order {
+                    // Smart ordering: frozen since the picker opened.
+                    if let Some((p, _)) = &order.project
+                        && let Some(ix) = self.catalog.projects.iter().position(|x| x.id == *p)
+                    {
+                        self.rows.push(Row::Project(ix as u32));
+                    }
+                    self.rows.extend(order.order.iter().map(|&i| Row::Task(i)));
+                    return;
                 }
                 self.rows.extend(self.task_hits.iter().map(|h| Row::Task(h.index)));
             }
@@ -420,6 +534,9 @@ impl PaletteView {
     /// indexes and keep the selection on the same item where possible.
     fn catalog_changed(&mut self, catalog: Arc<Catalog>, cx: &mut Context<Self>) {
         let keep = self.rows.get(self.selected).map(|r| self.row_key(*r));
+        if let Some(order) = &self.picker.order {
+            self.picker.order = Some(order.remap(&self.catalog.tasks, &catalog.tasks));
+        }
         self.catalog = catalog;
         if self.scope.is_some_and(|p| self.catalog.project(p).is_none()) {
             self.scope = None;
@@ -438,6 +555,7 @@ impl PaletteView {
             return;
         }
         let t0 = Instant::now();
+        self.context_notice = None;
         self.run_search(cx);
         let search_us = t0.elapsed().as_micros();
         self.selected = 0;
@@ -524,21 +642,37 @@ impl PaletteView {
         match self.rows.get(ix).copied() {
             Some(Row::Task(i)) => {
                 let id = self.catalog.tasks[i as usize].id;
-                self.model.update(cx, |model, cx| model.start(id, cx));
+                let picked = self.picked(cx);
+                let backdate = self.backdate;
+                self.model.update(cx, |model, cx| match backdate {
+                    Some(backdate) => model.start_from(id, backdate, &picked, cx),
+                    None => {
+                        model.start(id, cx);
+                        model.learn_start(id, &picked);
+                    }
+                });
                 self.close_unless_describing(window, cx);
             }
             Some(Row::Project(i)) => {
                 let id = self.catalog.projects[i as usize].id;
                 self.set_scope(Some(id), cx);
             }
-            Some(Row::Create) if self.create(true, cx).is_some() => {
-                self.close_unless_describing(window, cx)
+            Some(Row::Create) => {
+                let picked = PickerContext { order: None, ..self.picker.clone() };
+                let backdate = self.backdate;
+                if let Some(id) = self.create(backdate.is_none(), cx) {
+                    self.model.update(cx, |model, cx| match backdate {
+                        Some(backdate) => model.start_from(id, backdate, &picked, cx),
+                        None => model.learn_start(id, &picked),
+                    });
+                    self.close_unless_describing(window, cx)
+                }
             }
             Some(Row::Command(i)) => {
                 let command = self.commands[i as usize].command;
                 self.run_command(command, window, cx);
             }
-            Some(Row::Create) | None => {}
+            None => {}
         }
     }
 
@@ -553,6 +687,49 @@ impl PaletteView {
                 self.input.update(cx, |input, cx| input.set_text("", cx));
                 self.model.update(cx, |model, cx| model.stop(cx));
                 self.close_unless_describing(window, cx);
+                return;
+            }
+            Command::UndoSwitch => {
+                window.remove_window();
+                self.model.update(cx, |model, cx| model.undo_switch(cx));
+                return;
+            }
+            Command::PauseContext | Command::ResumeContext => {
+                let pause = command == Command::PauseContext;
+                self.model.update(cx, |m, cx| m.set_context_paused(pause, cx));
+                self.context_notice = Some(
+                    if pause { "Context awareness paused" } else { "Context awareness resumed" }
+                        .into(),
+                );
+                self.rerun_keeping_selection(cx);
+                cx.notify();
+                return;
+            }
+            Command::ExcludeContext(i) => {
+                let candidate =
+                    self.model.read(cx).exclusion_candidates().into_iter().nth(i as usize);
+                if let Some((kind, value, label)) = candidate {
+                    self.model.update(cx, |m, cx| m.exclude_context(kind, &value, cx));
+                    self.picker = PickerContext::default();
+                    self.context_notice = Some(format!("Excluded {label}"));
+                }
+                self.rerun_keeping_selection(cx);
+                cx.notify();
+                return;
+            }
+            Command::ForgetContext => {
+                if let Some(ctx) = self.model.read(cx).current_context() {
+                    self.model.update(cx, |m, cx| m.forget_context(&ctx.keys, cx));
+                    self.context_notice = Some(format!("Forgot {}", ctx.label));
+                }
+                self.rerun_keeping_selection(cx);
+                cx.notify();
+                return;
+            }
+            Command::ClearActivity => {
+                self.model.update(cx, |m, cx| m.clear_activity(cx));
+                self.context_notice = Some("Activity history cleared".into());
+                cx.notify();
                 return;
             }
             Command::OpenCurrentTask => PlatformEvent::OpenCurrentTask,
@@ -660,6 +837,114 @@ impl PaletteView {
         if opened {
             window.remove_window();
         }
+    }
+
+    /// What starting from the picker teaches: the captured context, and the
+    /// suggestion passed over only when suggestions were on screen.
+    fn picked(&self, cx: &App) -> PickerContext {
+        if self.query(cx).trim().is_empty() {
+            self.picker.clone()
+        } else {
+            PickerContext { order: None, ..self.picker.clone() }
+        }
+    }
+
+    /// Why a row was suggested, if it was.
+    fn row_reason(&self, row: Row) -> Option<&Reason> {
+        let order = self.picker.order.as_ref()?;
+        match row {
+            Row::Task(i) => order.reasons.get(&self.catalog.tasks[i as usize].id),
+            Row::Project(i) => order
+                .project
+                .as_ref()
+                .filter(|(p, _)| *p == self.catalog.projects[i as usize].id)
+                .map(|(_, r)| r),
+            _ => None,
+        }
+    }
+
+    /// The suggestion on a row as (target, key).
+    fn row_suggestion(&self, row: Row) -> Option<(Target, ContextKey)> {
+        let reason = self.row_reason(row)?;
+        let target = match row {
+            Row::Task(i) => {
+                let t = &self.catalog.tasks[i as usize];
+                if reason.via_project { Target::Project(t.project_id) } else { Target::Task(t.id) }
+            }
+            Row::Project(i) => Target::Project(self.catalog.projects[i as usize].id),
+            _ => return None,
+        };
+        Some((target, reason.key.clone()))
+    }
+
+    /// The key a pin uses: the most meaningful identifier of the context.
+    fn pin_key(&self) -> Option<ContextKey> {
+        let ctx = self.picker.context.as_ref()?;
+        [
+            ContextKind::Workspace,
+            ContextKind::Repository,
+            ContextKind::Host,
+            ContextKind::Path,
+            ContextKind::Title,
+            ContextKind::App,
+        ]
+        .into_iter()
+        .find_map(|k| ctx.key(k).cloned())
+    }
+
+    /// ⌘P: pin the current context to the selected task or project.
+    fn pin_context(&mut self, _: &PinContext, _: &mut Window, cx: &mut Context<Self>) {
+        if self.describing.is_some() || self.local_form.is_some() {
+            return;
+        }
+        let target = match self.rows.get(self.selected) {
+            Some(Row::Task(i)) => Target::Task(self.catalog.tasks[*i as usize].id),
+            Some(Row::Project(i)) => Target::Project(self.catalog.projects[*i as usize].id),
+            _ => return,
+        };
+        self.context_notice = Some(match self.pin_key() {
+            None if !self.model.read(cx).settings.context_enabled => {
+                "Turn on Context Awareness in Settings to pin".into()
+            }
+            None => "Nothing here to pin (no site, workspace or app identified)".into(),
+            Some(key) => match self.model.update(cx, |m, _| m.pin_context(&key, target)) {
+                Ok(()) => {
+                    let name = self.model.read(cx).target_label(target).unwrap_or_default();
+                    format!("Pinned {} to {name}", key.value)
+                }
+                Err(e) => e,
+            },
+        });
+        cx.notify();
+    }
+
+    /// ⌘⇧⌫: the selected suggestion is wrong. Its hint goes; the list
+    /// stays where it is.
+    fn not_this(&mut self, _: &NotThis, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(self.selected).copied() else { return };
+        let Some((target, key)) = self.row_suggestion(row) else { return };
+        let carried = self.row_reason(row).is_some_and(|r| r.source == GuessSource::Carry);
+        let notice = if carried {
+            let keys = self.picker.context.as_ref().map_or_else(Vec::new, |c| c.keys.clone());
+            if self.model.update(cx, |m, _| m.carry_not_this(target, &keys)) {
+                "Won't carry this over here again".into()
+            } else {
+                "Dismissed".into()
+            }
+        } else {
+            self.model.update(cx, |m, _| m.context_not_this(target, &key));
+            format!("Won't suggest this for {} again", key.value)
+        };
+        if let Some(order) = &mut self.picker.order {
+            match row {
+                Row::Task(i) => {
+                    order.reasons.remove(&self.catalog.tasks[i as usize].id);
+                }
+                _ => order.project = None,
+            }
+        }
+        self.context_notice = Some(notice);
+        cx.notify();
     }
 
     fn stop_timer(&mut self, _: &StopTimer, window: &mut Window, cx: &mut Context<Self>) {
@@ -908,6 +1193,21 @@ impl PaletteView {
             }
         };
 
+        let hint = self.row_reason(self.rows[ix]).map(|r| format!("◆ {}", r.label()));
+        let subtitle_line = (!subtitle.is_empty() || hint.is_some()).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .text_size(px(12.))
+                .when(!subtitle.is_empty(), |d| {
+                    d.child(div().min_w_0().text_color(theme.muted).ellipsize().child(subtitle))
+                })
+                .when_some(hint, |d, h| {
+                    d.child(div().flex_none().text_color(theme.accent).opacity(0.8).child(h))
+                })
+        });
         div()
             .id(ix)
             .h(px(ROW_HEIGHT))
@@ -943,15 +1243,7 @@ impl PaletteView {
                             .flex()
                             .flex_col()
                             .child(div().text_size(px(14.)).ellipsize().child(title))
-                            .when(!subtitle.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(theme.muted)
-                                        .ellipsize()
-                                        .child(subtitle),
-                                )
-                            }),
+                            .children(subtitle_line),
                     )
                     .child(div().flex_none().child(trailing)),
             )
@@ -993,6 +1285,9 @@ impl PaletteView {
     }
 
     fn footer_status(&self, model: &AppModel, cx: &App) -> String {
+        if let Some(notice) = &self.context_notice {
+            return notice.clone();
+        }
         let query_empty = self.query(cx).trim().is_empty();
         let mut s = match self.scope.and_then(|p| self.catalog.project(p)) {
             Some(p) => {
@@ -1039,7 +1334,13 @@ impl Render for PaletteView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let model = self.model.read(cx);
+        let backdate = self.backdate.filter(|b| b.applies(model.state()));
         let status: Option<AnyElement> = match model.state() {
+            _ if backdate.is_some() => backdate.map(|b| {
+                let verb = if b.from.is_some() { "Switches" } else { "Starts" };
+                let text = format!("{verb} from {}", model.settings.time(b.since));
+                pill(text, theme.tracking, theme.tracking_bg).into_any_element()
+            }),
             TimerState::Running(active) => {
                 let name = model.task(active.task_id).map_or("Tracking", |t| t.name.as_str());
                 let elapsed = format::hm(quarter_core::now_ms() - active.started_at);
@@ -1116,12 +1417,15 @@ impl Render for PaletteView {
             .flatten()
             .collect()
         } else {
+            let suggested =
+                self.rows.get(self.selected).is_some_and(|r| self.row_reason(*r).is_some());
             [
                 Some("↵ Start".to_string()),
                 Some("⇥ Project".to_string()),
+                suggested.then(|| key("palette.not_this", "Not this")).flatten(),
                 key("palette.open_browser", "Web"),
                 key("palette.open_task", "Task"),
-                key("palette.stop", "Stop"),
+                (!suggested).then(|| key("palette.stop", "Stop")).flatten(),
             ]
             .into_iter()
             .flatten()
@@ -1187,6 +1491,8 @@ impl Render for PaletteView {
             .on_action(cx.listener(Self::open_task))
             .on_action(cx.listener(Self::open_in_browser))
             .on_action(cx.listener(Self::import_email))
+            .on_action(cx.listener(Self::pin_context))
+            .on_action(cx.listener(Self::not_this))
             .capture_action(cx.listener(Self::backspace))
             .size_full()
             .flex()

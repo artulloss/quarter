@@ -185,9 +185,9 @@ impl TaskView {
         let provider = model
             .provider()
             .ok_or_else(|| format!("Set up a provider in {}", crate::keymap::settings_token()))?;
-        let remote = model.remote_task_id(self.task).ok_or(
-            "This task hasn't been created in the provider yet. Try again after it syncs",
-        )?;
+        let remote = model
+            .remote_task_id(self.task)
+            .ok_or("This task hasn't been created in the provider yet. Try again after it syncs")?;
         Ok((provider, remote))
     }
 
@@ -414,14 +414,14 @@ impl TaskView {
         }
     }
 
-    fn render_comment(&self, c: &Comment) -> AnyElement {
+    fn render_comment(&self, c: &Comment, cx: &App) -> AnyElement {
         let theme = &self.theme;
         let when = if c.posted_at > 0 {
             let off = utc_offset_secs(c.posted_at);
             format!(
                 "{} {}",
                 format::local_date(c.posted_at, off),
-                format::local_hm(c.posted_at, off)
+                self.model.read(cx).settings.time(c.posted_at)
             )
         } else {
             String::new()
@@ -483,7 +483,7 @@ impl Render for TaskView {
                 .track_scroll(&self.scroll)
                 .flex()
                 .flex_col()
-                .children(c.iter().map(|c| self.render_comment(c)))
+                .children(c.iter().map(|c| self.render_comment(c, cx)))
                 .into_any_element(),
         };
         let focused = self.composer.focus_handle(cx).is_focused(window);

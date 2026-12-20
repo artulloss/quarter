@@ -139,9 +139,7 @@ impl AppModel {
         if !creds.plan_granted() {
             let key = crate::keymap::token("settings.chatgpt", " (", ")");
             return (
-                format!(
-                    "Signed in, but plan usage wasn't allowed. Sign in again to allow it{key}"
-                ),
+                format!("Signed in, but plan usage wasn't allowed. Sign in again to allow it{key}"),
                 true,
             );
         }
