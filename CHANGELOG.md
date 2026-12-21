@@ -4,6 +4,17 @@ Each release's section here becomes its GitHub release notes and the message
 of its commit in the public repository (scripts/release.sh). Keep each bullet
 on one line: GitHub shows line breaks in release notes as they are.
 
+## 0.4.0
+
+- Review Time suggestions can be applied, dismissed for good, or rejected, which stops Quarter from making that match again. ⌘Z undoes each.
+- Review Time suggestions can be turned off in Settings › Context. The activity timeline and what Quarter learns from it stay on.
+- Settings uses new dropdowns, switches and tabs. Choices can be clicked, not only stepped through with the keyboard.
+- CSV export picks its dates from a range calendar with presets.
+- The email window has a task list dropdown, file checkboxes and a calendar for the due date.
+- Text fields undo and redo a word at a time.
+- The palette lists an Undo Exclude command for each excluded app, site or workspace.
+- Clearing activity history from the palette now asks for confirmation first.
+
 ## 0.3.0
 
 - Context awareness: Quarter can learn which apps, sites and folders belong to which project. What it learns stays on your Mac. Off by default; turn it on in Settings › Context.

@@ -28,8 +28,9 @@
 //! * With Context Awareness and its activity timeline on, a strip above the
 //!   table points out time that looks worked but untracked ("You appear to
 //!   have worked on WSP between 14:15 and 15:00 without a timer") or tracked
-//!   on another project. `A` adds untracked time as a draft (an edit, so ⌘Z
-//!   undoes it), `N` dismisses. Nothing is added without that confirmation.
+//!   on another project. `A` applies it (adds a draft, or moves that time),
+//!   `N` hides it for good, `⇧N` also stops Quarter from making that match
+//!   again. ⌘Z undoes each. Nothing changes without one of these.
 //!
 //! Actual time is never changed: the edit bar sets the billable override, and
 //! chat edits supersede entries (kept and restorable) with new ones.
@@ -38,15 +39,20 @@ use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, ScrollStrategy,
     Subscription, UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
 };
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Disableable as _, IconName, Sizable as _};
 use quarter_ai::{AiError, Message, Request, Schema};
+use quarter_core::context::{ReviewSuggestion, SuggestionKind};
 use quarter_core::timeedit::{self, Plan, RemoteEffect, RowChange};
 use quarter_core::{HOUR, Millis, TaskId, TimerState, format, now_ms};
 use quarter_platform::utc_offset_secs;
 use quarter_storage::{LOCAL_PROVIDER, SessionRecord, SubmitStatus};
 
+use crate::date_popup::DatePopup;
 use crate::model::AppModel;
 use crate::review_ai::{day_start, next_week, prev_week, week_start};
 use crate::review_list::{DayHeader, Item, group_by_day, merge_run};
+use crate::review_suggestions::ReviewItem;
 use crate::text_input::{InputColors, TextInput};
 use crate::theme::{Ellipsize, Theme};
 
@@ -79,7 +85,8 @@ actions!(
         PrevWeek,
         NextWeek,
         AcceptSuggestion,
-        DismissSuggestion
+        DismissSuggestion,
+        RejectSuggestion
     ]
 );
 
@@ -217,7 +224,8 @@ pub struct HistoryView {
     selected: Option<i64>,
     scroll: UniformListScrollHandle,
     editing: Option<EditState>,
-    export_dates: Option<[Entity<TextInput>; 2]>,
+    /// The export bar's date range, while it is open.
+    export_dates: Option<Entity<DatePopup>>,
     chat: Option<Chat>,
     merge: Option<PendingMerge>,
     /// Feedback for the last action (e.g. "nothing to submit").
@@ -240,6 +248,8 @@ impl HistoryView {
     }
 
     pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::kit::ensure_init(cx);
+        crate::kit::sync_theme(window.appearance(), cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let release_model = model.clone();
@@ -247,15 +257,10 @@ impl HistoryView {
             cx.observe(&model, |_, _, cx| cx.notify()),
             cx.observe_window_appearance(window, |this, window, cx| {
                 this.theme = Theme::for_appearance(window.appearance());
+                crate::kit::sync_theme(window.appearance(), cx);
                 let colors = input_colors(&this.theme);
                 if let Some(chat) = &this.chat {
                     chat.input.update(cx, |i, cx| {
-                        i.colors = colors;
-                        cx.notify();
-                    });
-                }
-                for input in this.export_dates.iter().flatten() {
-                    input.update(cx, |i, cx| {
                         i.colors = colors;
                         cx.notify();
                     });
@@ -508,14 +513,11 @@ impl HistoryView {
     fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing = None;
         let (start, end) = self.model.read(cx).history_week();
-        let dates = [start, end - 1].map(|time| {
-            cx.new(|cx| {
-                let mut input = TextInput::new("YYYY-MM-DD", input_colors(&self.theme), cx);
-                input.set_text(&format::local_date(time, utc_offset_secs(time)), cx);
-                input
-            })
-        });
-        dates[0].focus_handle(cx).focus(window, cx);
+        let [first, last] =
+            [start, end - 1].map(|time| format::local_days(time, utc_offset_secs(time)));
+        let model = self.model.clone();
+        let dates = cx.new(|cx| DatePopup::range(model, first, last, window, cx));
+        dates.focus_handle(cx).focus(window, cx);
         self.export_dates = Some(dates);
         self.notice = None;
         cx.notify();
@@ -528,30 +530,9 @@ impl HistoryView {
     }
 
     fn export_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dates) = &self.export_dates else { return };
-        let [start, end] = dates.each_ref().map(|input| {
-            let text = input.read(cx).text().trim();
-            let (year, rest) = text.split_once('-')?;
-            let (month, day) = rest.split_once('-')?;
-            if year.len() != 4
-                || month.len() != 2
-                || day.len() != 2
-                || ![year, month, day].iter().all(|part| part.bytes().all(|b| b.is_ascii_digit()))
-            {
-                return None;
-            }
-            format::days_from_civil(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?)
-        });
-        let (Some(start), Some(end)) = (start, end) else {
-            self.notice = Some("Enter both dates as YYYY-MM-DD.".into());
-            cx.notify();
+        let Some((start, end)) = self.export_dates.as_ref().and_then(|d| d.read(cx).value()) else {
             return;
         };
-        if start > end {
-            self.notice = Some("The end date must be on or after the start date.".into());
-            cx.notify();
-            return;
-        }
         // Noon UTC can fall on the next day in far-eastern time zones.
         // Convert calendar midnight directly with the local offset.
         let midnight = |day: i64| {
@@ -602,25 +583,8 @@ impl HistoryView {
         .detach();
     }
 
-    fn render_export(
-        &self,
-        dates: &[Entity<TextInput>; 2],
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_export(&self, dates: &Entity<DatePopup>, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
-        let field = |label, input| {
-            div().flex().gap_2().items_center().child(label).child(
-                div()
-                    .w(px(104.))
-                    .px_2()
-                    .py_1()
-                    .bg(theme.bg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .rounded_md()
-                    .child(input),
-            )
-        };
         div()
             .key_context(EDIT_CONTEXT)
             .on_action(cx.listener(|this, _: &CancelEdit, window, cx| {
@@ -631,14 +595,8 @@ impl HistoryView {
                 cx.stop_propagation();
                 this.export_csv(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &NextField, window, cx| {
-                cx.stop_propagation();
-                if let Some(dates) = &this.export_dates {
-                    let [start, end] = dates.each_ref().map(|input| input.focus_handle(cx));
-                    let target = if start.is_focused(window) { end } else { start };
-                    target.focus(window, cx);
-                }
-            }))
+            // The dates are the only field.
+            .on_action(|_: &NextField, _, cx| cx.stop_propagation())
             .flex()
             .flex_wrap()
             .items_center()
@@ -649,16 +607,28 @@ impl HistoryView {
             .border_t_1()
             .border_color(theme.border)
             .text_size(px(13.))
-            .child(field("From", dates[0].clone()))
-            .child(field("Through", dates[1].clone()))
-            .child(export_button("Cancel", &theme).on_click(cx.listener(|this, _, window, cx| {
-                this.close_export(window, cx);
-            })))
-            .child(export_button("Save CSV…", &theme).on_click(cx.listener(
-                |this, _, window, cx| {
-                    this.export_csv(window, cx);
-                },
-            )))
+            .child("Export")
+            .child(dates.clone())
+            .child(
+                Button::new("cancel-export")
+                    .small()
+                    .ghost()
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_export(window, cx))),
+            )
+            .child(
+                Button::new("save-export")
+                    .small()
+                    .primary()
+                    .label("Save CSV…  ↵")
+                    .on_click(cx.listener(|this, _, window, cx| this.export_csv(window, cx))),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme.muted)
+                    .child("Space Change dates · esc Cancel"),
+            )
     }
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
@@ -1128,24 +1098,18 @@ impl HistoryView {
         cx.notify();
     }
 
-    /// `T`: comments and completion for the selected entry's task.
-    /// Untracked / misfiled time in the shown week, from the activity timeline.
-    fn suggestions(&self, cx: &App) -> Vec<quarter_core::context::ReviewSuggestion> {
-        let model = self.model.read(cx);
-        let (start, end) = model.history_week();
-        model.review_suggestions(start, end)
-    }
-
-    /// `A`: add the first suggestion's time as a draft.
-    fn accept_suggestion(&mut self, _: &AcceptSuggestion, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(s) = self
-            .suggestions(cx)
-            .into_iter()
-            .find(|s| s.kind == quarter_core::context::SuggestionKind::Untracked)
-        else {
-            return;
-        };
-        let result = self.model.update(cx, |m, cx| m.accept_suggestion(&s, cx));
+    /// Gives `answer` to the suggestion shown in the strip.
+    fn answer_suggestion(
+        &mut self,
+        answer: impl FnOnce(
+            &mut AppModel,
+            &ReviewSuggestion,
+            &mut Context<AppModel>,
+        ) -> Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.model.read(cx).review_items().into_iter().next() else { return };
+        let result = self.model.update(cx, |m, cx| answer(m, &item.suggestion, cx));
         self.notice = Some(match result {
             Ok(summary) => format!("{summary}{}", undo_suffix()),
             Err(e) => e,
@@ -1153,27 +1117,35 @@ impl HistoryView {
         cx.notify();
     }
 
-    /// `N`: dismiss the first suggestion.
+    /// `A`: move the suggested time, or add it as a draft.
+    fn accept_suggestion(&mut self, _: &AcceptSuggestion, _: &mut Window, cx: &mut Context<Self>) {
+        self.answer_suggestion(AppModel::apply_suggestion, cx);
+    }
+
+    /// `N`: hide the suggestion for good.
     fn dismiss_suggestion(
         &mut self,
         _: &DismissSuggestion,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(s) = self.suggestions(cx).into_iter().next() {
-            self.model.update(cx, |m, cx| m.dismiss_suggestion(&s, cx));
-        }
+        self.answer_suggestion(AppModel::dismiss_suggestion, cx);
+    }
+
+    /// `⇧N`: hide the suggestion and stop making that match.
+    fn reject_suggestion(&mut self, _: &RejectSuggestion, _: &mut Window, cx: &mut Context<Self>) {
+        self.answer_suggestion(AppModel::reject_suggestion, cx);
     }
 
     fn render_suggestion(
         &self,
-        s: &quarter_core::context::ReviewSuggestion,
+        item: &ReviewItem,
         more: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use quarter_core::context::SuggestionKind;
         let theme = self.theme;
         let model = self.model.read(cx);
+        let s = &item.suggestion;
         let when = |ts| model.settings.time(ts);
         let day = format::local_day_label(s.start, utc_offset_secs(s.start));
         let project = model
@@ -1181,34 +1153,29 @@ impl HistoryView {
             .project(s.project)
             .map_or_else(|| "a project".to_string(), |p| p.name.clone());
         let span = format!("{day} {}–{}", when(s.start), when(s.end));
-        let (text, can_add) = match s.kind {
-            SuggestionKind::Untracked => {
-                let task = model
-                    .suggestion_task(s)
-                    .and_then(|t| model.catalog.task(t))
-                    .map(|t| t.name.clone());
-                (
-                    format!(
-                        "You appear to have worked on {project} ({}) {span} without a timer{}",
-                        s.label,
-                        task.map_or(String::new(), |t| format!(" · add to “{t}”?")),
-                    ),
-                    model.suggestion_task(s).is_some(),
-                )
-            }
+        let (mut text, verb) = match s.kind {
+            SuggestionKind::Untracked => (
+                format!(
+                    "You appear to have worked on {project} ({}) {span} without a timer",
+                    s.label
+                ),
+                "add",
+            ),
             SuggestionKind::Misclassified { tracked, .. } => {
                 let other = model.catalog.project(tracked).map_or("another project", |p| &p.name);
                 (
-                    format!(
-                        "{span} was tracked on {other}, but your activity ({}) points to {project}",
-                        s.label
-                    ),
-                    false,
+                    format!("{span} was tracked on {other}, but {} points to {project}", s.label),
+                    "move",
                 )
             }
         };
-        let add = crate::keymap::label("review.accept_suggestion", cx);
+        if let Some(task) = item.apply_to {
+            text.push_str(&format!(" · {verb} to “{}”?", model.task_label(task).0));
+        }
+        let can_apply = item.apply_to.is_some();
+        let apply = crate::keymap::label("review.accept_suggestion", cx);
         let dismiss = crate::keymap::label("review.dismiss_suggestion", cx);
+        let reject = crate::keymap::label("review.reject_suggestion", cx);
         let button = |id: &'static str, label: String| {
             div()
                 .id(id)
@@ -1244,8 +1211,8 @@ impl HistoryView {
             .when(more > 0, |d| {
                 d.child(div().flex_none().text_color(theme.faint).child(format!("+{more} more")))
             })
-            .when(can_add, |d| {
-                d.child(button("accept-suggestion", with_key("Add draft", &add)).on_click(
+            .when(can_apply, |d| {
+                d.child(button("accept-suggestion", with_key("Apply", &apply)).on_click(
                     cx.listener(|this, _, window, cx| {
                         this.accept_suggestion(&AcceptSuggestion, window, cx)
                     }),
@@ -1256,9 +1223,13 @@ impl HistoryView {
                     this.dismiss_suggestion(&DismissSuggestion, window, cx)
                 }),
             ))
+            .child(button("reject-suggestion", with_key("Reject", &reject)).on_click(cx.listener(
+                |this, _, window, cx| this.reject_suggestion(&RejectSuggestion, window, cx),
+            )))
             .into_any_element()
     }
 
+    /// `T`: comments and completion for the selected entry's task.
     fn open_task(&mut self, _: &OpenTask, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(s) = self.selected_session(cx).filter(|s| s.provider != LOCAL_PROVIDER) {
             self.model.update(cx, |m, cx| m.open_task(s.task_id, cx));
@@ -1266,7 +1237,7 @@ impl HistoryView {
     }
 
     fn undo_edit(&mut self, _: &UndoEdit, _: &mut Window, cx: &mut Context<Self>) {
-        let msg = self.model.update(cx, |m, cx| m.undo_time_edit(cx));
+        let msg = self.model.update(cx, |m, cx| m.undo_review(cx));
         self.notice = Some(msg);
         cx.notify();
     }
@@ -1625,24 +1596,8 @@ fn week_label(start: Millis, end: Millis, current: Millis) -> String {
 }
 
 /// A clickable ‹ / › in the title bar; dimmed when there is nowhere to go.
-fn week_button(
-    id: &'static str,
-    glyph: &'static str,
-    enabled: bool,
-    theme: &Theme,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .w(px(20.))
-        .h(px(20.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.))
-        .text_size(px(15.))
-        .text_color(if enabled { theme.muted } else { theme.faint })
-        .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(theme.row_hover)))
-        .child(glyph)
+fn week_button(id: &'static str, icon: IconName, enabled: bool) -> Button {
+    Button::new(id).ghost().xsmall().icon(icon).disabled(!enabled)
 }
 
 fn day_header(h: &DayHeader, today: Millis, merge_key: &str, theme: &Theme) -> gpui::Div {
@@ -1702,14 +1657,9 @@ impl Render for HistoryView {
         let theme = self.theme;
         let cols = visible_columns(f32::from(window.viewport_size().width));
         let selected_ix = self.selected_index(cx);
-        let suggestions = self.suggestions(cx);
-        // Untracked time first: it is the one `A` acts on.
-        let first = suggestions
-            .iter()
-            .find(|s| s.kind == quarter_core::context::SuggestionKind::Untracked)
-            .or(suggestions.first())
-            .cloned();
-        let suggestion_strip = first.map(|s| self.render_suggestion(&s, suggestions.len() - 1, cx));
+        let suggestions = self.model.read(cx).review_items();
+        let suggestion_strip =
+            suggestions.first().map(|s| self.render_suggestion(s, suggestions.len() - 1, cx));
         let model = self.model.read(cx);
         let now = now_ms();
         let when = |ts| model.settings.time(ts);
@@ -2099,15 +2049,16 @@ impl Render for HistoryView {
                             .text_size(px(13.))
                             .child(div().font_weight(FontWeight::SEMIBOLD).child("Review Time"))
                             .child(
-                                week_button("prev-week", "‹", true, &theme).on_click(
+                                week_button("prev-week", IconName::ChevronLeft, true).on_click(
                                     cx.listener(|this, _, _, cx| this.page_week(false, cx)),
                                 ),
                             )
                             .child(div().text_color(theme.muted).child(week_label))
                             .child(
-                                week_button("next-week", "›", !this_week, &theme).on_click(
-                                    cx.listener(|this, _, _, cx| this.page_week(true, cx)),
-                                ),
+                                week_button("next-week", IconName::ChevronRight, !this_week)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.page_week(true, cx)),
+                                    ),
                             ),
                     )
                     .child(
@@ -2133,11 +2084,16 @@ impl Render for HistoryView {
                             )),
                     )
                     .when(!cfg!(target_family = "wasm"), |d| {
-                        d.child(export_button("Export CSV…", &theme).on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.open_export(window, cx);
-                            },
-                        )))
+                        d.child(
+                            Button::new("export")
+                                .ghost()
+                                .small()
+                                .text_size(px(12.))
+                                .label("Export")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.open_export(window, cx)),
+                                ),
+                        )
                     }),
             )
             .children(suggestion_strip)
@@ -2166,6 +2122,7 @@ impl Render for HistoryView {
                     .on_action(cx.listener(Self::next_week))
                     .on_action(cx.listener(Self::accept_suggestion))
                     .on_action(cx.listener(Self::dismiss_suggestion))
+                    .on_action(cx.listener(Self::reject_suggestion))
                     .flex_1()
                     .min_h_0()
                     .flex()
@@ -2203,20 +2160,6 @@ impl Render for HistoryView {
                     }))),
             )
     }
-}
-
-fn export_button(label: &'static str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(label)
-        .flex_none()
-        .cursor_pointer()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .text_size(px(12.))
-        .text_color(theme.accent)
-        .hover(|div| div.bg(theme.row_hover))
-        .child(label)
 }
 
 fn time_logs_csv(sessions: &[SessionRecord]) -> (String, usize) {

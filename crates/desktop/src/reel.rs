@@ -142,7 +142,7 @@ fn parse_script(text: &str) -> anyhow::Result<Vec<Step>> {
 }
 
 fn parse_key(key: &str) -> anyhow::Result<Keystroke> {
-    Keystroke::parse(key).map_err(|e| anyhow::anyhow!("bad keystroke {key:?}: {e:?}"))
+    crate::keymap::parse(key).map_err(|e| anyhow::anyhow!("bad keystroke {key:?}: {e:?}"))
 }
 
 /// What the overlay shows: the key labels, newest last.
@@ -333,8 +333,8 @@ fn press(cx: &mut AsyncApp, keystroke: Keystroke) -> anyhow::Result<()> {
             .active_window()
             .or_else(|| cx.window_stack().and_then(|stack| stack.into_iter().next()))
             .or_else(|| cx.windows().into_iter().last());
-        let handle = target.with_context(|| format!("key {keystroke}: no window to send it to"))?;
-        let label = keystroke.to_string();
+        let label = label(&keystroke);
+        let handle = target.with_context(|| format!("key {label}: no window to send it to"))?;
         let handled =
             cx.update_window(handle, |_, window, cx| window.dispatch_keystroke(keystroke, cx))?;
         if !handled {
@@ -795,7 +795,7 @@ mod tests {
 
     #[test]
     fn labels_read_like_a_mac() {
-        let l = |s: &str| label(&Keystroke::parse(s).unwrap());
+        let l = |s: &str| label(&crate::keymap::parse(s).unwrap());
         assert_eq!(l("cmd-shift-space"), "⇧⌘Space");
         assert_eq!(l("cmd-y"), "⌘Y");
         assert_eq!(l("enter"), "↵");

@@ -5,9 +5,9 @@ use std::collections::{HashMap, HashSet};
 
 use quarter_core::context::{
     ActivityState, Association, Context, ContextKey, ContextKind, Exclusions, Feedback,
-    GuessSource, Interval, Target, Usage,
+    GuessSource, Interval, Settled, Target, Usage,
 };
-use quarter_core::{Millis, TaskId};
+use quarter_core::{Millis, ProjectId, TaskId};
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::{Result, Store, SubmitStatus};
@@ -17,6 +17,15 @@ use crate::{Result, Store, SubmitStatus};
 pub struct AssociationRow {
     pub id: i64,
     pub association: Association,
+}
+
+/// A stored link before and after a change; `None`: no row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkChange {
+    pub key: ContextKey,
+    pub target: Target,
+    pub before: Option<Association>,
+    pub after: Option<Association>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,11 +126,7 @@ impl Store {
             Ok(quarter_core::context::tracked::Cutoff {
                 key: ContextKind::parse(&kind)
                     .map(|k| ContextKey::new(k, r.get::<_, String>(1).unwrap_or_default())),
-                project: if target == "project" {
-                    Some(quarter_core::ProjectId(r.get(3)?))
-                } else {
-                    None
-                },
+                project: if target == "project" { Some(ProjectId(r.get(3)?)) } else { None },
                 at: r.get(4)?,
             })
         })?
@@ -181,28 +186,66 @@ impl Store {
         feedback: Feedback,
         now: Millis,
     ) -> Result<()> {
+        let links: Vec<_> = keys.iter().map(|k| (k.clone(), target)).collect();
+        self.link_feedback(provider, &links, feedback, now).map(|_| ())
+    }
+
+    /// Like [`Self::context_feedback`], for exact links; returns what changed.
+    pub fn link_feedback(
+        &mut self,
+        provider: &str,
+        links: &[(ContextKey, Target)],
+        feedback: Feedback,
+        now: Millis,
+    ) -> Result<Vec<LinkChange>> {
         let create = matches!(feedback, Feedback::Confirmed | Feedback::Wrong | Feedback::Rejected);
+        let mut changes = Vec::new();
         let tx = self.conn.transaction()?;
-        for key in keys {
-            let existing: Option<AssociationRow> = tx
-                .prepare_cached(&format!(
-                    "SELECT {ASSOC_COLUMNS} FROM context_associations
-                     WHERE provider = ?1 AND kind = ?2 AND value = ?3
-                       AND target_kind = ?4 AND target_id = ?5"
-                ))?
-                .query_row(
-                    params![provider, key.kind.as_str(), key.value, target.kind_str(), target.id()],
-                    assoc_row,
-                )
-                .optional()?
-                .flatten();
-            let mut assoc = match existing {
-                Some(row) => row.association,
-                None if create => Association::new(key.clone(), target, now),
+        for (key, target) in links {
+            let before = read_assoc(&tx, provider, key, *target)?;
+            let mut assoc = match &before {
+                Some(assoc) => assoc.clone(),
+                None if create => Association::new(key.clone(), *target, now),
                 None => continue,
             };
             assoc.apply(feedback, now);
             write_assoc(&tx, provider, &assoc)?;
+            changes.push(LinkChange {
+                key: key.clone(),
+                target: *target,
+                before,
+                after: Some(assoc),
+            });
+        }
+        tx.commit()?;
+        Ok(changes)
+    }
+
+    /// Puts `before` back, except for links that no longer match `after`:
+    /// something newer changed them.
+    pub fn restore_links(&mut self, provider: &str, changes: &[LinkChange]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for c in changes.iter().rev() {
+            if read_assoc(&tx, provider, &c.key, c.target)? != c.after {
+                continue;
+            }
+            match &c.before {
+                Some(assoc) => write_assoc(&tx, provider, assoc)?,
+                None => {
+                    tx.execute(
+                        "DELETE FROM context_associations
+                         WHERE provider = ?1 AND kind = ?2 AND value = ?3
+                           AND target_kind = ?4 AND target_id = ?5",
+                        params![
+                            provider,
+                            c.key.kind.as_str(),
+                            c.key.value,
+                            c.target.kind_str(),
+                            c.target.id()
+                        ],
+                    )?;
+                }
+            }
         }
         tx.commit()
     }
@@ -216,20 +259,8 @@ impl Store {
         now: Millis,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
-        let existing = tx
-            .prepare_cached(&format!(
-                "SELECT {ASSOC_COLUMNS} FROM context_associations
-                 WHERE provider = ?1 AND kind = ?2 AND value = ?3
-                   AND target_kind = ?4 AND target_id = ?5"
-            ))?
-            .query_row(
-                params![provider, key.kind.as_str(), key.value, target.kind_str(), target.id()],
-                assoc_row,
-            )
-            .optional()?
-            .flatten();
-        let mut assoc =
-            existing.map_or_else(|| Association::new(key.clone(), target, now), |r| r.association);
+        let existing = read_assoc(&tx, provider, key, target)?;
+        let mut assoc = existing.unwrap_or_else(|| Association::new(key.clone(), target, now));
         assoc.pinned = true;
         assoc.wrong_block = false;
         assoc.negative = 0;
@@ -531,6 +562,40 @@ impl Store {
         rows.collect()
     }
 
+    // ---- Answered review suggestions ------------------------------------------------
+
+    /// Remembers that a suggestion was answered; returns the row's id.
+    pub fn settle_review(&mut self, provider: &str, s: Settled) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO review_settled (provider, project_id, started_at, ended_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![provider, s.project.0, s.start, s.end],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn unsettle_review(&mut self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM review_settled WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Answered ranges overlapping `[start, end)`, oldest first.
+    pub fn settled_reviews(
+        &self,
+        provider: &str,
+        start: Millis,
+        end: Millis,
+    ) -> Result<Vec<Settled>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT project_id, started_at, ended_at FROM review_settled
+             WHERE provider = ?1 AND ended_at > ?2 AND started_at < ?3 ORDER BY started_at, id",
+        )?;
+        stmt.query_map(params![provider, start, end], |r| {
+            Ok(Settled { project: ProjectId(r.get(0)?), start: r.get(1)?, end: r.get(2)? })
+        })?
+        .collect()
+    }
+
     /// Context keys seen while active in `[start, end)`, with how long.
     pub fn recent_context_keys(
         &self,
@@ -552,23 +617,26 @@ impl Store {
         Ok(out)
     }
 
-    /// Deletes activity that ended before `before`, and the cutoffs that
-    /// only concerned it. Associations stay.
+    /// Deletes activity that ended before `before`, and the cutoffs and
+    /// answered ranges that only concerned it. Associations stay.
     pub fn prune_activity(&mut self, before: Millis) -> Result<usize> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM context_forget WHERE cutoff < ?1", [before])?;
+        tx.execute("DELETE FROM review_settled WHERE ended_at < ?1", [before])?;
         let pruned = tx.execute("DELETE FROM activity_intervals WHERE ended_at < ?1", [before])?;
         tx.commit()?;
         Ok(pruned)
     }
 
-    /// Deletes the whole activity timeline. Cutoffs naming a site, folder or
+    /// Deletes the whole activity timeline and the ranges answered in Review
+    /// Time. Cutoffs naming a site, folder or
     /// app go too: there is no earlier activity left for them to hold back.
     pub fn clear_activity(&mut self) -> Result<usize> {
         let tx = self.conn.transaction()?;
         tx.execute("UPDATE context_revision SET revision = revision + 1", [])?;
         tx.execute("UPDATE context_privacy_revision SET revision = revision + 1", [])?;
         tx.execute("DELETE FROM context_forget WHERE kind != ''", [])?;
+        tx.execute("DELETE FROM review_settled", [])?;
         let cleared = tx.execute("DELETE FROM activity_intervals", [])?;
         tx.commit()?;
         Ok(cleared)
@@ -583,7 +651,7 @@ impl Store {
         &self,
         provider: &str,
         since: Millis,
-    ) -> Result<Vec<(TaskId, quarter_core::ProjectId, Millis, Millis)>> {
+    ) -> Result<Vec<(TaskId, ProjectId, Millis, Millis)>> {
         let gone = gone_statuses();
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT s.task_id, t.project_id, s.started_at, s.ended_at
@@ -593,7 +661,7 @@ impl Store {
                AND ended_at > ?2",
         ))?;
         stmt.query_map(params![provider, since], |r| {
-            Ok((TaskId(r.get(0)?), quarter_core::ProjectId(r.get(1)?), r.get(2)?, r.get(3)?))
+            Ok((TaskId(r.get(0)?), ProjectId(r.get(1)?), r.get(2)?, r.get(3)?))
         })?
         .collect()
     }
@@ -636,6 +704,27 @@ fn gone_statuses() -> String {
         .map(|s| format!("'{}'", s.as_str()))
         .collect();
     gone.join(", ")
+}
+
+fn read_assoc(
+    tx: &rusqlite::Transaction<'_>,
+    provider: &str,
+    key: &ContextKey,
+    target: Target,
+) -> Result<Option<Association>> {
+    let row = tx
+        .prepare_cached(&format!(
+            "SELECT {ASSOC_COLUMNS} FROM context_associations
+             WHERE provider = ?1 AND kind = ?2 AND value = ?3
+               AND target_kind = ?4 AND target_id = ?5"
+        ))?
+        .query_row(
+            params![provider, key.kind.as_str(), key.value, target.kind_str(), target.id()],
+            assoc_row,
+        )
+        .optional()?
+        .flatten();
+    Ok(row.map(|r| r.association))
 }
 
 fn write_assoc(tx: &rusqlite::Transaction<'_>, provider: &str, a: &Association) -> Result<()> {

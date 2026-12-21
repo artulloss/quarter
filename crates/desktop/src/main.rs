@@ -4,6 +4,7 @@ mod activity;
 mod ai;
 mod autopilot;
 mod context;
+mod date_popup;
 mod debug;
 mod debug_view;
 mod demo;
@@ -11,6 +12,7 @@ mod email;
 mod email_view;
 mod history;
 mod keymap;
+mod kit;
 mod model;
 mod palette;
 #[cfg(feature = "reel")]
@@ -18,6 +20,7 @@ mod reel;
 mod reminder;
 mod review_ai;
 mod review_list;
+mod review_suggestions;
 mod settings;
 mod settings_view;
 #[cfg(feature = "snapshot")]
@@ -139,7 +142,7 @@ fn main() {
 
 fn run(app: gpui::Application, store: Store, demo: bool, launched: Instant) {
     // A menu bar app keeps running with no windows open; only "Quit" ends it.
-    app.with_quit_mode(gpui::QuitMode::Explicit).run(move |cx| {
+    app.with_assets(kit::Icons).with_quit_mode(gpui::QuitMode::Explicit).run(move |cx| {
         #[cfg(target_family = "wasm")]
         theme::load_web_fonts(cx);
         // GPUI sets the Regular activation policy just before calling us; switch

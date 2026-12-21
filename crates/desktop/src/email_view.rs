@@ -3,10 +3,12 @@
 //!
 //! * The project is suggested from where earlier emails from the same sender
 //!   (or domain) went; type to search any project, ↑/↓ and ↵ to pick.
-//! * ←/→ on "List" picks the task list (providers that have them).
-//! * ↑/↓ and space on "Files" include or leave out each file. Inline
+//! * ←/→ on "List" steps through the task lists (providers that have them);
+//!   ↵ or a click opens them.
+//! * ↑/↓ and space (or a click) on "Files" include or leave out each file. Inline
 //!   screenshots are included; tiny inline images (logos, signatures) aren't.
-//! * Due takes `fri`, `tomorrow`, `+3d`, `12/15`, `15 Dec`, `2026-12-15`;
+//! * Due takes `fri`, `tomorrow`, `+3d`, `12/15`, `15 Dec`, `2026-12-15`,
+//!   and ↓ or its button opens a calendar;
 //!   Estimate takes `90m`, `1h30`, `1.5h`, `1:30`. Both are optional.
 //! * ⌘E (or opening an email, if Settings says so) drafts an actionable name and description with AI (optional), and a
 //!   due date and estimate when those are turned on in Settings and empty.
@@ -21,11 +23,16 @@ use gpui::{
     AnyElement, App, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight,
     PathPromptOptions, Subscription, Window, actions, div, prelude::*, px,
 };
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use quarter_ai::{Message, Request, Schema};
 use quarter_core::{Attachment, FuzzyIndex, MINUTE, NewTask, ProjectId, TaskList, format};
 use quarter_platform::utc_offset_secs;
 use serde_json::{Value, json};
 
+use crate::date_popup::{DatePopup, Picked};
 use crate::email::{self, Email};
 use crate::model::AppModel;
 use crate::sync::off_thread;
@@ -48,13 +55,15 @@ actions!(
         Pick,
         Toggle,
         ListNext,
-        ListPrev
+        ListPrev,
+        PickDate
     ]
 );
 
 pub(crate) const CONTEXT: &str = "EmailView";
 pub(crate) const PROJECT_CONTEXT: &str = "EmailProject";
 pub(crate) const LIST_CONTEXT: &str = "EmailList";
+pub(crate) const DUE_CONTEXT: &str = "EmailDue";
 pub(crate) const FILES_CONTEXT: &str = "EmailFiles";
 const MATCHES: usize = 6;
 /// Projects described to the AI when drafting.
@@ -88,6 +97,7 @@ pub struct EmailView {
     name: Entity<TextInput>,
     description: Entity<TextInput>,
     due: Entity<TextInput>,
+    due_calendar: Entity<DatePopup>,
     estimate: Entity<TextInput>,
     list_focus: FocusHandle,
     files_focus: FocusHandle,
@@ -112,13 +122,19 @@ pub struct EmailView {
 
 impl EmailView {
     pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::kit::ensure_init(cx);
+        crate::kit::sync_theme(window.appearance(), cx);
         let theme = Theme::for_appearance(window.appearance());
         let colors = input_colors(&theme);
         let project_query = cx.new(|cx| TextInput::new("Search projects…", colors, cx));
         let name = cx.new(|cx| TextInput::new("Task name", colors, cx));
         let description = cx.new(|cx| TextInput::new("Description", colors, cx).multiline());
-        let due = cx.new(|cx| TextInput::new("e.g. fri, +3d, 12/15", colors, cx));
+        let due = cx.new(|cx| TextInput::new("e.g. fri, +3d", colors, cx));
         let estimate = cx.new(|cx| TextInput::new("e.g. 90m, 1h30", colors, cx));
+        let due_calendar = {
+            let model = model.clone();
+            cx.new(|cx| DatePopup::day(model, window, cx))
+        };
         let empty_focus = cx.focus_handle();
         empty_focus.focus(window, cx);
         let release_model = model.clone();
@@ -127,10 +143,19 @@ impl EmailView {
             cx.observe(&model, |_, _, cx| cx.notify()),
             cx.subscribe(&project_query, |this, _, _: &InputChanged, cx| this.search(cx)),
             // Their previews (weekday, duration) live in this view.
-            cx.subscribe(&due, |_, _, _: &InputChanged, cx| cx.notify()),
+            cx.subscribe(&due, |this, due, _: &InputChanged, cx| {
+                // The calendar opens on the typed date.
+                let day = format::parse_date(due.read(cx).text(), today());
+                this.due_calendar.update(cx, |c, _| c.set_day(day));
+                cx.notify();
+            }),
+            cx.subscribe(&due_calendar, |this, _, &Picked(day), cx| {
+                this.due.update(cx, |i, cx| i.replace_all(&format::iso_date(day), cx));
+            }),
             cx.subscribe(&estimate, |_, _, _: &InputChanged, cx| cx.notify()),
             cx.observe_window_appearance(window, |this, window, cx| {
                 this.theme = Theme::for_appearance(window.appearance());
+                crate::kit::sync_theme(window.appearance(), cx);
                 let colors = input_colors(&this.theme);
                 let inputs = [&this.project_query, &this.name, &this.description, &this.due];
                 for input in inputs.into_iter().chain([&this.estimate]) {
@@ -152,6 +177,7 @@ impl EmailView {
             name,
             description,
             due,
+            due_calendar,
             estimate,
             list_focus: cx.focus_handle(),
             files_focus: cx.focus_handle(),
@@ -354,6 +380,10 @@ impl EmailView {
             self.list = Some(i.rem_euclid(n) as usize);
             cx.notify();
         }
+    }
+
+    fn pick_date(&mut self, _: &PickDate, window: &mut Window, cx: &mut Context<Self>) {
+        self.due_calendar.update(cx, |c, cx| c.show(window, cx));
     }
 
     // ---- Focus -----------------------------------------------------------------
@@ -774,21 +804,41 @@ impl EmailView {
                 })),
         );
 
-        let list_focused = self.list_focus.is_focused(window);
         let list = (!self.lists.is_empty()).then(|| {
             let name =
                 self.list.and_then(|i| self.lists.get(i)).map_or("–".into(), |l| l.name.clone());
+            let names: Vec<_> = self.lists.iter().map(|l| l.name.clone()).collect();
+            let (view, current) = (cx.weak_entity(), self.list);
             div().flex().gap_3().child(self.label("List")).child(
-                self.boxed(list_focused)
+                div()
                     .key_context(LIST_CONTEXT)
-                    .track_focus(&self.list_focus)
                     .on_action(cx.listener(Self::list_next))
                     .on_action(cx.listener(Self::list_prev))
-                    .flex()
-                    .justify_between()
-                    .child(div().text_color(theme.faint).child("‹"))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(name))
-                    .child(div().text_color(theme.faint).child("›")),
+                    .child(
+                        Button::new("list")
+                            .track_focus(&self.list_focus)
+                            .h(px(28.))
+                            .label(name)
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |menu, _, _| {
+                                let menu = menu.min_w(px(160.)).max_h(px(320.)).scrollable(true);
+                                names.iter().enumerate().fold(menu, |menu, (i, name)| {
+                                    let view = view.clone();
+                                    menu.item(
+                                        PopupMenuItem::new(name.clone())
+                                            .checked(Some(i) == current)
+                                            .on_click(move |_, window, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.list = Some(i);
+                                                    this.list_focus.focus(window, cx);
+                                                    cx.notify();
+                                                })
+                                                .ok();
+                                            }),
+                                    )
+                                })
+                            }),
+                    ),
             )
         });
 
@@ -821,7 +871,15 @@ impl EmailView {
             .flex()
             .gap_3()
             .child(self.label("Due"))
-            .child(self.boxed(self.due.focus_handle(cx).is_focused(window)).child(self.due.clone()))
+            .child(
+                self.boxed(self.due.focus_handle(cx).is_focused(window))
+                    .key_context(DUE_CONTEXT)
+                    .on_action(cx.listener(Self::pick_date))
+                    .flex()
+                    .items_center()
+                    .child(self.due.clone())
+                    .child(div().flex_none().child(self.due_calendar.clone())),
+            )
             .child(hint(due_hint))
             .child(
                 div()
@@ -848,16 +906,10 @@ impl EmailView {
                     .flex_col()
                     .children(loaded.email.files.iter().enumerate().map(|(i, f)| {
                         let on = loaded.include[i];
-                        div()
+                        let row = div()
+                            .text_size(px(12.))
                             .flex()
                             .gap_2()
-                            .px_1()
-                            .rounded(px(4.))
-                            .text_size(px(12.))
-                            .when(files_focused && i == loaded.file_cursor, |d| {
-                                d.bg(theme.row_selected)
-                            })
-                            .child(div().w(px(14.)).child(if on { "☑" } else { "☐" }))
                             .child(
                                 div()
                                     .flex_1()
@@ -870,7 +922,31 @@ impl EmailView {
                                 "{}{}",
                                 if f.inline { "inline · " } else { "" },
                                 human_size(f.bytes.len())
-                            )))
+                            )));
+                        div()
+                            .px_1()
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .when(files_focused && i == loaded.file_cursor, |d| {
+                                d.bg(theme.row_selected)
+                            })
+                            .child(
+                                Checkbox::new(("file", i))
+                                    .small()
+                                    .w_full()
+                                    .tab_stop(false)
+                                    .checked(on)
+                                    .accessibility_label(f.name.clone())
+                                    .child(row)
+                                    .on_change(cx.listener(move |this, on: &bool, window, cx| {
+                                        if let Some(l) = &mut this.loaded {
+                                            l.file_cursor = i;
+                                            l.include[i] = *on;
+                                        }
+                                        this.files_focus.focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
                     })),
             )
         });

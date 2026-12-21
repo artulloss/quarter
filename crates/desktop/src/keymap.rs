@@ -2,9 +2,10 @@
 //! user overrides, conflict checks and glyph labels. The views own their
 //! actions and contexts; this module only lists which key triggers what.
 
-use gpui::{App, KeyBinding, Keystroke};
+use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem};
 use quarter_storage::Store;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
@@ -41,7 +42,7 @@ pub struct Entry {
     pub defaults: &'static [&'static str],
     /// Keys without cmd/ctrl/alt are allowed.
     pub bare_ok: bool,
-    pub make: fn(&str, Option<&str>) -> KeyBinding,
+    pub action: fn() -> Box<dyn Action>,
 }
 
 pub const GLOBAL_PALETTE: &str = "global.palette";
@@ -65,7 +66,8 @@ const FIXED_KEYS: &[&str] = &[
     "pagedown",
 ];
 
-/// Every key bound by `text_input::bind_keys` (both contexts).
+/// Every key bound by `text_input::bind_keys` (both contexts), except ⌘Z: a
+/// field with nothing to undo passes it on, so a window can use it too.
 const TEXT_KEYS: &[&str] = &[
     "backspace",
     "delete",
@@ -93,6 +95,7 @@ const TEXT_KEYS: &[&str] = &[
     "cmd-v",
     "cmd-c",
     "cmd-x",
+    "cmd-shift-z",
     "enter",
     "shift-enter",
     "up",
@@ -115,7 +118,7 @@ macro_rules! entry {
             fixed: &[$($fixed),*],
             defaults: &[$($def),*],
             bare_ok: $bare,
-            make: |k, c| KeyBinding::new(k, $action, c),
+            action: || Box::new($action),
         }
     };
 }
@@ -349,7 +352,7 @@ pub static ENTRIES: &[Entry] = &[
     entry!(
         "review.accept_suggestion",
         Review,
-        "Add suggested time",
+        "Apply suggestion",
         hi::TABLE_CONTEXT,
         [],
         ["a"],
@@ -365,6 +368,16 @@ pub static ENTRIES: &[Entry] = &[
         ["n"],
         true,
         hi::DismissSuggestion
+    ),
+    entry!(
+        "review.reject_suggestion",
+        Review,
+        "Reject suggestion",
+        hi::TABLE_CONTEXT,
+        [],
+        ["shift-n"],
+        true,
+        hi::RejectSuggestion
     ),
     entry!(
         "review.prev_week",
@@ -534,6 +547,7 @@ pub static ENTRIES: &[Entry] = &[
         ev::ListNext
     ),
     entry!("email.list_prev", Email, "", ev::LIST_CONTEXT, ["left"], [], false, ev::ListPrev),
+    entry!("email.pick_date", Email, "", ev::DUE_CONTEXT, ["down"], [], false, ev::PickDate),
     entry!("email.files_up", Email, "", ev::FILES_CONTEXT, ["up"], [], false, ev::Up),
     entry!("email.files_down", Email, "", ev::FILES_CONTEXT, ["down"], [], false, ev::Down),
     entry!("email.files_toggle", Email, "", ev::FILES_CONTEXT, ["space"], [], false, ev::Toggle),
@@ -753,9 +767,22 @@ pub fn find(id: &str) -> Option<&'static Entry> {
     ENTRIES.iter().find(|e| e.id == id)
 }
 
+/// Decides how gpui names the platform modifier (`cmd`, `super`).
+const KEY_NAMES: OperatingSystem =
+    if cfg!(target_os = "macos") { OperatingSystem::Mac } else { OperatingSystem::Linux };
+
+/// Parses a key string that is not known at compile time.
+pub fn parse(key: &str) -> Result<Keystroke, gpui::InvalidKeystrokeError> {
+    Keystroke::parse_with_os(key, KEY_NAMES)
+}
+
+pub fn unparse(key: &Keystroke) -> String {
+    key.unparse(KEY_NAMES)
+}
+
 /// The form of a key that `Keystroke::unparse` produces, so spellings compare.
 fn canon(key: &str) -> String {
-    Keystroke::parse(key).map(|k| k.unparse()).unwrap_or_else(|_| key.to_string())
+    parse(key).map(|k| unparse(&k)).unwrap_or_else(|_| key.to_string())
 }
 
 /// User changes to the default keys, as `id -> one key per default slot`
@@ -777,7 +804,7 @@ impl Overrides {
             for (slot, k) in keys.iter().enumerate().take(e.defaults.len()) {
                 if k.is_empty() {
                     o.set(&id, slot, Some(""));
-                } else if Keystroke::parse(k).is_ok() {
+                } else if parse(k).is_ok() {
                     o.set(&id, slot, Some(k));
                 }
             }
@@ -834,14 +861,20 @@ pub fn effective(entry: &Entry, o: &Overrides) -> Vec<String> {
 }
 
 /// Every fixed key plus every bound effective key, of every entry.
-pub fn bindings(o: &Overrides) -> Vec<KeyBinding> {
+pub fn bindings(o: &Overrides, cx: &App) -> Vec<KeyBinding> {
     let mut out = Vec::new();
     for e in ENTRIES {
+        let context: Rc<_> =
+            KeyBindingContextPredicate::parse(e.context).expect("entry contexts parse").into();
+        let bind = |key: &str| {
+            KeyBinding::load(key, (e.action)(), Some(context.clone()), false, None, cx)
+                .expect("defaults and overrides are checked to parse")
+        };
         for k in e.fixed {
-            out.push((e.make)(k, Some(e.context)));
+            out.push(bind(k));
         }
         for k in effective(e, o).iter().filter(|k| !k.is_empty()) {
-            out.push((e.make)(k, Some(e.context)));
+            out.push(bind(k));
         }
     }
     out
@@ -886,7 +919,7 @@ pub fn check(id: &str, slot: usize, key: &str, o: &Overrides, hotkey: &str) -> R
     if key.is_empty() {
         return Ok(());
     }
-    if Keystroke::parse(key).is_err() {
+    if parse(key).is_err() {
         return Err(Refusal::Invalid);
     }
     let key = canon(key);
@@ -904,7 +937,7 @@ pub fn check(id: &str, slot: usize, key: &str, o: &Overrides, hotkey: &str) -> R
         return Ok(());
     }
 
-    let modified = Keystroke::parse(&key)
+    let modified = parse(&key)
         .map(|k| k.modifiers.control || k.modifiers.alt || k.modifiers.platform)
         .unwrap_or(false);
 
@@ -956,7 +989,7 @@ fn taken_by(e: &Entry, key: &str, o: &Overrides, own: Option<(&str, usize)>) -> 
 
 /// Apple-style label: modifiers in ⌃⌥⇧⌘ order, then the key.
 pub fn glyphs(key: &str) -> String {
-    let Ok(k) = Keystroke::parse(key) else { return key.to_string() };
+    let Ok(k) = parse(key) else { return key.to_string() };
     let mut out = String::new();
     if k.modifiers.control {
         out.push('⌃');
@@ -1012,7 +1045,7 @@ pub fn load(store: &Store) -> Keymap {
         .setting(HOTKEY_ROW)
         .ok()
         .flatten()
-        .filter(|k| k.is_empty() || Keystroke::parse(k).is_ok())
+        .filter(|k| k.is_empty() || parse(k).is_ok())
         .unwrap_or_else(|| GLOBAL_DEFAULT.to_string());
     Keymap { overrides, hotkey, hotkey_error: None }
 }
@@ -1105,7 +1138,8 @@ pub fn plan_restore(km: &Keymap, default_accepted: bool) -> (Keymap, Option<Stri
 pub fn apply(cx: &mut App) {
     cx.clear_key_bindings();
     crate::text_input::bind_keys(cx);
-    let list = bindings(&cx.global::<Keymap>().overrides);
+    crate::kit::bind_keys(cx);
+    let list = bindings(&cx.global::<Keymap>().overrides, cx);
     cx.bind_keys(list);
 }
 
@@ -1227,8 +1261,10 @@ mod tests {
     #[test]
     fn binding_count_matches_old_bind_keys() {
         // 103 before context awareness added pin, not-this, the Context tab
-        // and the two Review Time suggestion keys.
-        assert_eq!(bindings(&Overrides::default()).len(), 108);
+        // and the three Review Time suggestion keys; 109 before ↓ opened the
+        // email window's due date calendar.
+        let cx = gpui::TestAppContext::single();
+        assert_eq!(cx.read(|cx| bindings(&Overrides::default(), cx).len()), 110);
     }
 
     #[test]

@@ -3,12 +3,20 @@
 //! force either backend with `WebBackendPreference`. Opening a second top-level window, or
 //! reopening one after it closes, returns `WebWindowError`.
 
+pub mod canvas_fallback;
+
+pub use canvas_fallback::CanvasFontFallback;
+
+#[cfg(target_family = "wasm")]
+mod canvas_text;
 #[cfg(target_family = "wasm")]
 mod dispatcher;
 #[cfg(target_family = "wasm")]
 mod display;
 #[cfg(target_family = "wasm")]
 mod events;
+#[cfg(any(target_family = "wasm", test))]
+mod glyph_cache;
 #[cfg(target_family = "wasm")]
 mod http_client;
 #[cfg(target_family = "wasm")]
@@ -19,6 +27,10 @@ mod keyboard;
 mod logging;
 #[cfg(target_family = "wasm")]
 mod platform;
+#[cfg(any(target_family = "wasm", test))]
+mod run_replacements;
+#[cfg(target_family = "wasm")]
+mod text_system;
 #[cfg(target_family = "wasm")]
 mod viewport;
 #[cfg(target_family = "wasm")]
@@ -29,9 +41,9 @@ pub use dispatcher::WebDispatcher;
 #[cfg(target_family = "wasm")]
 pub use display::WebDisplay;
 #[cfg(target_family = "wasm")]
-pub use gpui_wgpu::WebBackendPreference;
+pub use gpui_renderer_wgpu::WebBackendPreference;
 #[cfg(target_family = "wasm")]
-pub use http_client::FetchHttpClient;
+pub use http_client::{FetchCredentials, FetchHttpClient};
 #[cfg(target_family = "wasm")]
 pub use keyboard::WebKeyboardLayout;
 #[cfg(target_family = "wasm")]

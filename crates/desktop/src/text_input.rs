@@ -5,7 +5,7 @@
 //! This is a trimmed adaptation of GPUI's own `examples/input.rs` (Apache-2.0):
 //! IME composition via `EntityInputHandler`, keyboard editing and selection,
 //! mouse click/drag selection (double-click selects a word, triple-click all),
-//! clipboard. Cursor movement uses `char` boundaries rather than grapheme clusters (adequate for a search box,
+//! clipboard, undo and redo. Cursor movement uses `char` boundaries rather than grapheme clusters (adequate for a search box,
 //! avoids an extra dependency).
 
 use std::ops::Range;
@@ -14,8 +14,9 @@ use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, ShapedText, SharedString, Style, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, div, point, prelude::*, px, relative, size,
+    MouseUpEvent, PaintQuad, Pixels, ShapedLine, SharedString, Style, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
+    relative, size,
 };
 
 actions!(
@@ -49,7 +50,9 @@ actions!(
         DocStart,
         DocEnd,
         SelectDocStart,
-        SelectDocEnd
+        SelectDocEnd,
+        Undo,
+        Redo
     ]
 );
 
@@ -58,6 +61,8 @@ const MULTILINE_CONTEXT: &str = "MultilineInput";
 /// Visible lines of an empty multi-line input.
 const MIN_LINES: usize = 3;
 const MASK: char = '•';
+/// Undo steps kept per input.
+const MAX_UNDO: usize = 200;
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -87,6 +92,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-v", Paste, Some(CONTEXT)),
         KeyBinding::new("cmd-c", Copy, Some(CONTEXT)),
         KeyBinding::new("cmd-x", Cut, Some(CONTEXT)),
+        KeyBinding::new("cmd-z", Undo, Some(CONTEXT)),
+        KeyBinding::new("cmd-shift-z", Redo, Some(CONTEXT)),
         KeyBinding::new("enter", Newline, Some(MULTILINE_CONTEXT)),
         KeyBinding::new("shift-enter", Newline, Some(MULTILINE_CONTEXT)),
         KeyBinding::new("up", Up, Some(MULTILINE_CONTEXT)),
@@ -98,6 +105,30 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-up", SelectDocStart, Some(MULTILINE_CONTEXT)),
         KeyBinding::new("cmd-shift-down", SelectDocEnd, Some(MULTILINE_CONTEXT)),
     ]);
+}
+
+/// The text and selection before or after an edit.
+#[derive(Clone)]
+struct Snapshot {
+    content: SharedString,
+    selected_range: Range<usize>,
+    selection_reversed: bool,
+}
+
+/// Edits that merge with the one before them into a single undo step.
+#[derive(Clone, Copy, PartialEq)]
+enum Run {
+    Typing,
+    Erasing,
+}
+
+#[derive(Default)]
+struct UndoHistory {
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    /// The run the last edit belongs to, and where it left the caret. Typing
+    /// elsewhere starts a new step.
+    run: Option<(Run, usize)>,
 }
 
 /// Emitted whenever the text content changes.
@@ -113,7 +144,7 @@ pub struct TextInput {
     /// A left-button drag that started in this input is in progress.
     is_selecting: bool,
     marked_range: Option<Range<usize>>,
-    last_layout: Option<ShapedText>,
+    last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     /// Single-line: how far the text is scrolled left to keep the caret visible.
     scroll_x: Pixels,
@@ -123,13 +154,14 @@ pub struct TextInput {
     /// Wraps, keeps line breaks, and grows with its content.
     pub multiline: bool,
     /// Multi-line layout of the last frame: (byte start, paragraph, y).
-    last_lines: Vec<(usize, ShapedText, Pixels)>,
+    last_lines: Vec<(usize, WrappedLine, Pixels)>,
     /// Height the content needed in the last frame (multi-line).
     content_height: Option<Pixels>,
     /// Line height the last frame was laid out with. Event handlers run
     /// outside the element's text style, so `window.line_height()` there is
     /// the root style's and would not match the painted lines.
     line_height: Option<Pixels>,
+    history: UndoHistory,
 }
 
 #[derive(Clone, Copy)]
@@ -165,6 +197,7 @@ impl TextInput {
             last_lines: Vec::new(),
             content_height: None,
             line_height: None,
+            history: UndoHistory::default(),
         }
     }
 
@@ -182,11 +215,20 @@ impl TextInput {
         &self.content
     }
 
-    /// Replaces the whole text and puts the cursor at the end.
+    /// Replaces the whole text and puts the cursor at the end. Starts a new
+    /// undo history: ⌘Z only takes back what the person did.
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.history = UndoHistory::default();
         if self.content.as_ref() != text {
             self.marked_range = None;
             self.set_content(text.to_string(), text.len(), cx);
+        }
+    }
+
+    /// Replaces the whole text for the person, as one step ⌘Z takes back.
+    pub fn replace_all(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.content.as_ref() != text {
+            self.replace_range(0..self.content.len(), text, cx);
         }
     }
 
@@ -222,10 +264,98 @@ impl TextInput {
     }
 
     fn replace_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        // Ends an IME composition; its step was recorded when it began.
+        let composing = self.marked_range.is_some();
+        let run = if composing { None } else { self.run_of(&range, text) };
+        if !composing && !(range.is_empty() && text.is_empty()) {
+            self.record(run);
+        }
         let content =
             format!("{}{}{}", &self.content[..range.start], text, &self.content[range.end..]);
         self.marked_range = None;
-        self.set_content(content, range.start + text.len(), cx);
+        let caret = range.start + text.len();
+        self.set_content(content, caret, cx);
+        self.history.run = run.map(|run| (run, caret));
+    }
+
+    /// The run an edit starts or joins: one typed or erased character.
+    fn run_of(&self, range: &Range<usize>, text: &str) -> Option<Run> {
+        let one = |s: &str| s.chars().count() == 1 && s != "\n";
+        if one(text) {
+            Some(Run::Typing)
+        } else if text.is_empty()
+            && self.selected_range.is_empty()
+            && one(&self.content[range.clone()])
+        {
+            Some(Run::Erasing)
+        } else {
+            None
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            content: self.content.clone(),
+            selected_range: self.selected_range.clone(),
+            selection_reversed: self.selection_reversed,
+        }
+    }
+
+    /// Saves the state before an edit, unless it continues the last step.
+    /// Typing starts a step per word. Never for masked inputs: an API key
+    /// should not linger in a history.
+    fn record(&mut self, run: Option<Run>) {
+        if self.masked {
+            return;
+        }
+        self.history.redo.clear();
+        let caret = self.selected_range.start;
+        let new_word = run == Some(Run::Typing)
+            && self.content[..caret].chars().next_back().is_some_and(char::is_whitespace);
+        let joins = run.is_some() && self.history.run == run.map(|r| (r, caret));
+        if joins && self.selected_range.is_empty() && !new_word {
+            return;
+        }
+        if self.history.undo.len() == MAX_UNDO {
+            self.history.undo.remove(0);
+        }
+        let before = self.snapshot();
+        self.history.undo.push(before);
+    }
+
+    fn restore(&mut self, to: Snapshot, cx: &mut Context<Self>) {
+        self.content = to.content;
+        self.selected_range = to.selected_range;
+        self.selection_reversed = to.selection_reversed;
+        self.marked_range = None;
+        self.history.run = None;
+        cx.emit(InputChanged);
+        cx.notify();
+    }
+
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        while let Some(before) = self.history.undo.pop() {
+            // A cancelled IME composition leaves a step that changes nothing.
+            if before.content != self.content {
+                let now = self.snapshot();
+                self.history.redo.push(now);
+                self.restore(before, cx);
+                return;
+            }
+        }
+        // Nothing typed to take back: the window may have its own ⌘Z.
+        cx.propagate();
+    }
+
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        match self.history.redo.pop() {
+            Some(after) => {
+                let now = self.snapshot();
+                self.history.undo.push(now);
+                self.restore(after, cx);
+            }
+            None => cx.propagate(),
+        }
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -543,7 +673,7 @@ impl TextInput {
     fn position_for(&self, offset: usize, lh: Pixels) -> Option<gpui::Point<Pixels>> {
         let (start, line, y) =
             self.last_lines.iter().rev().find(|(start, _, _)| *start <= offset)?;
-        let p = line.visual_position_for_byte_index((offset - start).min(line.len()), lh)?;
+        let p = line.position_for_index((offset - start).min(line.len()), lh)?;
         Some(point(p.x, p.y + *y))
     }
 
@@ -551,7 +681,15 @@ impl TextInput {
     fn index_at(&self, p: gpui::Point<Pixels>, lh: Pixels) -> Option<usize> {
         let (start, line, y) = self.last_lines.iter().rev().find(|(_, _, y)| *y <= p.y)?;
         let local = point(p.x, p.y - *y);
-        let ix = line.closest_byte_index_for_pixel_point(local, lh).unwrap_or_else(|i| i);
+        let ix = line.closest_index_for_position(local, lh).unwrap_or_else(|i| i);
+        let ix = match last_glyph_index(line.runs()) {
+            Some(last) if ix == line.len() => {
+                let (a, b) = (line.position_for_index(last, lh)?, line.position_for_index(ix, lh)?);
+                let same_row = local.y >= a.y && local.y < a.y + lh;
+                if same_row && local.x < (a.x + b.x) / 2. { last } else { ix }
+            }
+            _ => ix,
+        };
         let ix = start + ix.min(line.len());
         Some(ix.min(self.content.len()))
     }
@@ -678,6 +816,11 @@ impl EntityInputHandler for TextInput {
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        // One step for the whole composition.
+        if self.marked_range.is_none() {
+            self.record(None);
+        }
+        self.history.run = None;
         let content =
             format!("{}{}{}", &self.content[..range.start], text, &self.content[range.end..]);
         self.content = content.into();
@@ -711,8 +854,8 @@ impl EntityInputHandler for TextInput {
         let layout = self.last_layout.as_ref()?;
         let left = bounds.left() - self.scroll_x;
         Some(Bounds::from_corners(
-            point(left + x_for_index(layout, self.display_offset(range.start)), bounds.top()),
-            point(left + x_for_index(layout, self.display_offset(range.end)), bounds.bottom()),
+            point(left + layout.x_for_index(self.display_offset(range.start)), bounds.top()),
+            point(left + layout.x_for_index(self.display_offset(range.end)), bounds.bottom()),
         ))
     }
 
@@ -727,7 +870,7 @@ impl EntityInputHandler for TextInput {
             let index = self.index_at(local, px(18.))?;
             return Some(self.offset_to_utf16(index));
         }
-        let index = index_for_x(self.last_layout.as_ref()?, local.x + self.scroll_x)?;
+        let index = self.last_layout.as_ref()?.index_for_x(local.x + self.scroll_x)?;
         Some(self.offset_to_utf16(self.content_offset(index)))
     }
 }
@@ -759,6 +902,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))
@@ -786,21 +931,14 @@ struct TextElement {
 }
 
 struct Prepaint {
-    line: Option<ShapedText>,
+    line: Option<ShapedLine>,
     /// Multi-line: paragraphs with their byte start and y offset.
-    lines: Vec<(usize, ShapedText, Pixels)>,
+    lines: Vec<(usize, WrappedLine, Pixels)>,
     height: Pixels,
     /// Single-line horizontal scroll.
     scroll: Pixels,
     cursor: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
-}
-
-impl IntoElement for TextElement {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for TextElement {
@@ -860,7 +998,6 @@ impl Element for TextElement {
             background_color: None,
             underline: None,
             strikethrough: None,
-            letter_spacing: None,
         };
         let runs = match input.marked_range.as_ref() {
             Some(marked) if !input.content.is_empty() && !input.masked => [
@@ -885,17 +1022,14 @@ impl Element for TextElement {
         if input.multiline {
             return prepaint_multiline(input, text, font_size, &runs, bounds, window);
         }
-        let line = window
-            .text_system()
-            .shape_text(text, font_size, &runs, None, None)
-            .expect("shape_text is infallible");
+        let line = window.text_system().shape_line(text, font_size, &runs, None);
 
         let sel = input.display_offset(input.selected_range.start)
             ..input.display_offset(input.selected_range.end);
         let caret = if input.content.is_empty() {
             px(0.)
         } else {
-            x_for_index(&line, input.display_offset(input.cursor_offset()))
+            line.x_for_index(input.display_offset(input.cursor_offset()))
         };
         let scroll = scroll_to_show(input.scroll_x, caret, line.width(), bounds.size.width);
         let left = bounds.left() - scroll;
@@ -911,8 +1045,8 @@ impl Element for TextElement {
         } else {
             let quad = fill(
                 Bounds::from_corners(
-                    point(left + x_for_index(&line, sel.start), bounds.top()),
-                    point(left + x_for_index(&line, sel.end), bounds.bottom()),
+                    point(left + line.x_for_index(sel.start), bounds.top()),
+                    point(left + line.x_for_index(sel.end), bounds.bottom()),
                 ),
                 colors.selection,
             );
@@ -984,7 +1118,7 @@ impl Element for TextElement {
         };
         let scroll = prepaint.scroll;
         // Text scrolled out of view must not spill past the field.
-        window.with_content_mask(Some(ContentMask { bounds, ..Default::default() }), |window| {
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for quad in prepaint.selection.drain(..) {
                 window.paint_quad(quad);
             }
@@ -1022,26 +1156,19 @@ fn scroll_to_show(scroll: Pixels, caret: Pixels, text_width: Pixels, width: Pixe
     scroll.max(px(0.)).min(max)
 }
 
-/// A filled quad with no border or rounding.
-fn fill(bounds: Bounds<Pixels>, color: Hsla) -> PaintQuad {
-    PaintQuad::new(bounds).background(color)
+fn last_glyph_index(runs: &[gpui::ShapedRun]) -> Option<usize> {
+    runs.last()?.glyphs.last().map(|g| g.index)
 }
 
-/// Caret x for a byte offset into single-line text; past the end is the line's width.
-fn x_for_index(line: &ShapedText, ix: usize) -> Pixels {
-    line.visual_position_for_byte_index(ix.min(line.len()), line.font_size())
-        .map_or(line.width(), |p| p.x)
-}
-
-/// Byte offset of the cluster under `x`, or `None` outside the text.
-fn index_for_x(line: &ShapedText, x: Pixels) -> Option<usize> {
-    line.byte_index_for_pixel_point(point(x, px(0.)), line.font_size()).ok()
-}
-
-/// Byte offset of the cluster boundary nearest `x`, clamped to the line.
-fn closest_index_for_x(line: &ShapedText, x: Pixels) -> usize {
-    line.closest_byte_index_for_pixel_point(point(x, px(0.)), line.font_size())
-        .unwrap_or_else(|ix| ix)
+/// Byte offset of the character boundary nearest `x`. gpui 0.3.0 gives the end
+/// of the text for anywhere on the last character, so its left half is
+/// corrected here (and in `TextInput::index_at`).
+fn closest_index_for_x(line: &ShapedLine, x: Pixels) -> usize {
+    let ix = line.closest_index_for_x(x);
+    match last_glyph_index(&line.runs) {
+        Some(last) if ix == line.len() && x < (line.x_for_index(last) + line.width()) / 2. => last,
+        _ => ix,
+    }
 }
 
 /// Lays out a multi-line input: wraps each paragraph to the input's width
@@ -1059,14 +1186,18 @@ fn prepaint_multiline(
     // One run for the whole text keeps paragraph splitting simple; the IME
     // underline is dropped in multi-line mode.
     let run = TextRun { len: text.len(), ..runs[0].clone() };
-    // gpui-ce shapes the whole text as one block (paragraphs, wraps and all),
-    // so byte offsets into it are offsets into the content.
     let shaped = window
         .text_system()
         .shape_text(text.clone(), font_size, &[run], Some(bounds.size.width), None)
-        .expect("shape_text is infallible");
-    let y = shaped.size(lh).height.max(lh);
-    let lines = vec![(0, shaped, px(0.))];
+        .unwrap_or_default();
+    let (mut lines, mut start, mut y) = (Vec::new(), 0, px(0.));
+    for line in shaped {
+        let len = line.len();
+        let h = line.size(lh).height.max(lh);
+        lines.push((start, line, y));
+        start += len + 1; // the '\n' that separated paragraphs
+        y += h;
+    }
     let height = y.max(lh);
     let pos = |offset: usize| -> gpui::Point<Pixels> {
         if input.content.is_empty() {
@@ -1077,8 +1208,7 @@ fn prepaint_multiline(
             .rev()
             .find(|(s, _, _)| *s <= offset)
             .and_then(|(s, l, y)| {
-                l.visual_position_for_byte_index((offset - s).min(l.len()), lh)
-                    .map(|p| point(p.x, p.y + *y))
+                l.position_for_index((offset - s).min(l.len()), lh).map(|p| point(p.x, p.y + *y))
             })
             .unwrap_or(point(px(0.), px(0.)))
     };
@@ -1191,7 +1321,7 @@ mod tests {
         // The macOS platform must be built on the main thread; its text
         // system need not be.
         #[cfg(target_os = "macos")]
-        let text_system = std::sync::Arc::new(gpui_apple::MacTextSystem::new());
+        let text_system = std::sync::Arc::new(gpui_apple::AppleTextSystem::new());
         #[cfg(not(target_os = "macos"))]
         let text_system = gpui_platform::current_platform(true).text_system();
         let mut cx = HeadlessAppContext::new(text_system);
@@ -1251,7 +1381,13 @@ mod tests {
         }
 
         fn quads(&mut self, color: Hsla) -> Vec<Bounds<gpui::ScaledPixels>> {
-            self.cx.solid_quad_bounds(self.window, color).unwrap()
+            let color = color.into();
+            self.cx
+                .update_window(self.window, |_, w, _| {
+                    let quads = w.painted_quads().into_iter();
+                    quads.filter(|q| q.background == color).map(|q| q.bounds).collect()
+                })
+                .unwrap()
         }
     }
 
@@ -1267,7 +1403,10 @@ mod tests {
                 let p = i.position_for(ix, lh).expect("position for boundary");
                 (p, i.index_at(point(p.x + px(0.5), p.y + lh / 2.), lh))
             });
-            assert_eq!(back, Some(ix), "{text:?}: caret {ix} at {pos:?} maps back to {back:?}");
+            // Positions inside one glyph (👍🏽 is two chars) share an x, so compare
+            // where the caret is drawn; everywhere else that means the same index.
+            let drawn = back.and_then(|b| f.read(|i| i.position_for(b, lh)));
+            assert_eq!(drawn, Some(pos), "{text:?}: caret {ix} at {pos:?} maps back to {back:?}");
         }
     }
 
@@ -1393,7 +1532,7 @@ mod tests {
             let mut f = fixture(text, false, 400.);
             let xs: Vec<Pixels> = boundaries(text)
                 .into_iter()
-                .map(|ix| f.read(|i| x_for_index(i.last_layout.as_ref().unwrap(), ix)))
+                .map(|ix| f.read(|i| i.last_layout.as_ref().unwrap().x_for_index(ix)))
                 .collect();
             assert!(xs.windows(2).all(|w| w[0] < w[1]), "{text:?}: carets advance: {xs:?}");
             for (ix, x) in boundaries(text).into_iter().zip(xs) {
@@ -1404,6 +1543,138 @@ mod tests {
             let past = f.read(|i| closest_index_for_x(i.last_layout.as_ref().unwrap(), px(1000.)));
             assert_eq!(past, text.len(), "a click past the end puts the caret at the end");
         }
+    }
+
+    impl Fixture {
+        fn act(
+            &mut self,
+            f: impl FnOnce(&mut TextInput, &mut Window, &mut Context<TextInput>),
+        ) -> String {
+            let input = self.input.clone();
+            self.cx
+                .update_window(self.window, |_, w, cx| input.update(cx, |i, cx| f(i, w, cx)))
+                .unwrap();
+            self.read(|i| i.text().to_string())
+        }
+
+        fn type_text(&mut self, text: &str) -> String {
+            for c in text.chars() {
+                self.act(|i, w, cx| i.replace_text_in_range(None, &c.to_string(), w, cx));
+            }
+            self.read(|i| i.text().to_string())
+        }
+
+        fn undo(&mut self) -> String {
+            self.act(|i, w, cx| i.undo(&Undo, w, cx))
+        }
+
+        fn redo(&mut self) -> String {
+            self.act(|i, w, cx| i.redo(&Redo, w, cx))
+        }
+    }
+
+    #[test]
+    fn undo_takes_back_a_word_at_a_time() {
+        let mut f = fixture("set ", false, 400.);
+        assert_eq!(f.type_text("one two"), "set one two");
+        assert_eq!(f.undo(), "set one ");
+        assert_eq!(f.undo(), "set ");
+        assert_eq!(f.undo(), "set ", "text set by the app is not undone");
+        assert_eq!(f.redo(), "set one ");
+        assert_eq!(f.redo(), "set one two");
+        assert_eq!(f.redo(), "set one two");
+        f.undo();
+        assert_eq!(f.type_text("x"), "set one x");
+        assert_eq!(f.redo(), "set one x", "typing drops what could be redone");
+    }
+
+    #[test]
+    fn undo_restores_erased_and_replaced_text_with_its_selection() {
+        let mut f = fixture("hello world", false, 400.);
+        f.act(|i, w, cx| i.backspace(&Backspace, w, cx));
+        f.act(|i, w, cx| i.backspace(&Backspace, w, cx));
+        assert_eq!(f.undo(), "hello world", "backspaces in a row are one step");
+        f.select(0..5);
+        assert_eq!(f.type_text("bye"), "bye world");
+        assert_eq!(f.undo(), "hello world");
+        assert_eq!(f.read(|i| i.selected_range.clone()), 0..5);
+    }
+
+    #[test]
+    fn undo_steps_split_where_the_caret_moved() {
+        let mut f = fixture("", false, 400.);
+        f.type_text("ab");
+        f.act(|i, _, cx| i.move_to(0, cx));
+        assert_eq!(f.type_text("cd"), "cdab");
+        assert_eq!(f.undo(), "ab");
+        assert_eq!(f.undo(), "");
+    }
+
+    #[test]
+    fn an_ime_composition_is_one_undo_step() {
+        let mut f = fixture("a", false, 400.);
+        for text in ["n", "に", "にほ"] {
+            f.act(|i, w, cx| i.replace_and_mark_text_in_range(None, text, None, w, cx));
+        }
+        let done = f.act(|i, w, cx| i.replace_text_in_range(None, "日本", w, cx));
+        assert_eq!(done, "a日本");
+        assert_eq!(f.undo(), "a");
+        // Cancelled: nothing changed, so ⌘Z skips it.
+        f.type_text("b");
+        f.act(|i, w, cx| i.replace_and_mark_text_in_range(None, "n", None, w, cx));
+        assert_eq!(f.act(|i, w, cx| i.replace_text_in_range(None, "", w, cx)), "ab");
+        assert_eq!(f.undo(), "a");
+    }
+
+    actions!(text_input_tests, [WindowUndo]);
+
+    /// A window with its own ⌘Z, such as a task's "Restore text".
+    struct UndoHost {
+        input: Entity<TextInput>,
+        undone: usize,
+    }
+
+    impl Render for UndoHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .key_context("UndoHost")
+                .on_action(cx.listener(|this, _: &WindowUndo, _, _| this.undone += 1))
+                .child(self.input.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn an_input_with_nothing_to_undo_leaves_the_key_to_the_window(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            bind_keys(cx);
+            cx.bind_keys([KeyBinding::new("cmd-z", WindowUndo, Some("UndoHost"))]);
+        });
+        let c = cursor_color();
+        let colors = InputColors { text: c, placeholder: c, cursor: c, selection: c };
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| TextInput::new("", colors, cx));
+            input.focus_handle(cx).focus(window, cx);
+            UndoHost { input, undone: 0 }
+        });
+        let state = |cx: &mut gpui::VisualTestContext| {
+            host.read_with(cx, |h, cx| (h.input.read(cx).text().to_string(), h.undone))
+        };
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(state(cx), (String::new(), 0));
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(state(cx), (String::new(), 1));
+        cx.simulate_keystrokes("cmd-shift-z");
+        assert_eq!(state(cx), ("a".to_string(), 1));
+    }
+
+    #[test]
+    fn masked_inputs_keep_no_history() {
+        let mut f = fixture("", false, 400.);
+        f.act(|i, _, _| i.masked = true);
+        assert_eq!(f.type_text("key"), "key");
+        assert!(f.read(|i| i.history.undo.is_empty()));
+        assert_eq!(f.undo(), "key");
     }
 
     #[test]

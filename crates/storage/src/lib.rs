@@ -68,7 +68,18 @@ pub enum LocalItem {
     Task(TaskId),
 }
 
-const SCHEMA_VERSION: i32 = 13;
+const SCHEMA_VERSION: i32 = 14;
+/// v14: ranges answered in Review Time, per project (deleted along with the
+/// activity they concern).
+const MIGRATE_V14: &str = "
+CREATE TABLE IF NOT EXISTS review_settled (
+    id         INTEGER PRIMARY KEY,
+    provider   TEXT    NOT NULL,
+    project_id INTEGER NOT NULL,
+    started_at INTEGER NOT NULL,
+    ended_at   INTEGER NOT NULL CHECK (ended_at > started_at)
+);
+";
 const MIGRATE_V13: &str =
     "ALTER TABLE activity_intervals ADD COLUMN guess_source TEXT NOT NULL DEFAULT 'exact';";
 const MIGRATE_V12: &str = "
@@ -666,6 +677,9 @@ impl Store {
         }
         if version < 13 {
             tx.execute_batch(MIGRATE_V13)?;
+        }
+        if version < 14 {
+            tx.execute_batch(MIGRATE_V14)?;
         }
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS context_privacy_revision (revision INTEGER NOT NULL);
@@ -1945,7 +1959,7 @@ fn write_state(tx: &Transaction<'_>, state: &TimerState) -> Result<()> {
 }
 
 mod context;
-pub use context::{AssociationRow, ExclusionKind};
+pub use context::{AssociationRow, ExclusionKind, LinkChange};
 
 #[cfg(test)]
 mod tests;

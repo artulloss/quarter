@@ -1,5 +1,5 @@
-// Starts Quarter, built for the web (gpui-ce's browser platform, see
-// vendor/gpui_ce_web), in the website's demo. Each Quarter window is an
+// Starts Quarter, built for the web (GPUI's browser platform, see
+// vendor/gpui_platform_web), in the website's demo. Each Quarter window is an
 // element with its own canvas inside the desktop element; this module gives
 // them window controls, centers new ones and lets the user move and stack
 // them.

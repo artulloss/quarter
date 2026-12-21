@@ -173,8 +173,11 @@ pub struct Settings {
     pub context_browser: bool,
     /// Read window titles (needs Accessibility access).
     pub context_titles: bool,
-    /// Keep a local timeline of activity for Review Time suggestions.
+    /// Keep a local timeline of activity, for learning from tracked time and
+    /// for Review Time suggestions.
     pub context_timeline: bool,
+    /// Suggest entries in Review Time. Needs the timeline.
+    pub review_suggestions: bool,
     /// Days of activity history kept; learned associations are kept apart.
     pub context_retention_days: i64,
     /// Seconds between context polls (app switches are seen at once).
@@ -205,6 +208,11 @@ impl Settings {
     /// A timestamp's local time of day, in the chosen clock format.
     pub fn time(&self, ts: Millis) -> String {
         format::local_time(ts, utc_offset_secs(ts), self.twelve_hour)
+    }
+
+    /// Whether Review Time suggests entries.
+    pub fn suggests_in_review(&self) -> bool {
+        self.context_enabled && self.context_timeline && self.review_suggestions
     }
 
     /// Whether the picker uses Smart ordering right now.
@@ -252,6 +260,7 @@ impl Default for Settings {
             context_browser: true,
             context_titles: true,
             context_timeline: true,
+            review_suggestions: true,
             context_retention_days: 7,
             context_poll_secs: 10,
             remind_enabled: false,
@@ -337,6 +346,7 @@ impl Settings {
             context_browser: get("context.browser").is_none_or(|v| v != "0"),
             context_titles: get("context.titles").is_none_or(|v| v != "0"),
             context_timeline: get("context.timeline").is_none_or(|v| v != "0"),
+            review_suggestions: get("context.review_suggestions").is_none_or(|v| v != "0"),
             context_retention_days: get("context.retention_days")
                 .and_then(|v| v.parse::<i64>().ok())
                 .filter(|v| RETENTION_DAYS.contains(v))
@@ -394,6 +404,7 @@ impl Settings {
         store.set_setting("context.browser", flag(self.context_browser))?;
         store.set_setting("context.titles", flag(self.context_titles))?;
         store.set_setting("context.timeline", flag(self.context_timeline))?;
+        store.set_setting("context.review_suggestions", flag(self.review_suggestions))?;
         store.set_setting("context.retention_days", &self.context_retention_days.to_string())?;
         store.set_setting("context.poll_secs", &self.context_poll_secs.to_string())?;
         store.set_setting("context.remind", flag(self.remind_enabled))?;
@@ -543,6 +554,7 @@ mod tests {
             context_browser: false,
             context_titles: false,
             context_timeline: false,
+            review_suggestions: false,
             context_retention_days: 14,
             context_poll_secs: 30,
             remind_enabled: true,
@@ -571,6 +583,18 @@ mod tests {
         let s = Settings { task_ordering: Ordering::Smart, ..s };
         assert!(!s.smart_ordering());
         assert!(Settings { context_enabled: true, ..s }.smart_ordering());
+    }
+
+    #[test]
+    fn review_suggestions_are_on_by_default_and_need_the_timeline() {
+        let store = Store::open_in_memory().unwrap();
+        let s = Settings::load(&store);
+        assert!(s.review_suggestions);
+        assert!(!s.suggests_in_review(), "context awareness is off");
+        let s = Settings { context_enabled: true, ..s };
+        assert!(s.suggests_in_review());
+        assert!(!Settings { context_timeline: false, ..s.clone() }.suggests_in_review());
+        assert!(!Settings { review_suggestions: false, ..s }.suggests_in_review());
     }
 
     #[test]

@@ -15,8 +15,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    App, AsyncApp, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
-    point, px,
+    App, AsyncApp, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point, px,
 };
 
 pub fn start(cx: &mut App) {
@@ -35,6 +34,9 @@ pub fn start(cx: &mut App) {
             cx.background_executor().timer(Duration::from_millis(150)).await;
             cx.update(|cx| {
                 for handle in cx.windows() {
+                    // macOS stops drawing a covered window, and the next key
+                    // goes to whatever the last frame showed.
+                    let _ = handle.update(cx, |_, window, cx| window.draw(cx).clear(cx));
                     if let Ok(Some(state)) = handle.update(cx, |root, window, cx| {
                         root.downcast::<crate::settings_view::SettingsView>()
                             .ok()
@@ -91,7 +93,7 @@ fn run_step(step: &str, dir: &std::path::Path, cx: &mut App) -> anyhow::Result<(
         ]
     } else {
         let keystroke =
-            Keystroke::parse(step).map_err(|e| anyhow::anyhow!("bad keystroke: {e:?}"))?;
+            crate::keymap::parse(step).map_err(|e| anyhow::anyhow!("bad keystroke: {e:?}"))?;
         for handle in cx.windows() {
             let k = keystroke.clone();
             let _ = handle.update(cx, |_, window, cx| window.dispatch_keystroke(k, cx));

@@ -1,8 +1,10 @@
+use crate::CanvasFontFallback;
 use crate::dispatcher::WebDispatcher;
 use crate::display::WebDisplay;
 use crate::events::EventListenerHandle;
 use crate::http_client::FetchHttpClient;
 use crate::keyboard::WebKeyboardLayout;
+use crate::text_system::WebTextSystem;
 use crate::window::WebWindow;
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -14,7 +16,7 @@ use gpui::{
     PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, ThermalState, WindowAppearance,
     WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
-use gpui_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
+use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
@@ -29,6 +31,7 @@ use wasm_bindgen::prelude::*;
 /// through [`gpui::App::text_system`] before opening a window.
 pub struct WebPlatform {
     browser_window: web_sys::Window,
+    platform_info: gpui::PlatformInfo,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
@@ -149,16 +152,33 @@ impl WebPlatform {
         allow_multi_threading: bool,
         backend_preference: WebBackendPreference,
     ) -> Self {
+        Self::new_with_backend_and_font_fallback(
+            allow_multi_threading,
+            backend_preference,
+            CanvasFontFallback::default(),
+        )
+    }
+
+    /// Configures browser fallback before any fonts or layouts are cached.
+    ///
+    /// Loaded fonts remain preferred, except when they cannot supply requested
+    /// emoji presentation. The policy cannot be changed after construction.
+    pub fn new_with_backend_and_font_fallback(
+        allow_multi_threading: bool,
+        backend_preference: WebBackendPreference,
+        canvas_font_fallback: CanvasFontFallback,
+    ) -> Self {
         let browser_window =
             web_sys::window().expect("must be running in a browser window context");
+        let platform_info = crate::events::platform_info(&browser_window);
         let dispatcher = Arc::new(WebDispatcher::new(
             browser_window.clone(),
             allow_multi_threading,
         ));
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
-        let text_system: Arc<dyn PlatformTextSystem> =
-            Arc::new(gpui_parley::ParleyTextSystem::without_system_fonts());
+        let text_system = Arc::new(WebTextSystem::new("IBM Plex Sans", canvas_font_fallback));
+        let text_system: Arc<dyn PlatformTextSystem> = text_system;
         let active_display: Rc<dyn PlatformDisplay> =
             Rc::new(WebDisplay::new(browser_window.clone()));
 
@@ -175,6 +195,7 @@ impl WebPlatform {
 
         Self {
             browser_window,
+            platform_info,
             background_executor,
             foreground_executor,
             text_system,
@@ -194,7 +215,15 @@ impl WebPlatform {
 
     /// Returns an HTTP client that runs browser Fetch operations on this platform's main thread.
     pub fn fetch_http_client(&self) -> FetchHttpClient {
-        FetchHttpClient::default()
+        FetchHttpClient::new(self.foreground_executor.to_send())
+    }
+
+    /// Returns a browser Fetch HTTP client with the given reported user agent.
+    pub fn fetch_http_client_with_user_agent(
+        &self,
+        user_agent: &str,
+    ) -> anyhow::Result<FetchHttpClient> {
+        FetchHttpClient::with_user_agent(self.foreground_executor.to_send(), user_agent)
     }
 }
 
@@ -276,6 +305,10 @@ async fn initialize_graphics(
 }
 
 impl Platform for WebPlatform {
+    fn platform_info(&self) -> gpui::PlatformInfo {
+        self.platform_info
+    }
+
     fn background_executor(&self) -> BackgroundExecutor {
         self.background_executor.clone()
     }
@@ -532,11 +565,31 @@ impl Platform for WebPlatform {
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {
-        let css_cursor = cursor_style_to_css(style);
+        let css_cursor = match style {
+            CursorStyle::Arrow => "default",
+            CursorStyle::IBeam => "text",
+            CursorStyle::Crosshair => "crosshair",
+            CursorStyle::ClosedHand => "grabbing",
+            CursorStyle::OpenHand => "grab",
+            CursorStyle::PointingHand => "pointer",
+            CursorStyle::ResizeLeft | CursorStyle::ResizeRight | CursorStyle::ResizeLeftRight => {
+                "ew-resize"
+            }
+            CursorStyle::ResizeUp | CursorStyle::ResizeDown | CursorStyle::ResizeUpDown => {
+                "ns-resize"
+            }
+            CursorStyle::ResizeUpLeftDownRight => "nesw-resize",
+            CursorStyle::ResizeUpRightDownLeft => "nwse-resize",
+            CursorStyle::ResizeColumn => "col-resize",
+            CursorStyle::ResizeRow => "row-resize",
+            CursorStyle::IBeamCursorForVerticalLayout => "vertical-text",
+            CursorStyle::OperationNotAllowed => "not-allowed",
+            CursorStyle::DragLink => "alias",
+            CursorStyle::DragCopy => "copy",
+            CursorStyle::ContextualMenu => "context-menu",
+        };
 
-        if self.last_cursor_css.replace(css_cursor) == css_cursor {
-            return;
-        }
+        self.last_cursor_css.set(css_cursor);
         if self.cursor_visible.get() {
             set_body_cursor(&self.browser_window, css_cursor);
         }
@@ -658,37 +711,6 @@ impl Platform for WebPlatform {
 
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
         self.callbacks.borrow_mut().keyboard_layout_change = Some(callback);
-    }
-}
-
-/// Convert a GPUI cursor style to the corresponding browser CSS cursor value.
-fn cursor_style_to_css(style: CursorStyle) -> &'static str {
-    match style {
-        CursorStyle::Arrow => "default",
-        CursorStyle::IBeam => "text",
-        CursorStyle::Crosshair => "crosshair",
-        CursorStyle::ClosedHand => "grabbing",
-        CursorStyle::OpenHand => "grab",
-        CursorStyle::PointingHand => "pointer",
-        CursorStyle::ResizeLeft => "w-resize",
-        CursorStyle::ResizeRight => "e-resize",
-        CursorStyle::ResizeLeftRight => "ew-resize",
-        CursorStyle::ResizeUp => "n-resize",
-        CursorStyle::ResizeDown => "s-resize",
-        CursorStyle::ResizeUpDown => "ns-resize",
-        CursorStyle::ResizeUpLeft => "nw-resize",
-        CursorStyle::ResizeUpRight => "ne-resize",
-        CursorStyle::ResizeDownLeft => "sw-resize",
-        CursorStyle::ResizeDownRight => "se-resize",
-        CursorStyle::ResizeUpLeftDownRight => "nwse-resize",
-        CursorStyle::ResizeUpRightDownLeft => "nesw-resize",
-        CursorStyle::ResizeColumn => "col-resize",
-        CursorStyle::ResizeRow => "row-resize",
-        CursorStyle::IBeamCursorForVerticalLayout => "vertical-text",
-        CursorStyle::OperationNotAllowed => "not-allowed",
-        CursorStyle::DragLink => "alias",
-        CursorStyle::DragCopy => "copy",
-        CursorStyle::ContextualMenu => "context-menu",
     }
 }
 

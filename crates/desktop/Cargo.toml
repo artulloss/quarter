@@ -20,6 +20,9 @@ serde_json = "1"
 mail-parser = "0.11"
 gpui.workspace = true
 gpui_platform.workspace = true
+gpui-kit.workspace = true
+# Already in the graph via gpui-kit: the date type of its calendar.
+jiff = { version = "1", default-features = false }
 # Already in the graph via gpui; used for the OS-event channel.
 futures = "0.3"
 # Already in the graph via gpui; used by the autopilot driver.
@@ -59,4 +62,4 @@ gpui = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # The text system the app uses on macOS, constructible off the main thread.
-gpui_apple = { package = "gpui_ce_apple", version = "0.3.0" }
+gpui_apple = { package = "gpui_platform_apple", version = "0.3.0" }

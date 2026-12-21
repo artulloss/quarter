@@ -12,22 +12,14 @@ use web_time::Instant;
 const MIN_BACKGROUND_THREADS: usize = 2;
 
 fn shared_memory_supported() -> bool {
-    #[cfg(feature = "multithreaded")]
-    {
-        let global = js_sys::global();
-        let has_shared_array_buffer =
-            js_sys::Reflect::has(&global, &JsValue::from_str("SharedArrayBuffer")).unwrap_or(false);
-        let has_atomics =
-            js_sys::Reflect::has(&global, &JsValue::from_str("Atomics")).unwrap_or(false);
-        let memory = js_sys::WebAssembly::Memory::from(wasm_bindgen::memory());
-        let buffer = memory.buffer();
-        let is_shared_buffer = buffer.is_instance_of::<js_sys::SharedArrayBuffer>();
-        has_shared_array_buffer && has_atomics && is_shared_buffer
-    }
-    #[cfg(not(feature = "multithreaded"))]
-    {
-        false
-    }
+    let global = js_sys::global();
+    let has_shared_array_buffer =
+        js_sys::Reflect::has(&global, &JsValue::from_str("SharedArrayBuffer")).unwrap_or(false);
+    let has_atomics = js_sys::Reflect::has(&global, &JsValue::from_str("Atomics")).unwrap_or(false);
+    let memory = js_sys::WebAssembly::Memory::from(wasm_bindgen::memory());
+    let buffer = memory.buffer();
+    let is_shared_buffer = buffer.is_instance_of::<js_sys::SharedArrayBuffer>();
+    has_shared_array_buffer && has_atomics && is_shared_buffer
 }
 
 fn wait_async_supported() -> bool {

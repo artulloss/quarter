@@ -11,7 +11,7 @@
 
 [package]
 edition = "2024"
-name = "gpui_ce_web"
+name = "gpui_platform_web"
 version = "0.3.0"
 build = false
 publish = true
@@ -20,27 +20,52 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "A community fork of Zed's GPU-accelerated UI framework"
+description = "The web platform backend for GPUI"
 readme = false
 license = "Apache-2.0"
+repository = "https://github.com/zed-industries/gpui"
+resolver = "2"
 
 [package.metadata.cargo-shear]
-ignored = ["scheduler"]
+ignored = ["gpui_scheduler"]
 
 [features]
 default = ["multithreaded"]
 multithreaded = [
     "dep:wasm_thread",
-    "scheduler/wasm-threads",
+    "gpui_scheduler/wasm-threads",
 ]
 
 [lib]
-name = "gpui_ce_web"
-path = "src/gpui_web.rs"
+name = "gpui_platform_web"
+path = "src/gpui_platform_web.rs"
 doctest = false
+
+[dependencies.unicode-properties]
+version = "=0.1.3"
+
+[dependencies.unicode-script]
+version = "0.5.7"
+
+[dependencies.unicode-segmentation]
+version = "1.10"
+
+[dev-dependencies.anyhow]
+version = "1.0.86"
+
+[dev-dependencies.smallvec]
+version = "1.6"
+features = [
+    "union",
+    "const_new",
+]
 
 [target.'cfg(target_family = "wasm")'.dependencies.anyhow]
 version = "1.0.86"
+
+[target.'cfg(target_family = "wasm")'.dependencies.async-channel]
+version = "2.5"
+default-features = false
 
 [target.'cfg(target_family = "wasm")'.dependencies.console_error_panic_hook]
 version = "0.1.7"
@@ -49,31 +74,33 @@ version = "0.1.7"
 version = "0.3.34"
 
 [target.'cfg(target_family = "wasm")'.dependencies.gpui]
-version = "0.3.0"
+version = "=0.3.0"
 default-features = false
-package = "gpui-ce"
+package = "gpui"
 
-[target.'cfg(target_family = "wasm")'.dependencies.gpui_parley]
-version = "0.3.0"
-default-features = false
-package = "gpui_ce_parley"
+[target.'cfg(target_family = "wasm")'.dependencies.gpui_renderer_wgpu]
+version = "=0.3.0"
+package = "gpui_renderer_wgpu"
 
-[target.'cfg(target_family = "wasm")'.dependencies.gpui_wgpu]
-version = "0.3.0"
-package = "gpui_ce_wgpu"
+[target.'cfg(target_family = "wasm")'.dependencies.gpui_scheduler]
+version = "=0.3.0"
+package = "gpui_scheduler"
 
-[target.'cfg(target_family = "wasm")'.dependencies.http]
-version = "1.3"
+[target.'cfg(target_family = "wasm")'.dependencies.gpui_util]
+version = "=0.3.0"
+package = "gpui_util"
+
+[target.'cfg(target_family = "wasm")'.dependencies.http_client]
+version = "=0.3.0"
+package = "gpui_http_client"
 
 [target.'cfg(target_family = "wasm")'.dependencies.js-sys]
 version = "0.3"
 
 [target.'cfg(target_family = "wasm")'.dependencies.log]
-version = "0.4.16"
-features = [
-    "kv_unstable_serde",
-    "serde",
-]
+version = "0.4"
+features = ["std"]
+default-features = false
 
 [target.'cfg(target_family = "wasm")'.dependencies.parking_lot]
 version = "0.12.1"
@@ -82,18 +109,16 @@ features = ["nightly"]
 [target.'cfg(target_family = "wasm")'.dependencies.raw-window-handle]
 version = "0.6"
 
-[target.'cfg(target_family = "wasm")'.dependencies.scheduler]
-version = "0.3.0"
-package = "gpui_ce_scheduler"
+[target.'cfg(target_family = "wasm")'.dependencies.smallvec]
+version = "1.6"
+features = [
+    "union",
+    "const_new",
+]
 
 [target.'cfg(target_family = "wasm")'.dependencies.uuid]
-version = "1.1.2"
-features = [
-    "v4",
-    "v5",
-    "v7",
-    "serde",
-]
+version = "1.1"
+features = ["serde"]
 
 [target.'cfg(target_family = "wasm")'.dependencies.wasm-bindgen]
 version = "0.2.120"
@@ -110,6 +135,8 @@ optional = true
 version = "0.3"
 features = [
     "console",
+    "AbortController",
+    "AbortSignal",
     "Blob",
     "Clipboard",
     "ClipboardEvent",
@@ -131,12 +158,15 @@ features = [
     "HtmlTextAreaElement",
     "IdleDeadline",
     "IdleRequestOptions",
+    "ImageData",
     "InputEvent",
     "KeyboardEvent",
     "Location",
     "MediaQueryList",
     "MouseEvent",
     "Navigator",
+    "OffscreenCanvas",
+    "OffscreenCanvasRenderingContext2d",
     "PointerEvent",
     "ReadableStream",
     "ReadableStreamDefaultReader",
@@ -148,6 +178,7 @@ features = [
     "ResizeObserverOptions",
     "Screen",
     "Storage",
+    "TextMetrics",
     "VisualViewport",
     "Headers",
     "Request",
@@ -161,6 +192,9 @@ features = [
 
 [target.'cfg(target_family = "wasm")'.dependencies.web-time]
 version = "1.1.0"
+
+[lints.cargo]
+unused_dependencies = "allow"
 
 [lints.clippy]
 dbg_macro = "deny"

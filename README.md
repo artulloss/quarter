@@ -6,8 +6,9 @@ Press **⌘⇧Space**, type a few letters of a task, hit **↵**. You're trackin
 Quarter syncs with [Teamwork](https://www.teamwork.com), works offline, and
 lets you review and fix your day before anything is submitted.
 
-Native and fast: built in Rust with [GPUI](https://www.gpui.rs). It opens in
-under 40 ms, responds to keystrokes in under 7 ms and idles at 14 MB.
+Native and fast: built in Rust with
+[GPUI](https://www.gpui.rs). It opens in under
+40 ms and responds to keystrokes in under 7 ms.
 
 [**Download**](https://github.com/artulloss/quarter/releases/latest) ·
 [Try the web demo](https://quarter.artulloss.dev)
@@ -29,6 +30,10 @@ under 40 ms, responds to keystrokes in under 7 ms and idles at 14 MB.
 - **Tasks from email.** Drag a message out of Mail and Quarter fills in the
   task, attachments included, and suggests the project.
 - **Comment on and complete tasks** without opening a browser.
+- **Context awareness** (beta, off by default). Quarter learns which apps, sites
+  and folders belong to which project. It puts likely tasks first, points out
+  untracked time and can remind you to start or switch the timer. What it
+  learns stays on your Mac; see [Privacy](#privacy).
 - **Updates itself** from GitHub Releases and checks the new build's signature
   first.
 
@@ -77,7 +82,7 @@ Your data lives on your Mac in
 Teamwork, GitHub (update checks, which you can turn off) and, if you turn it
 on, the AI provider you chose.
 
-**Context awareness** (Settings › Context) is off until you turn it on. It
+**Context awareness** (beta, Settings › Context) is off until you turn it on. It
 notes the app in front, the site of the browser's active tab (Safari and
 Chromium browsers) and the folder name open in your editor or terminal, so the
 picker can put the tasks you are working on first (Smart ordering) and Review

@@ -4,7 +4,7 @@ The page shows a recorded reel of Quarter (`src/media`, made by
 `scripts/demo/record.sh`). Where the live demo can run (WebGPU or WebGL2, a
 screen large enough for Quarter's windows) it adds **Try it in your browser**,
 which swaps the reel for the app itself: Quarter compiled to WebAssembly
-(gpui-ce's web platform) with mock data and a seeded week of time. The page
+(GPUI's web platform) with mock data and a seeded week of time. The page
 works with no JS (the reel plays; the button stays hidden), and goes back to
 the reel if the demo fails to start. `#demo` in the address starts the live
 demo directly; Reset Demo reloads with it.
@@ -85,7 +85,7 @@ It uses the same `QUARTER_PAGES_PROJECT` / `QUARTER_PAGES_BRANCH` settings.
 - The page's taskbar stands in for the menu bar. Its menu calls the exported
   `quarterCommand("palette" | "history" | "settings" | "stop")`; Quarter
   reports the menu bar's title and status line through `window.quarterTray`.
-- gpui-ce's web platform supports a single window. `vendor/gpui_ce_web`
+- GPUI's web platform supports a single window. `vendor/gpui_platform_web`
   patches it so every window gets its own canvas in an element inside
   `[data-gpui-windows]`, all sharing one GPU device; see its
   `QUARTER_PATCHES.md`. `demo.mjs` adds Mac-style window controls in the

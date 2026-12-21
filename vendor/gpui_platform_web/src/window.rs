@@ -16,7 +16,7 @@ use gpui::{
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls,
     WindowDecorations, WindowInsets, WindowParams, WindowVisibility, px,
 };
-use gpui_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+use gpui_renderer_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use wasm_bindgen::prelude::*;
 
 #[derive(Default)]
@@ -37,6 +37,7 @@ pub(crate) struct WebWindowCallbacks {
 
 pub(crate) struct WebWindowMutableState {
     pub(crate) renderer: WgpuRenderer,
+    background_appearance: WindowBackgroundAppearance,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) scale_factor: f32,
     pub(crate) max_texture_dimension: u32,
@@ -72,8 +73,8 @@ pub(crate) struct WebWindowInner {
     pub(crate) last_physical_size: Cell<(u32, u32)>,
     pub(crate) notify_scale: Cell<bool>,
     pub(crate) is_composing: Cell<bool>,
-    /// Set while `show_virtual_keyboard` blur/focus-cycles the hidden input.
-    /// The cycle is a keyboard-visibility hint, not a real activity change;
+    /// Set while the hidden input is refocused to show or hide the keyboard.
+    /// That is a keyboard-visibility hint, not a real activity change;
     /// letting the focus/blur listeners report it would re-enter GPUI
     /// synchronously from inside an input dispatch, and a `RefCell`
     /// double-borrow panic on wasm never unwinds, wedging the app.
@@ -146,7 +147,6 @@ impl WebWindow {
         Ok(canvas)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         handle: AnyWindowHandle,
         params: WindowParams,
@@ -197,6 +197,7 @@ impl WebWindow {
 
         let mutable_state = WebWindowMutableState {
             renderer,
+            background_appearance: WindowBackgroundAppearance::Opaque,
             bounds: initial_bounds,
             scale_factor: dpr,
             max_texture_dimension,
@@ -240,14 +241,6 @@ impl WebWindow {
             raf_id: Cell::new(None),
             raf_function: RefCell::new(None),
         });
-
-        if !params.show {
-            inner
-                .host
-                .style()
-                .set_property("display", "none")
-                .map_err(|error| anyhow::anyhow!("Failed to hide canvas: {error:?}"))?;
-        }
 
         let raf_closure = inner.create_raf_closure();
         inner.wake_frame_loop();
@@ -525,10 +518,9 @@ impl WebWindowInner {
             this.with_callback(
                 |callbacks| &mut callbacks.request_frame,
                 |callback| {
-                    let force_render = this.state.borrow_mut().renderer.needs_redraw();
                     callback(RequestFrameOptions {
                         require_presentation: false,
-                        force_render,
+                        force_render: false,
                         signal_at: None,
                         signal_source: FrameRequestSource::NativeCallback,
                     })
@@ -851,6 +843,7 @@ impl PlatformWindow for WebWindow {
         style
             .set_property("width", &format!("{}px", f32::from(size.width)))
             .ok();
+        // QUARTER PATCH: the canvas fills its host.
         style
             .set_property("height", &format!("{}px", f32::from(size.height)))
             .ok();
@@ -900,7 +893,7 @@ impl PlatformWindow for WebWindow {
         if !self.inner.touch_input {
             return;
         }
-        self.inner.ime_mirror.set_virtual_keyboard_enabled(false);
+        self.inner.set_virtual_keyboard_enabled(false);
         // Restart the browser input session without a software keyboard, but
         // keep receiving hardware keys that can move the caret back into an
         // editable region. GPUI focus, not this DOM element, owns their target.
@@ -985,16 +978,12 @@ impl PlatformWindow for WebWindow {
         None
     }
 
-    fn activate(&self, token: Option<&str>) -> bool {
-        if token.is_some() {
-            return false;
-        }
+    fn activate(&self) {
         // QUARTER PATCH: focus this window's input; the active status follows
         // focus once the current GPUI call has returned.
         if !self.inner.ime_mirror.is_focused() {
             self.inner.focus_ime_mirror();
         }
-        true
     }
 
     fn is_active(&self) -> bool {
@@ -1010,7 +999,7 @@ impl PlatformWindow for WebWindow {
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
-        WindowBackgroundAppearance::Opaque
+        self.inner.state.borrow().background_appearance
     }
 
     fn set_title(&mut self, title: &str) {
@@ -1019,14 +1008,12 @@ impl PlatformWindow for WebWindow {
         self.inner.host.set_attribute("data-title", title).ok();
     }
 
-    fn set_background_appearance(&self, _background: WindowBackgroundAppearance) {}
-
-    fn set_visible(&self, visible: bool) {
-        self.inner
-            .host
-            .style()
-            .set_property("display", if visible { "block" } else { "none" })
-            .unwrap_or_else(|error| log::error!("Failed to update canvas visibility: {error:?}"));
+    fn set_background_appearance(&self, background: WindowBackgroundAppearance) {
+        let mut state = self.inner.state.borrow_mut();
+        state.background_appearance = background;
+        state
+            .renderer
+            .update_transparency(background != WindowBackgroundAppearance::Opaque);
     }
 
     fn minimize(&self) {
@@ -1147,16 +1134,7 @@ impl PlatformWindow for WebWindow {
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
-        Some(self.inner.state.borrow().renderer.gpu_specs())
-    }
-
-    fn gpu_context_info(&self) -> Option<Box<dyn std::any::Any>> {
-        self.inner
-            .state
-            .borrow()
-            .renderer
-            .gpu_context_info()
-            .map(|context| Box::new(context) as Box<dyn std::any::Any>)
+        self.inner.state.borrow().renderer.gpu_specs()
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}

@@ -56,6 +56,13 @@ pub struct Day {
     pub running: Option<(TaskId, Millis)>,
 }
 
+/// Sent entries can be edited (storage turns that into remote
+/// updates/deletions); ones with a request pending can't.
+pub fn locked(status: SubmitStatus) -> bool {
+    !(status.local()
+        || matches!(status, SubmitStatus::Sent | SubmitStatus::Edited | SubmitStatus::UpdateFailed))
+}
+
 impl AppModel {
     /// Entries recorded on the local day starting at `start` (discarded ones
     /// excluded; ones with a request queued or in flight included but locked).
@@ -74,13 +81,7 @@ impl AppModel {
                 billable_ms: s.billable_ms,
                 edited: s.edited,
                 note: s.note.clone(),
-                // Sent entries can be edited (storage turns that into remote
-                // updates/deletions); ones with a request pending can't.
-                locked: !(s.status.local()
-                    || matches!(
-                        s.status,
-                        SubmitStatus::Sent | SubmitStatus::Edited | SubmitStatus::UpdateFailed
-                    )),
+                locked: locked(s.status),
                 remote: matches!(
                     s.status,
                     SubmitStatus::Sent | SubmitStatus::Edited | SubmitStatus::UpdateFailed
@@ -169,19 +170,21 @@ impl AppModel {
         }
     }
 
-    /// ⌘Z in Review Time. Returns a message for the footer.
-    pub fn undo_time_edit(&mut self, cx: &mut Context<Self>) -> String {
+    /// Undoes the latest time edit: what happened (`None`: it failed), and a
+    /// message for the footer.
+    pub(crate) fn undo_time_edit(&mut self, cx: &mut Context<Self>) -> (Option<Undo>, String) {
         let result = self.store.undo_last_edit(now_ms());
         self.reload_sessions();
         cx.notify();
-        match result {
+        let message = match &result {
             Ok(Undo::Nothing) => "Nothing to undo".into(),
             Ok(Undo::Undone(s)) => format!("Undid: {s}"),
             Ok(Undo::Blocked(s)) => {
                 format!("Can't undo “{s}”: its changes were already submitted")
             }
             Err(e) => format!("Undo failed: {e}"),
-        }
+        };
+        (result.ok(), message)
     }
 
     /// The instructions for the time-review assistant, describing the day.

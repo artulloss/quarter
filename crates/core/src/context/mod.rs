@@ -37,7 +37,10 @@ pub use assoc::{Association, Feedback, Match, Scored, score};
 pub use guess::{Carryover, Guess, GuessSource, decide};
 pub use normalize::{Exclusions, normalize};
 pub use rank::{Ordering, Reason, SmartOrder, Usage, promote_carried, smart_order};
-pub use review::{ReviewSuggestion, SuggestionKind, TrackedSpan, suggest};
+pub use review::{
+    Evidence, ReviewSuggestion, Settled, SuggestionKind, TrackedSpan, evidence, reguess, suggest,
+    without_settled,
+};
 pub use timeline::{Activity, ActivityState, Consolidator, Interval};
 
 /// What kind of identifier a [`ContextKey`] holds, from most to least specific.

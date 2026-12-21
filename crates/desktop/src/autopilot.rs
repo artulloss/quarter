@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use gpui::{App, AppContext, AsyncApp, Keystroke};
+use gpui::{App, AppContext, AsyncApp};
 
 use crate::model::model;
 
@@ -180,7 +180,7 @@ fn palette_open(cx: &mut AsyncApp) -> anyhow::Result<bool> {
 /// Sends one keystroke to the palette. Returns whether a palette was there.
 fn press(cx: &mut AsyncApp, key: &str) -> anyhow::Result<bool> {
     let keystroke =
-        Keystroke::parse(key).map_err(|e| anyhow::anyhow!("bad keystroke {key:?}: {e:?}"))?;
+        crate::keymap::parse(key).map_err(|e| anyhow::anyhow!("bad keystroke {key:?}: {e:?}"))?;
     let delivered = cx.update(|cx| {
         let Some(handle) = model(cx).read(cx).palette_handle() else {
             return false;

@@ -1,9 +1,9 @@
-# gpui_ce_web 0.3.0, patched for Quarter
+# gpui_platform_web 0.3.0, patched for Quarter
 
-Upstream gpui_ce_web draws one top-level window into one canvas and refuses
-a second window or reopening a closed one. Quarter is a menu bar app whose
-windows (Task Picker, Review Time, Settings, task, email import) come and go,
-so the website's demo needs several at once. Every change is marked
+Upstream gpui_platform_web draws one top-level window into one canvas and
+refuses a second window or reopening a closed one. Quarter is a menu bar app
+whose windows (Task Picker, Review Time, Settings, task, email import) come and
+go, so the website's demo needs several at once. Changes are marked
 `QUARTER PATCH` in the source.
 
 - `platform.rs` `open_window`: any number of windows and every window kind
@@ -18,12 +18,14 @@ so the website's demo needs several at once. Every change is marked
     from inside a GPUI call such as `activate`, which would re-enter GPUI.
   - `activate` focuses the window's IME mirror; `set_title` sets the host's
     `data-title` (the page frames windows) instead of `document.title`;
-    `resize` and `set_visible` act on the host; dropping the window removes it.
+    `resize` acts on the host; dropping the window removes it.
   - A `gpui-close` event on the host asks `should_close` and then closes the
     window, like a native close button.
 - `events.rs`: focus listeners are `focusin`/`focusout` (plus window `blur`)
   and only schedule the active-status refresh.
+- `viewport.rs`: `set_canvas_height` is unused, since `resize` sizes the host.
 
 The page must not transform a host or its ancestors: the IME mirror inside is
 `position: fixed`. To update, copy the new upstream release here, then reapply
-the changes above.
+the changes above (`git log -p` on this folder shows them as one diff: the
+unchanged release was committed first).

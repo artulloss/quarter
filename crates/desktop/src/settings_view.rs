@@ -10,6 +10,9 @@
 //! On Context, the choices are saved like any setting; the lists below them
 //! (pin, forget, exclusions, clear history) apply at once.
 //!
+//! The controls are GPUI Kit's (see `kit.rs`), except text fields, which are
+//! Quarter's own `TextInput`.
+//!
 //! Keyboard: ⌘1–⌘6 pick a tab, ⌃⇥/⌃⇧⇥ cycle tabs, ⇥/⇧⇥ move between the
 //! current tab's fields, ←/→/space change a choice, ↵ or ⌘S
 //! saves and syncs, ⌘U checks for updates, ⌘L signs in to / out of ChatGPT,
@@ -17,11 +20,15 @@
 //! key for it, ⌫ reverts it. API keys go to the Keychain only; their fields
 //! are always empty when the window opens.
 
-use gpui::ColorExt;
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Keystroke, SharedString,
-    Subscription, Task, Window, actions, div, prelude::*, px,
+    Subscription, Task, WeakEntity, Window, actions, div, prelude::*, px,
 };
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::{Tab as KitTab, TabBar};
+use gpui_kit::component::{Sizable as _, Size};
 use quarter_core::{MINUTE, RoundingMode, RoundingPolicy};
 use quarter_platform::login_item::{self, LoginItemStatus};
 use quarter_platform::notify::{self, Permission};
@@ -173,7 +180,7 @@ fn fields_for(tab: Tab, d: &Settings) -> Vec<Field> {
                         Field::ContextTimeline,
                     ]);
                     if d.context_timeline {
-                        f.push(Field::ContextRetention);
+                        f.extend([Field::ContextRetention, Field::ReviewSuggestions]);
                     }
                     f.push(Field::RemindEnabled);
                     if d.remind_enabled {
@@ -234,6 +241,7 @@ enum Field {
     ContextTitles,
     ContextTimeline,
     ContextRetention,
+    ReviewSuggestions,
     RemindEnabled,
     RemindAfter,
     RemindSwitch,
@@ -253,6 +261,32 @@ fn exclude_kind_label(k: ExclusionKind) -> &'static str {
         ExclusionKind::Workspace => "Workspace",
     }
 }
+
+/// What a choice field offers: the label of every value, and which is set.
+struct Options {
+    labels: Vec<SharedString>,
+    current: usize,
+}
+
+impl Options {
+    fn new<T: Copy + PartialEq, L: Into<SharedString>>(
+        items: &[T],
+        current: T,
+        label: impl Fn(T) -> L,
+    ) -> Self {
+        Self {
+            labels: items.iter().map(|x| label(*x).into()).collect(),
+            current: items.iter().position(|x| *x == current).unwrap_or(0),
+        }
+    }
+
+    /// The first label is for `true`.
+    fn two(value: bool, yes: impl Into<SharedString>, no: impl Into<SharedString>) -> Self {
+        Self { labels: vec![yes.into(), no.into()], current: usize::from(!value) }
+    }
+}
+
+const ORDERINGS: [Ordering; 2] = [Ordering::MostRecent, Ordering::Smart];
 
 struct ShortcutState {
     /// `""` = unbound.
@@ -283,6 +317,7 @@ impl Render for Tip {
 }
 
 pub struct SettingsView {
+    this: WeakEntity<Self>,
     model: Entity<AppModel>,
     draft: Settings,
     tab: Tab,
@@ -300,7 +335,7 @@ pub struct SettingsView {
     /// current tab has no fields or the focused field was just hidden.
     root_focus: FocusHandle,
     /// Focus handles for the choice fields (text fields use their input's).
-    choice_focus: [(Field, FocusHandle); 28],
+    choice_focus: [(Field, FocusHandle); 29],
     /// One handle per `shortcut_rows()` entry.
     row_focus: Vec<FocusHandle>,
     /// The Shortcuts row waiting for its new key, and the app-wide key
@@ -313,6 +348,8 @@ pub struct SettingsView {
     /// macOS (System Settings › Login Items), not in our database.
     login_status: LoginItemStatus,
     login: bool,
+    /// A dropdown menu is open and has the keyboard.
+    menu_open: bool,
     /// Result of the last save: (text, is_error).
     message: Option<(String, bool)>,
     theme: Theme,
@@ -321,6 +358,8 @@ pub struct SettingsView {
 
 impl SettingsView {
     pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::kit::ensure_init(cx);
+        crate::kit::sync_theme(window.appearance(), cx);
         let theme = Theme::for_appearance(window.appearance());
         let draft = model.read(cx).settings.clone();
         let colors = input_colors(&theme);
@@ -355,6 +394,7 @@ impl SettingsView {
             (Field::ContextTitles, cx.focus_handle()),
             (Field::ContextTimeline, cx.focus_handle()),
             (Field::ContextRetention, cx.focus_handle()),
+            (Field::ReviewSuggestions, cx.focus_handle()),
             (Field::RemindEnabled, cx.focus_handle()),
             (Field::RemindAfter, cx.focus_handle()),
             (Field::RemindSwitch, cx.focus_handle()),
@@ -390,6 +430,7 @@ impl SettingsView {
             cx.subscribe(&email_prompt, |_, _, _: &InputChanged, cx| cx.notify()),
             cx.observe_window_appearance(window, |this, window, cx| {
                 this.theme = Theme::for_appearance(window.appearance());
+                crate::kit::sync_theme(window.appearance(), cx);
                 let colors = input_colors(&this.theme);
                 let inputs = [&this.site, &this.api_key, &this.openai_key, &this.ai_model];
                 for input in inputs.into_iter().chain([&this.email_prompt, &this.exclude_value]) {
@@ -405,6 +446,7 @@ impl SettingsView {
             }),
         ];
         Self {
+            this: cx.weak_entity(),
             model,
             draft,
             tab: Tab::General,
@@ -425,6 +467,7 @@ impl SettingsView {
             confirm_restore: false,
             login_status,
             login: login_status != LoginItemStatus::Disabled,
+            menu_open: false,
             message: None,
             theme,
             _subscriptions: subscriptions,
@@ -514,6 +557,9 @@ impl SettingsView {
 
     /// Shows `tab` and focuses its first field (the root when it has none).
     fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu_open && tab == self.tab {
+            return; // the menu stays open, so it keeps the keyboard
+        }
         if tab == Tab::Shortcuts || self.tab == Tab::Shortcuts {
             // The footer there shows shortcut results, not save results.
             self.message = None;
@@ -534,6 +580,7 @@ impl SettingsView {
         });
         self.stop_recording();
         self.confirm_restore = false;
+        self.menu_open = false;
         self.focus_first(window, cx);
         cx.notify();
     }
@@ -584,7 +631,8 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        let new = if plain && key == "backspace" { String::new() } else { keystroke.unparse() };
+        let new =
+            if plain && key == "backspace" { String::new() } else { keymap::unparse(keystroke) };
         self.stop_recording();
         self.change_shortcut(row, Some(&new), cx);
     }
@@ -697,64 +745,130 @@ impl SettingsView {
         }
     }
 
-    fn cycle(&mut self, field: Field, delta: isize, cx: &mut Context<Self>) {
-        fn step<T: Copy + PartialEq>(items: &[T], current: T, delta: isize) -> T {
-            let i = items.iter().position(|x| *x == current).unwrap_or(0) as isize;
-            items[(i + delta).rem_euclid(items.len() as isize) as usize]
-        }
-        let d = &mut self.draft;
-        match field {
-            Field::Provider => d.provider = step(&ProviderKind::ALL, d.provider, delta),
+    /// The values of a choice field, or `None` for a text field.
+    fn options(&self, field: Field, cx: &App) -> Option<Options> {
+        let d = &self.draft;
+        let on_off = |on| Options::two(on, "On", "Off");
+        let minutes = |n: i64| format!("{n} minutes");
+        let infer = |on| Options::two(on, "Infer with AI", "Leave empty");
+        Some(match field {
+            Field::Provider => Options::new(&ProviderKind::ALL, d.provider, |p| p.label()),
             Field::Increment => {
-                let minutes = step(INCREMENTS, d.rounding.increment_ms / MINUTE, delta);
-                d.rounding = RoundingPolicy { increment_ms: minutes * MINUTE, ..d.rounding };
+                Options::new(INCREMENTS, d.rounding.increment_ms / MINUTE, |n| match n {
+                    0 => "Off".to_string(),
+                    n => format!("{n} min"),
+                })
             }
-            Field::Mode => d.rounding.mode = step(&MODES, d.rounding.mode, delta),
-            Field::Align => d.align_minutes = step(ALIGN_INCREMENTS, d.align_minutes, delta),
-            Field::AskDescription => d.ask_description = !d.ask_description,
-            Field::AutoSubmit => d.auto_submit = !d.auto_submit,
-            Field::WeekStart => d.week_starts_monday = !d.week_starts_monday,
-            Field::Clock => d.twelve_hour = !d.twelve_hour,
-            Field::OpenAtLogin => self.login = !self.login,
-            Field::Updates => d.auto_update = !d.auto_update,
-            Field::Ai => d.ai = step(AiKind::ALL, d.ai, delta),
-            Field::AiFallback => d.ai_fallback = !d.ai_fallback,
-            Field::EmailAutoDraft => d.email_auto_draft = !d.email_auto_draft,
-            Field::EmailDue => d.email_infer_due = !d.email_infer_due,
-            Field::EmailEstimate => d.email_infer_estimate = !d.email_infer_estimate,
-            Field::ContextEnabled => d.context_enabled = !d.context_enabled,
-            Field::TaskOrdering => {
-                d.task_ordering =
-                    step(&[Ordering::MostRecent, Ordering::Smart], d.task_ordering, delta)
+            Field::Mode => Options::new(&MODES, d.rounding.mode, settings::mode_label),
+            Field::Align => Options::new(ALIGN_INCREMENTS, d.align_minutes, |n| match n {
+                0 => "Off (actual start)".to_string(),
+                n => format!("Nearest {n} min"),
+            }),
+            Field::AskDescription => {
+                Options::two(d.ask_description, "When switching or stopping", "Never")
             }
-            Field::ContextBrowser => d.context_browser = !d.context_browser,
-            Field::SmartMatching => d.smart_matching = !d.smart_matching,
-            Field::ContextTitles => d.context_titles = !d.context_titles,
-            Field::ContextTimeline => d.context_timeline = !d.context_timeline,
+            Field::AutoSubmit => Options::two(d.auto_submit, "Automatically", "After review"),
+            Field::WeekStart => Options::two(d.week_starts_monday, "Monday", "Sunday"),
+            Field::Clock => Options::two(d.twelve_hour, "12-hour (2:30 PM)", "24-hour (14:30)"),
+            Field::OpenAtLogin => on_off(self.login),
+            Field::Updates => on_off(d.auto_update),
+            Field::Ai => Options::new(AiKind::ALL, d.ai, |k| k.label()),
+            Field::AiFallback => Options::two(d.ai_fallback, "Use API key", "Stop"),
+            Field::EmailAutoDraft => {
+                let request = match crate::keymap::label("email.draft", cx).as_str() {
+                    "" => "On request".to_string(),
+                    k => format!("On {k}"),
+                };
+                Options::two(d.email_auto_draft, "As soon as an email opens", request)
+            }
+            Field::EmailDue => infer(d.email_infer_due),
+            Field::EmailEstimate => infer(d.email_infer_estimate),
+            Field::ContextEnabled => on_off(d.context_enabled),
+            Field::TaskOrdering => Options::new(&ORDERINGS, d.task_ordering, |o| o.label()),
+            Field::SmartMatching => on_off(d.smart_matching),
+            Field::ContextBrowser => on_off(d.context_browser),
+            Field::ContextTitles => on_off(d.context_titles),
+            Field::ContextTimeline => on_off(d.context_timeline),
             Field::ContextRetention => {
-                d.context_retention_days = step(RETENTION_DAYS, d.context_retention_days, delta)
+                Options::new(RETENTION_DAYS, d.context_retention_days, |n| match n {
+                    1 => "1 day".to_string(),
+                    n => format!("{n} days"),
+                })
             }
-            Field::RemindEnabled => d.remind_enabled = !d.remind_enabled,
-            Field::RemindAfter => d.remind_minutes = step(REMIND_MINUTES, d.remind_minutes, delta),
-            Field::RemindSwitch => d.remind_switch_enabled = !d.remind_switch_enabled,
+            Field::ReviewSuggestions => on_off(d.review_suggestions),
+            Field::RemindEnabled => on_off(d.remind_enabled),
+            Field::RemindAfter => Options::new(REMIND_MINUTES, d.remind_minutes, minutes),
+            Field::RemindSwitch => on_off(d.remind_switch_enabled),
             Field::RemindSwitchAfter => {
-                d.remind_switch_minutes = step(REMIND_MINUTES, d.remind_switch_minutes, delta)
+                Options::new(REMIND_MINUTES, d.remind_switch_minutes, minutes)
             }
-            Field::ContextPoll => d.context_poll_secs = step(POLL_SECS, d.context_poll_secs, delta),
+            Field::ContextPoll => {
+                Options::new(POLL_SECS, d.context_poll_secs, |n| format!("{n} s"))
+            }
             Field::ExcludeKind => {
-                self.exclude_kind = step(&EXCLUDE_KINDS, self.exclude_kind, delta)
+                Options::new(&EXCLUDE_KINDS, self.exclude_kind, exclude_kind_label)
             }
             Field::Site
             | Field::ApiKey
             | Field::AiKey
             | Field::AiModel
             | Field::EmailPrompt
-            | Field::ExcludeValue => {
-                return;
+            | Field::ExcludeValue => return None,
+        })
+    }
+
+    /// Sets a choice field to entry `ix` of its [`Self::options`].
+    fn choose(&mut self, field: Field, ix: usize, cx: &mut Context<Self>) {
+        let yes = ix == 0;
+        let d = &mut self.draft;
+        match field {
+            Field::Provider => d.provider = ProviderKind::ALL[ix],
+            Field::Increment => {
+                d.rounding = RoundingPolicy { increment_ms: INCREMENTS[ix] * MINUTE, ..d.rounding };
             }
+            Field::Mode => d.rounding.mode = MODES[ix],
+            Field::Align => d.align_minutes = ALIGN_INCREMENTS[ix],
+            Field::AskDescription => d.ask_description = yes,
+            Field::AutoSubmit => d.auto_submit = yes,
+            Field::WeekStart => d.week_starts_monday = yes,
+            Field::Clock => d.twelve_hour = yes,
+            Field::OpenAtLogin => self.login = yes,
+            Field::Updates => d.auto_update = yes,
+            Field::Ai => d.ai = AiKind::ALL[ix],
+            Field::AiFallback => d.ai_fallback = yes,
+            Field::EmailAutoDraft => d.email_auto_draft = yes,
+            Field::EmailDue => d.email_infer_due = yes,
+            Field::EmailEstimate => d.email_infer_estimate = yes,
+            Field::ContextEnabled => d.context_enabled = yes,
+            Field::TaskOrdering => d.task_ordering = ORDERINGS[ix],
+            Field::SmartMatching => d.smart_matching = yes,
+            Field::ContextBrowser => d.context_browser = yes,
+            Field::ContextTitles => d.context_titles = yes,
+            Field::ContextTimeline => d.context_timeline = yes,
+            Field::ContextRetention => d.context_retention_days = RETENTION_DAYS[ix],
+            Field::ReviewSuggestions => d.review_suggestions = yes,
+            Field::RemindEnabled => d.remind_enabled = yes,
+            Field::RemindAfter => d.remind_minutes = REMIND_MINUTES[ix],
+            Field::RemindSwitch => d.remind_switch_enabled = yes,
+            Field::RemindSwitchAfter => d.remind_switch_minutes = REMIND_MINUTES[ix],
+            Field::ContextPoll => d.context_poll_secs = POLL_SECS[ix],
+            Field::ExcludeKind => self.exclude_kind = EXCLUDE_KINDS[ix],
+            Field::Site
+            | Field::ApiKey
+            | Field::AiKey
+            | Field::AiModel
+            | Field::EmailPrompt
+            | Field::ExcludeValue => return,
         }
         self.message = None;
         cx.notify();
+    }
+
+    fn cycle(&mut self, field: Field, delta: isize, cx: &mut Context<Self>) {
+        if let Some(o) = self.options(field, cx) {
+            let n = o.labels.len() as isize;
+            self.choose(field, (o.current as isize + delta).rem_euclid(n) as usize, cx);
+        }
     }
 
     fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
@@ -897,53 +1011,78 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn choice(&self, field: Field, value: String, window: &Window, cx: &App) -> AnyElement {
-        let theme = &self.theme;
+    /// A dropdown of the field's values. ←/→/space step through them without
+    /// opening it.
+    fn choice(&self, field: Field, cx: &App) -> AnyElement {
+        let Some(Options { labels, current }) = self.options(field, cx) else {
+            return div().into_any_element();
+        };
         let handle = self.handle(field, cx);
-        let focused = handle.is_focused(window);
-        div()
-            .id(match field {
-                Field::Provider => "provider",
-                Field::Increment => "increment",
-                Field::Mode => "mode",
-                Field::Align => "align",
-                Field::AskDescription => "ask",
-                Field::WeekStart => "week-start",
-                Field::Clock => "clock",
-                Field::OpenAtLogin => "login",
-                Field::Updates => "updates",
-                Field::Ai => "ai",
-                Field::AiFallback => "ai-fallback",
-                Field::ContextEnabled => "context",
-                Field::TaskOrdering => "ordering",
-                Field::SmartMatching => "smart-matching",
-                Field::ContextBrowser => "context-browser",
-                Field::ContextTitles => "context-titles",
-                Field::ContextTimeline => "context-timeline",
-                Field::ContextRetention => "context-retention",
-                Field::RemindEnabled => "remind",
-                Field::RemindAfter => "remind-after",
-                Field::RemindSwitch => "remind-switch",
-                Field::RemindSwitchAfter => "remind-switch-after",
-                Field::ContextPoll => "context-poll",
-                Field::ExcludeKind => "exclude-kind",
-                _ => "auto",
-            })
+        let this = self.this.clone();
+        let open = self.this.clone();
+        Button::new(SharedString::from(format!("{field:?}")))
             .key_context(CHOICE_CONTEXT)
             .track_focus(&handle)
             .h(px(28.))
-            .px_2()
-            .flex()
-            .items_center()
-            .justify_between()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(if focused { theme.accent } else { theme.border })
-            .bg(theme.bg)
-            .child(div().text_color(theme.faint).child("‹"))
-            .child(div().font_weight(FontWeight::MEDIUM).child(value))
-            .child(div().text_color(theme.faint).child("›"))
+            .label(labels[current].clone())
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                labels.iter().enumerate().fold(menu.min_w(px(160.)), |menu, (ix, label)| {
+                    let (this, handle) = (this.clone(), handle.clone());
+                    menu.item(PopupMenuItem::new(label.clone()).checked(ix == current).on_click(
+                        move |_, window, cx| {
+                            this.update(cx, |this, cx| this.choose(field, ix, cx)).ok();
+                            handle.focus(window, cx);
+                        },
+                    ))
+                })
+            })
+            .on_open_change(move |is_open, _, cx| {
+                let is_open = *is_open;
+                open.update(cx, |this, _| this.menu_open = is_open).ok();
+            })
             .into_any_element()
+    }
+
+    /// A row with a switch for an on/off field.
+    fn toggle_row(
+        &self,
+        label: &'static str,
+        field: Field,
+        window: &Window,
+        cx: &App,
+        help: Option<String>,
+    ) -> AnyElement {
+        let on = self.options(field, cx).is_some_and(|o| o.current == 0);
+        let handle = self.handle(field, cx);
+        let focused = handle.contains_focused(window, cx);
+        let this = self.this.clone();
+        let control = div()
+            .flex()
+            .child(
+                div()
+                    .key_context(CHOICE_CONTEXT)
+                    .track_focus(&handle)
+                    .p(px(1.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if focused {
+                        self.theme.accent
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .child(
+                        Switch::new(SharedString::from(format!("{field:?}")))
+                            .accessibility_label(label)
+                            .checked(on)
+                            .on_click(move |on, _, cx| {
+                                let ix = usize::from(!*on);
+                                this.update(cx, |this, cx| this.choose(field, ix, cx)).ok();
+                            }),
+                    ),
+            )
+            .into_any_element();
+        self.row(label, control, help)
     }
 
     fn text_field(&self, input: &Entity<TextInput>, window: &Window, cx: &App) -> AnyElement {
@@ -1018,21 +1157,16 @@ impl SettingsView {
                 ),
             },
         };
-        rows.push(self.row(
-            "AI",
-            self.choice(Field::Ai, d.ai.label().into(), window, cx),
-            Some(help),
-        ));
+        rows.push(self.row("AI", self.choice(Field::Ai, cx), Some(help)));
         if d.ai == AiKind::ChatGpt {
             rows.push(self.row(
                 "ChatGPT",
                 self.chatgpt_button(account, state.signing_in.is_some(), cx),
                 None,
             ));
-            let fallback = if d.ai_fallback { "Use API key" } else { "Stop" };
             rows.push(self.row(
                 "At plan limit",
-                self.choice(Field::AiFallback, fallback.into(), window, cx),
+                self.choice(Field::AiFallback, cx),
                 Some("Plus shares one 5-hour limit across apps".into()),
             ));
         }
@@ -1071,28 +1205,19 @@ impl SettingsView {
                     .into_any_element(),
             );
         } else {
-            let auto = if d.email_auto_draft {
-                "As soon as an email opens".to_string()
-            } else {
-                match crate::keymap::label("email.draft", cx).as_str() {
-                    "" => "On request".to_string(),
-                    k => format!("On {k}"),
-                }
-            };
             rows.push(self.row(
                 "Email AI draft",
-                self.choice(Field::EmailAutoDraft, auto, window, cx),
+                self.choice(Field::EmailAutoDraft, cx),
                 Some("New Task from Email: clean up the name and description with AI".into()),
             ));
-            let infer = |on| if on { "Infer with AI" } else { "Leave empty" };
             rows.push(self.row(
                 "Email due date",
-                self.choice(Field::EmailDue, infer(d.email_infer_due).into(), window, cx),
+                self.choice(Field::EmailDue, cx),
                 Some("Filled in by the AI draft when the email sets a deadline".into()),
             ));
             rows.push(self.row(
                 "Email estimate",
-                self.choice(Field::EmailEstimate, infer(d.email_infer_estimate).into(), window, cx),
+                self.choice(Field::EmailEstimate, cx),
                 Some("The AI draft guesses how long the task will take".into()),
             ));
             let custom = self.email_prompt.read(cx).text().trim() != DEFAULT_EMAIL_PROMPT;
@@ -1117,30 +1242,13 @@ impl SettingsView {
     }
 
     fn reset_prompt_button(&self) -> AnyElement {
-        let theme = &self.theme;
         let input = self.email_prompt.clone();
-        div()
-            .id("reset-email-prompt")
-            .h(px(24.))
-            .px_3()
-            .flex()
-            .items_center()
-            .w_auto()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.bg)
-            .text_color(theme.text)
-            .cursor_pointer()
-            .child("Reset to default")
-            .on_click(move |_, _, cx| {
-                input.update(cx, |i, cx| i.set_text(DEFAULT_EMAIL_PROMPT, cx));
-            })
-            .into_any_element()
+        self.button("reset-email-prompt", "Reset to default", move |cx| {
+            input.update(cx, |i, cx| i.set_text(DEFAULT_EMAIL_PROMPT, cx));
+        })
     }
 
     fn chatgpt_button(&self, account: Option<String>, waiting: bool, cx: &App) -> AnyElement {
-        let theme = &self.theme;
         let key = match crate::keymap::label("settings.chatgpt", cx).as_str() {
             "" => String::new(),
             k => format!("  {k}"),
@@ -1150,22 +1258,10 @@ impl SettingsView {
             (false, Some(email)) => format!("Signed in as {email} · Sign out{key}"),
             (false, None) => format!("Continue with ChatGPT{key}"),
         };
-        let primary = account.is_none() && !waiting;
-        let _ = cx;
-        div()
-            .id("chatgpt")
+        Button::new("chatgpt")
             .h(px(28.))
-            .px_3()
-            .flex()
-            .items_center()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(if primary { theme.text } else { theme.border })
-            .bg(if primary { theme.text } else { theme.bg })
-            .text_color(if primary { theme.bg } else { theme.text })
-            .font_weight(FontWeight::MEDIUM)
-            .cursor_pointer()
-            .child(div().min_w_0().ellipsize().child(label))
+            .when(account.is_none() && !waiting, |b| b.primary())
+            .label(label)
             .on_click(|_, window, cx| window.dispatch_action(Box::new(ChatGptSignIn), cx))
             .into_any_element()
     }
@@ -1211,15 +1307,9 @@ impl SettingsView {
                             .justify_end()
                             .gap_2()
                             .child(
-                                div()
-                                    .id("manage-usage")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(6.))
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .cursor_pointer()
-                                    .child(
+                                Button::new("manage-usage")
+                                    .h(px(28.))
+                                    .label(
                                         match crate::keymap::label("settings.manage_usage", cx)
                                             .as_str()
                                         {
@@ -1232,16 +1322,10 @@ impl SettingsView {
                                     })),
                             )
                             .child(
-                                div()
-                                    .id("got-it")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(6.))
-                                    .bg(theme.accent)
-                                    .text_color(gpui::white())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .cursor_pointer()
-                                    .child("Got it  ↵")
+                                Button::new("got-it")
+                                    .primary()
+                                    .h(px(28.))
+                                    .label("Got it  ↵")
                                     .on_click(cx.listener(|this, _, w, cx| {
                                         this.dismiss_notice(&DismissNotice, w, cx)
                                     })),
@@ -1257,23 +1341,16 @@ impl SettingsView {
         label: impl Into<SharedString>,
         on_click: impl Fn(&mut App) + 'static,
     ) -> AnyElement {
-        let theme = &self.theme;
+        // In a flex box, so it keeps its own width in a full-width row.
         div()
-            .id(id.into())
-            .flex_none()
-            .h(px(22.))
-            .px_2()
             .flex()
-            .items_center()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.bg)
-            .text_size(px(12.))
-            .text_color(theme.text)
-            .cursor_pointer()
-            .child(label.into())
-            .on_click(move |_, _, cx| on_click(cx))
+            .flex_none()
+            .child(
+                Button::new(id)
+                    .with_size(Size::Small)
+                    .label(label)
+                    .on_click(move |_, _, cx| on_click(cx)),
+            )
             .into_any_element()
     }
 
@@ -1301,10 +1378,7 @@ impl SettingsView {
             );
             return rows;
         }
-        let on_off = |on: bool| if on { "On" } else { "Off" };
-        rows.push(self.row(
-            "Context awareness",
-            self.choice(Field::ContextEnabled, on_off(d.context_enabled).into(), window, cx),
+        rows.push(self.toggle_row("Context awareness", Field::ContextEnabled, window, cx,
             Some(
                 "Learns which projects your apps, sites and workspaces belong to. Stays on this \
                  Mac; no screenshots, keystrokes or page contents"
@@ -1316,7 +1390,7 @@ impl SettingsView {
         }
         rows.push(self.row(
             "Task order",
-            self.choice(Field::TaskOrdering, d.task_ordering.label().into(), window, cx),
+            self.choice(Field::TaskOrdering, cx),
             Some(match d.task_ordering {
                 Ordering::MostRecent => "The picker lists recently tracked tasks first".into(),
                 Ordering::Smart => {
@@ -1324,9 +1398,7 @@ impl SettingsView {
                 }
             }),
         ));
-        rows.push(self.row(
-            "Smart matching",
-            self.choice(Field::SmartMatching, on_off(d.smart_matching).into(), window, cx),
+        rows.push(self.toggle_row("Smart matching", Field::SmartMatching, window, cx,
             Some(
                 "Keeps your last project for up to 3 minutes when Quarter can't tell what you're \
                  on. Stays on this Mac."
@@ -1334,9 +1406,7 @@ impl SettingsView {
             ),
         ));
         let denied = model.context.browser_denied.clone();
-        rows.push(self.row(
-            "Browser tabs",
-            self.choice(Field::ContextBrowser, on_off(d.context_browser).into(), window, cx),
+        rows.push(self.toggle_row("Browser tabs", Field::ContextBrowser, window, cx,
             Some(match denied {
                 Some(app) if d.context_browser => format!(
                     "{app} refused access: allow Quarter in System Settings › Privacy & Security › Automation"
@@ -1346,9 +1416,11 @@ impl SettingsView {
             }),
         ));
         let trusted = quarter_platform::context::accessibility_trusted();
-        rows.push(self.row(
+        rows.push(self.toggle_row(
             "Window titles",
-            self.choice(Field::ContextTitles, on_off(d.context_titles).into(), window, cx),
+            Field::ContextTitles,
+            window,
+            cx,
             Some(if d.context_titles && !trusted {
                 let page =
                     quarter_platform::context::access_page(quarter_platform::context::os_version());
@@ -1368,40 +1440,38 @@ impl SettingsView {
                 None,
             ));
         }
-        rows.push(self.row(
+        rows.push(self.toggle_row(
             "Activity timeline",
-            self.choice(
-                Field::ContextTimeline,
-                if d.context_timeline { "Keep" } else { "Don't keep" }.into(),
-                window,
-                cx,
-            ),
+            Field::ContextTimeline,
+            window,
+            cx,
             Some("Learns projects from tracked activity and helps Review Time".into()),
         ));
         if d.context_timeline {
             rows.push(self.row(
                 "Keep history for",
-                self.choice(
-                    Field::ContextRetention,
-                    match d.context_retention_days {
-                        1 => "1 day".to_string(),
-                        n => format!("{n} days"),
-                    },
-                    window,
-                    cx,
-                ),
+                self.choice(Field::ContextRetention, cx),
                 Some(
                     "Tracked learning uses this history; explicit choices remain until forgotten"
                         .into(),
                 ),
             ));
+            rows.push(self.toggle_row(
+                "Suggest entries in Review Time",
+                Field::ReviewSuggestions,
+                window,
+                cx,
+                Some("For time that looks untracked or filed under the wrong project".into()),
+            ));
         }
         let denied = model.reminder.permission == Permission::Denied;
         let reminding = d.remind_enabled || d.remind_switch_enabled;
         rows.push(
-            self.row(
+            self.toggle_row(
                 "Remind me to track",
-                self.choice(Field::RemindEnabled, on_off(d.remind_enabled).into(), window, cx),
+                Field::RemindEnabled,
+                window,
+                cx,
                 Some(
                     if !notify::supported() {
                         "Available in the installed app, not in development builds"
@@ -1415,22 +1485,14 @@ impl SettingsView {
             ),
         );
         if d.remind_enabled {
-            let after = format!("{} minutes", d.remind_minutes);
-            rows.push(self.row(
-                "Remind after",
-                self.choice(Field::RemindAfter, after, window, cx),
-                None,
-            ));
+            rows.push(self.row("Remind after", self.choice(Field::RemindAfter, cx), None));
         }
         rows.push(
-            self.row(
+            self.toggle_row(
                 "Remind me to switch",
-                self.choice(
-                    Field::RemindSwitch,
-                    on_off(d.remind_switch_enabled).into(),
-                    window,
-                    cx,
-                ),
+                Field::RemindSwitch,
+                window,
+                cx,
                 Some(
                     if !notify::supported() {
                         "Available in the installed app, not in development builds"
@@ -1444,10 +1506,9 @@ impl SettingsView {
             ),
         );
         if d.remind_switch_enabled {
-            let after = format!("{} minutes", d.remind_switch_minutes);
             rows.push(self.row(
                 "Switch reminder after",
-                self.choice(Field::RemindSwitchAfter, after, window, cx),
+                self.choice(Field::RemindSwitchAfter, cx),
                 None,
             ));
         }
@@ -1462,7 +1523,7 @@ impl SettingsView {
         }
         rows.push(self.row(
             "Check every",
-            self.choice(Field::ContextPoll, format!("{} s", d.context_poll_secs), window, cx),
+            self.choice(Field::ContextPoll, cx),
             Some("App switches are noticed at once; this catches tab changes".into()),
         ));
 
@@ -1652,22 +1713,13 @@ impl SettingsView {
                     .into_any_element(),
             );
         }
-        rows.push(self.row(
-            "Exclude",
-            self.choice(
-                Field::ExcludeKind,
-                exclude_kind_label(self.exclude_kind).into(),
-                window,
-                cx,
-            ),
-            None,
-        ));
+        rows.push(self.row("Exclude", self.choice(Field::ExcludeKind, cx), None));
         rows.push(self.row(
             "",
             self.text_field(&self.exclude_value, window, cx),
             Some(
                 "Added on Save; also forgets what was recorded for it. In the picker, > Exclude \
-                 excludes what you are looking at. Private browser windows are always skipped"
+                 excludes what you are looking at, and > Undo Exclude reverses it. Private browser windows are always skipped"
                     .into(),
             ),
         ));
@@ -1675,50 +1727,37 @@ impl SettingsView {
     }
 
     fn tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = &self.theme;
+        let tabs = Tab::visible(crate::debug::enabled());
+        let keys = [
+            "settings.tab_general",
+            "settings.tab_time",
+            "settings.tab_ai",
+            "settings.tab_email",
+            "settings.tab_context",
+            "settings.tab_shortcuts",
+        ];
         div()
-            .h(px(36.))
             .flex_none()
-            .px_4()
-            .flex()
-            .items_center()
-            .gap_1()
-            .border_b_1()
-            .border_color(theme.border)
-            .children(Tab::visible(crate::debug::enabled()).iter().enumerate().map(|(i, &tab)| {
-                let active = tab == self.tab;
-                div()
-                    .id(tab.label())
-                    .h(px(26.))
-                    // Seven tabs only just fit.
-                    .px(px(if crate::debug::enabled() { 7. } else { 12. }))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(theme.selection).font_weight(FontWeight::MEDIUM))
-                    .text_color(if active { theme.text } else { theme.muted })
-                    .child(tab.label())
-                    .children(
-                        [
-                            "settings.tab_general",
-                            "settings.tab_time",
-                            "settings.tab_ai",
-                            "settings.tab_email",
-                            "settings.tab_context",
-                            "settings.tab_shortcuts",
-                        ]
-                        .get(i)
-                        .map(|id| {
-                            div()
-                                .text_size(px(11.))
-                                .text_color(theme.faint)
-                                .child(crate::keymap::label(id, cx))
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| this.set_tab(tab, window, cx)))
-            }))
+            .child(
+                TabBar::new("tabs")
+                    .underline()
+                    .px_4()
+                    .selected_index(self.tab.index())
+                    .children(tabs.iter().enumerate().map(|(i, tab)| {
+                        KitTab::new().label(tab.label()).when_some(keys.get(i), |t, id| {
+                            t.suffix(
+                                div()
+                                    .pl_1()
+                                    .text_size(px(11.))
+                                    .text_color(self.theme.faint)
+                                    .child(crate::keymap::label(id, cx)),
+                            )
+                        })
+                    }))
+                    .on_click(cx.listener(move |this, ix: &usize, window, cx| {
+                        this.set_tab(tabs[*ix], window, cx)
+                    })),
+            )
             .into_any_element()
     }
 
@@ -1733,11 +1772,7 @@ impl SettingsView {
             ProviderKind::Teamwork => None,
         };
 
-        let mut rows = vec![self.row(
-            "Provider",
-            self.choice(Field::Provider, d.provider.label().into(), window, cx),
-            provider_help,
-        )];
+        let mut rows = vec![self.row("Provider", self.choice(Field::Provider, cx), provider_help)];
         if teamwork {
             rows.push(self.row("Teamwork site", self.text_field(&self.site, window, cx), None));
             rows.push(self.row(
@@ -1746,63 +1781,40 @@ impl SettingsView {
                 Some("In Teamwork: your avatar › Edit my details › API & Mobile".into()),
             ));
         }
-        let login = match (self.login, self.login_status) {
-            (true, LoginItemStatus::RequiresApproval) => "On, needs approval",
-            (true, _) => "On",
-            (false, _) => "Off",
-        };
-        rows.push(self.row(
-            "Open at login",
-            self.choice(Field::OpenAtLogin, login.into(), window, cx),
-            None,
-        ));
-        let updates = if d.auto_update { "Download automatically" } else { "Off" };
-        rows.push(self.row(
-            "Updates",
-            self.choice(Field::Updates, updates.into(), window, cx),
+        let approval = (self.login && self.login_status == LoginItemStatus::RequiresApproval)
+            .then(|| "Needs approval in System Settings › Login Items".into());
+        rows.push(self.toggle_row("Open at login", Field::OpenAtLogin, window, cx, approval));
+        rows.push(self.toggle_row(
+            "Auto-update",
+            Field::Updates,
+            window,
+            cx,
             Some(self.model.read(cx).updater.state.describe(cx)),
         ));
         rows
     }
 
-    fn time_rows(&self, window: &Window, cx: &App) -> Vec<AnyElement> {
+    fn time_rows(&self, cx: &App) -> Vec<AnyElement> {
         let d = &self.draft;
-        let minutes = d.rounding.increment_ms / MINUTE;
-        let increment = if minutes == 0 { "Off".to_string() } else { format!("{minutes} min") };
         let mut rows = Vec::new();
         rows.push(self.row(
             "Round to",
-            self.choice(Field::Increment, increment, window, cx),
+            self.choice(Field::Increment, cx),
             Some("Actual time is always kept; rounding sets the billable time".into()),
         ));
-        rows.push(self.row(
-            "Rounding",
-            self.choice(Field::Mode, settings::mode_label(d.rounding.mode).into(), window, cx),
-            None,
-        ));
+        rows.push(self.row("Rounding", self.choice(Field::Mode, cx), None));
         if d.provider != ProviderKind::Local {
-            let align = if d.align_minutes == 0 {
-                "Off (actual start)".to_string()
-            } else {
-                format!("Nearest {} min", d.align_minutes)
-            };
             rows.push(self.row(
                 "Align start to",
-                self.choice(Field::Align, align, window, cx),
+                self.choice(Field::Align, cx),
                 Some("Submitted entries start on the grid, e.g. 9:00, 9:15, 9:30".into()),
             ));
         }
-        let ask = if d.ask_description { "When switching or stopping" } else { "Never" };
-        rows.push(self.row(
-            "Ask what you did",
-            self.choice(Field::AskDescription, ask.into(), window, cx),
-            None,
-        ));
+        rows.push(self.row("Ask what you did", self.choice(Field::AskDescription, cx), None));
         if d.provider != ProviderKind::Local {
-            let submit = if d.auto_submit { "Automatically" } else { "After review" };
             rows.push(self.row(
             "Submit time",
-            self.choice(Field::AutoSubmit, submit.into(), window, cx),
+            self.choice(Field::AutoSubmit, cx),
             Some(if d.auto_submit {
                 "Entries go out when stopped; edits and deletions of sent ones go out at once"
                     .into()
@@ -1818,10 +1830,9 @@ impl SettingsView {
             }),
         ));
         }
-        let week = if d.week_starts_monday { "Monday" } else { "Sunday" };
         rows.push(self.row(
             "Week starts on",
-            self.choice(Field::WeekStart, week.into(), window, cx),
+            self.choice(Field::WeekStart, cx),
             Some({
                 let prev = crate::keymap::hint("review.prev_week", "previous", cx);
                 let next = crate::keymap::hint("review.next_week", "next", cx);
@@ -1833,12 +1844,7 @@ impl SettingsView {
                 }
             }),
         ));
-        let clock = if d.twelve_hour { "12-hour (2:30 PM)" } else { "24-hour (14:30)" };
-        rows.push(self.row(
-            "Show times as",
-            self.choice(Field::Clock, clock.into(), window, cx),
-            None,
-        ));
+        rows.push(self.row("Show times as", self.choice(Field::Clock, cx), None));
         rows
     }
 
@@ -1870,18 +1876,10 @@ impl SettingsView {
         }
         col.child(
             div().pt_4().flex().child(
-                div()
-                    .id("restore-defaults")
+                Button::new("restore-defaults")
                     .h(px(28.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(if self.confirm_restore { theme.danger } else { theme.border })
-                    .text_color(if self.confirm_restore { theme.danger } else { theme.text })
-                    .cursor_pointer()
-                    .child(if self.confirm_restore {
+                    .when(self.confirm_restore, |b| b.danger().outline())
+                    .label(if self.confirm_restore {
                         "Confirm restore"
                     } else {
                         "Restore defaults"
@@ -2033,7 +2031,7 @@ impl Render for SettingsView {
         }
         let rows = match self.tab {
             Tab::General => self.general_rows(window, cx),
-            Tab::Time => self.time_rows(window, cx),
+            Tab::Time => self.time_rows(cx),
             Tab::Ai => self.ai_rows(window, cx),
             Tab::Email => self.email_rows(window, cx),
             Tab::Context => self.context_rows(window, cx),
@@ -2054,6 +2052,7 @@ impl Render for SettingsView {
         } else if !welcome
             && !self.root_focus.is_focused(window)
             && !self.has_focus_target(window, cx)
+            && !self.menu_open
         {
             // The focused field was hidden (a choice changed, ⌘L switched AI
             // mode): an unrendered handle would leave every key dead. On
@@ -2137,17 +2136,10 @@ impl Render for SettingsView {
                             .child(status),
                     )
                     .child(
-                        div()
-                            .id("save")
-                            .flex_none()
-                            .px_3()
-                            .py_1()
-                            .rounded(px(6.))
-                            .bg(theme.accent)
-                            .text_color(gpui::white())
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .child(if self.draft.provider == ProviderKind::Local {
+                        Button::new("save")
+                            .primary()
+                            .h(px(28.))
+                            .label(if self.draft.provider == ProviderKind::Local {
                                 "Save  ↵"
                             } else {
                                 "Save & Sync  ↵"
@@ -2270,6 +2262,7 @@ mod tests {
                 Field::ContextTitles,
                 Field::ContextTimeline,
                 Field::ContextRetention,
+                Field::ReviewSuggestions,
                 Field::RemindEnabled,
                 Field::RemindSwitch,
                 Field::ContextPoll,
@@ -2279,6 +2272,7 @@ mod tests {
         );
         d.context_timeline = false;
         assert!(!fields_for(Tab::Context, &d).contains(&Field::ContextRetention));
+        assert!(!fields_for(Tab::Context, &d).contains(&Field::ReviewSuggestions));
         d.remind_enabled = true;
         let fields = fields_for(Tab::Context, &d);
         let at = fields.iter().position(|f| *f == Field::ContextTimeline).unwrap();

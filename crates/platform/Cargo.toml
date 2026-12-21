@@ -26,7 +26,7 @@ js-sys = "0.3"
 tray-icon = "=0.28.0"
 objc2 = "=0.6.5"
 block2 = "=0.6.2"
-objc2-foundation = { version = "=0.3.2", features = ["NSError", "NSNotification", "NSDistributedNotificationCenter", "NSDictionary", "NSValue", "NSProcessInfo", "NSOperation", "NSString", "NSTimer", "NSRunLoop", "NSDate", "NSArray", "NSBundle", "NSSet", "block2"] }
+objc2-foundation = { version = "=0.3.2", features = ["NSError", "NSNotification", "NSDistributedNotificationCenter", "NSDictionary", "NSValue", "NSProcessInfo", "NSOperation", "NSString", "NSURL", "NSTimer", "NSRunLoop", "NSDate", "NSArray", "NSBundle", "NSSet", "block2"] }
 # Keychain access for provider API keys; already in the graph via rustls-native-certs.
 security-framework = { version = "=3.7.0", default-features = false }
 # The Keychain item holding all secrets is a JSON map (see keychain.rs).

@@ -1360,7 +1360,7 @@ fn a_sent_entry_pins_the_default_it_went_out_with() {
 mod context_awareness {
     use super::*;
     use quarter_core::context::{
-        ActivityState, Context, ContextKey, ContextKind, Feedback, Interval, Target,
+        ActivityState, Context, ContextKey, ContextKind, Feedback, Interval, Settled, Target,
     };
 
     fn host(v: &str) -> ContextKey {
@@ -1415,7 +1415,93 @@ mod context_awareness {
         assert_eq!(source(&store), GuessSource::Exact);
         let version: i32 =
             store.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
+    }
+
+    fn settled(project: u32, start: Millis, end: Millis) -> Settled {
+        Settled { project: ProjectId(project), start, end }
+    }
+
+    #[test]
+    fn settled_reviews_survive_reopening() {
+        let path = temp_db("settled");
+        let range = settled(1, T0, T0 + HOUR);
+        let id = Store::open(&path).unwrap().settle_review("mock", range).unwrap();
+        let mut store = Store::open(&path).unwrap();
+        let between = |store: &Store, provider, start, end| {
+            store.settled_reviews(provider, start, end).unwrap()
+        };
+        assert_eq!(between(&store, "mock", T0 + MINUTE, T0 + 2 * MINUTE), [range]);
+        assert_eq!(between(&store, "mock", T0 + HOUR, T0 + 2 * HOUR), [], "only touching");
+        assert_eq!(between(&store, "mock", T0 - HOUR, T0), [], "only touching");
+        assert_eq!(between(&store, "other", T0, T0 + HOUR), []);
+        store.unsettle_review(id).unwrap();
+        assert_eq!(between(&store, "mock", T0, T0 + HOUR), []);
+    }
+
+    #[test]
+    fn settled_reviews_go_with_the_activity() {
+        let mut store = Store::open_in_memory().unwrap();
+        let before = T0 + HOUR;
+        let old = settled(1, T0, before - 1);
+        let kept = settled(1, T0, before);
+        store.settle_review("mock", old).unwrap();
+        store.settle_review("mock", kept).unwrap();
+        store.prune_activity(before).unwrap();
+        assert_eq!(store.settled_reviews("mock", 0, Millis::MAX).unwrap(), [kept]);
+        store.clear_activity().unwrap();
+        assert_eq!(store.settled_reviews("mock", 0, Millis::MAX).unwrap(), []);
+    }
+
+    #[test]
+    fn restoring_links_undoes_feedback() {
+        let mut store = Store::open_in_memory().unwrap();
+        let target = Target::Project(ProjectId(1));
+        let keys = [host("pinned.example"), host("new.example")];
+        store.pin_context("mock", &keys[0], target, T0).unwrap();
+        let before = store.context_associations("mock", &keys).unwrap();
+        let links = keys.clone().map(|k| (k, target));
+        let changes = store.link_feedback("mock", &links, Feedback::Wrong, T0 + 1).unwrap();
+        let after = store.context_associations("mock", &keys).unwrap();
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().all(|a| a.wrong_block && !a.pinned));
+        assert_eq!(changes[0].before.as_ref(), Some(&before[0]));
+        assert_eq!(changes[1].before, None);
+        store.restore_links("mock", &changes).unwrap();
+        assert_eq!(store.context_associations("mock", &keys).unwrap(), before);
+    }
+
+    #[test]
+    fn restoring_links_keeps_newer_changes() {
+        let mut store = Store::open_in_memory().unwrap();
+        let target = Target::Project(ProjectId(1));
+        let keys = [host("pinned.example"), host("forgotten.example")];
+        store.context_feedback("mock", &keys, target, Feedback::Confirmed, T0).unwrap();
+        let links = keys.clone().map(|k| (k, target));
+        let changes = store.link_feedback("mock", &links, Feedback::Wrong, T0 + 1).unwrap();
+        store.pin_context("mock", &keys[0], target, T0 + 2).unwrap();
+        store.forget_context("mock", &keys[1]).unwrap();
+        store.restore_links("mock", &changes).unwrap();
+        let rows = store.context_associations("mock", &keys).unwrap();
+        assert_eq!(rows.len(), 1, "what was forgotten since stays forgotten");
+        assert!(rows[0].pinned);
+    }
+
+    #[test]
+    fn migrates_v13_to_v14() {
+        let path = temp_db("v13");
+        Store::open(&path)
+            .unwrap()
+            .conn
+            .execute_batch("DROP TABLE review_settled; PRAGMA user_version = 13;")
+            .unwrap();
+        let mut store = Store::open(&path).unwrap();
+        let version: i32 =
+            store.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(version, 14);
+        let range = settled(1, T0, T0 + HOUR);
+        store.settle_review("mock", range).unwrap();
+        assert_eq!(store.settled_reviews("mock", T0, T0 + HOUR).unwrap(), [range]);
     }
 
     #[test]

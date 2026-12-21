@@ -122,6 +122,8 @@ enum Command {
     ResumeContext,
     /// Index into `AppModel::exclusion_candidates`.
     ExcludeContext(u8),
+    /// Index into `ContextState::excluded`.
+    UndoExclude(usize),
     ForgetContext,
     ClearActivity,
 }
@@ -224,10 +226,18 @@ fn commands(model: &AppModel) -> Vec<CommandItem> {
         }
         list.push(item(
             Command::ClearActivity,
-            "Clear Activity History",
+            "Clear Activity History…",
             "Delete the local activity timeline",
             None,
         ));
+        for (i, (_, _, label)) in model.context.excluded.iter().enumerate() {
+            list.push(item(
+                Command::UndoExclude(i),
+                &format!("Undo Exclude {label}"),
+                "Observe it again; what was forgotten is not restored",
+                None,
+            ));
+        }
     }
     let (update, enabled) = model.update_menu_item();
     if enabled {
@@ -242,6 +252,8 @@ enum LocalForm {
     NewProject,
     Rename(LocalItem),
     Archive(LocalItem),
+    /// Only a confirmation; not about a local item.
+    ClearActivity,
 }
 
 pub struct PaletteView {
@@ -712,6 +724,28 @@ impl PaletteView {
                     self.model.update(cx, |m, cx| m.exclude_context(kind, &value, cx));
                     self.picker = PickerContext::default();
                     self.context_notice = Some(format!("Excluded {label}"));
+                    self.rerun_keeping_selection(cx);
+                    // Select the opposite, so ↵ again takes it back.
+                    let undo =
+                        self.model.read(cx).context.excluded.iter().position(|(k, v, _)| {
+                            *k == kind && v.eq_ignore_ascii_case(value.trim())
+                        });
+                    let row = undo.and_then(|i| {
+                        let key = RowKey::Command(Command::UndoExclude(i));
+                        self.rows.iter().position(|r| self.row_key(*r) == key)
+                    });
+                    if let Some(row) = row {
+                        self.select(row, cx);
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            Command::UndoExclude(i) => {
+                let excluded = self.model.read(cx).context.excluded.get(i).cloned();
+                if let Some((kind, value, label)) = excluded {
+                    self.model.update(cx, |m, cx| m.remove_exclusion(kind, &value, cx));
+                    self.context_notice = Some(format!("No longer excluding {label}"));
                 }
                 self.rerun_keeping_selection(cx);
                 cx.notify();
@@ -727,9 +761,7 @@ impl PaletteView {
                 return;
             }
             Command::ClearActivity => {
-                self.model.update(cx, |m, cx| m.clear_activity(cx));
-                self.context_notice = Some("Activity history cleared".into());
-                cx.notify();
+                self.begin_local_form(LocalForm::ClearActivity, "", cx);
                 return;
             }
             Command::OpenCurrentTask => PlatformEvent::OpenCurrentTask,
@@ -993,6 +1025,7 @@ impl PaletteView {
             LocalForm::NewProject => "Local project name",
             LocalForm::Rename(_) => "New name",
             LocalForm::Archive(_) => "Press Return to archive",
+            LocalForm::ClearActivity => "Press Return to clear",
         };
         self.input.update(cx, |input, cx| {
             input.set_placeholder(placeholder, cx);
@@ -1013,6 +1046,19 @@ impl PaletteView {
     }
 
     fn save_local_form(&mut self, form: LocalForm, cx: &mut Context<Self>) {
+        if matches!(form, LocalForm::ClearActivity) {
+            self.model.update(cx, |m, cx| m.clear_activity(cx));
+            self.finish_local_form(cx);
+            // Emptying the input may report a change, which clears the notice.
+            let this = cx.entity();
+            cx.defer(move |cx| {
+                this.update(cx, |this, cx| {
+                    this.context_notice = Some("Activity history cleared".into());
+                    cx.notify();
+                })
+            });
+            return;
+        }
         let query = self.query(cx);
         let name = query.trim();
         if name.is_empty() && !matches!(form, LocalForm::Archive(_)) {
@@ -1024,6 +1070,7 @@ impl PaletteView {
             LocalForm::NewProject => m.create_local_project(name, cx).map(Some),
             LocalForm::Rename(item) => m.change_local_item(item, Some(name), cx).map(|()| None),
             LocalForm::Archive(item) => m.change_local_item(item, None, cx).map(|()| None),
+            LocalForm::ClearActivity => Ok(None), // handled above
         });
         match result {
             Ok(project) => {
@@ -1400,7 +1447,12 @@ impl Render for PaletteView {
             vec!["↵ Save".into(), "esc Skip".into()]
         } else if let Some(form) = self.local_form {
             vec![
-                if matches!(form, LocalForm::Archive(_)) { "↵ Archive" } else { "↵ Save" }.into(),
+                match form {
+                    LocalForm::Archive(_) => "↵ Archive",
+                    LocalForm::ClearActivity => "↵ Clear",
+                    LocalForm::NewProject | LocalForm::Rename(_) => "↵ Save",
+                }
+                .into(),
                 "esc Cancel".into(),
             ]
         } else if self.in_commands(cx) {
@@ -1446,6 +1498,9 @@ impl Render for PaletteView {
                     LocalForm::Rename(_) => "Rename local item",
                     LocalForm::Archive(_) => {
                         "Archive this item? Its time logs will stay in Review Time."
+                    }
+                    LocalForm::ClearActivity => {
+                        "Delete all recorded activity? Time entries stay. This can't be undone."
                     }
                 })
                 .into_any_element()
@@ -1632,12 +1687,11 @@ fn join(project: &str, client: &str) -> String {
 }
 
 /// The palette's fills on macOS, where the window blurs what is behind it
-/// (Spotlight's look): translucent, so the blur shows through. gpui-ce strips
+/// (Spotlight's look): translucent, so the blur shows through. gpui strips
 /// the vibrancy material's own tint, so this alpha is the whole tint and has
 /// to stay high enough to keep text legible over busy wallpapers. Elsewhere
 /// the window is opaque, so the fills are too.
 fn glass(fill: gpui::Hsla) -> gpui::Hsla {
-    use gpui::ColorExt as _;
     if cfg!(target_os = "macos") { fill.opacity(0.72) } else { fill }
 }
 

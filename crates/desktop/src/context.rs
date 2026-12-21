@@ -8,7 +8,8 @@
 //!   confirms the context the picker was opened in; passing over a
 //!   suggestion counts against it. Completed tracked time reinforces projects.
 //! * Feeds Smart ordering (frozen for as long as the picker is open) and
-//!   Review Time's suggestions, which the user always confirms.
+//!   Review Time's suggestions (`review_suggestions.rs`), which the user
+//!   always confirms.
 //! * Feeds the reminder to start tracking (`reminder.rs`).
 //!
 //! Nothing here starts, stops or switches a timer by itself: a timer starts
@@ -16,7 +17,7 @@
 //! task. Nothing leaves the device.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use futures::StreamExt;
 use gpui::{Context as Cx, Task};
@@ -27,10 +28,9 @@ use quarter_core::context::reminder::{Seen, Suggestion};
 use quarter_core::context::tracked::{self, TimeEvidence};
 use quarter_core::context::{
     Activity, Association, Carryover, Consolidator, Context, ContextKey, ContextKind, Exclusions,
-    Feedback, Guess, GuessSource, RawObservation, ReviewSuggestion, SmartOrder, SuggestionKind,
-    Target, TrackedSpan, Usage, decide, normalize, promote_carried, score, smart_order, suggest,
+    Feedback, Guess, GuessSource, RawObservation, SmartOrder, Target, TrackedSpan, Usage, decide,
+    normalize, promote_carried, score, smart_order,
 };
-use quarter_core::timeedit::{NewEntry, Plan};
 use quarter_core::{HOUR, MINUTE, Millis, ProjectId, TaskId, now_ms};
 use quarter_platform::context::{ContextConfig, ContextEvent, ContextMonitor};
 use quarter_storage::{AssociationRow, ExclusionKind, Store};
@@ -58,6 +58,8 @@ pub struct ContextState {
     config: Option<ContextConfig>,
     consolidator: Consolidator,
     pub exclusions: Exclusions,
+    /// `exclusions` as (kind, value, label), for the picker's commands.
+    pub excluded: Vec<(ExclusionKind, String, String)>,
     /// The latest context outside Quarter, and when it was seen.
     current: Option<(Context, Millis)>,
     away: bool,
@@ -68,8 +70,6 @@ pub struct ContextState {
     /// The last recognized project. Cleared when the user leaves, the timer
     /// changes, or anything learned is corrected or forgotten.
     pub(crate) carry: Carryover,
-    /// Review suggestions dismissed in this run, by (start, end).
-    pub dismissed: HashSet<(Millis, Millis)>,
 }
 
 #[derive(Default)]
@@ -355,11 +355,39 @@ pub fn describe(context: &Context) -> String {
     parts.join(" · ")
 }
 
+fn exclusion_label(kind: ExclusionKind, name: &str) -> String {
+    let kind = match kind {
+        ExclusionKind::App => "app",
+        ExclusionKind::Host => "site",
+        ExclusionKind::Workspace => "workspace",
+    };
+    format!("{kind} {name}")
+}
+
+/// Every exclusion as (kind, value, label). Apps are stored by bundle id;
+/// `app_name` finds the name to show.
+fn labelled_exclusions(
+    ex: &Exclusions,
+    app_name: impl Fn(&str) -> Option<String>,
+) -> Vec<(ExclusionKind, String, String)> {
+    let hosts = ex.hosts.iter().map(|v| (ExclusionKind::Host, v, None));
+    let apps = ex.apps.iter().map(|v| (ExclusionKind::App, v, app_name(v)));
+    let workspaces = ex.workspaces.iter().map(|v| (ExclusionKind::Workspace, v, None));
+    hosts
+        .chain(apps)
+        .chain(workspaces)
+        .map(|(kind, v, name)| {
+            (kind, v.clone(), exclusion_label(kind, name.as_deref().unwrap_or(v)))
+        })
+        .collect()
+}
+
 impl AppModel {
     /// Starts, reconfigures or stops observing to match the settings.
     pub(crate) fn sync_context(&mut self, cx: &mut Cx<Self>) {
-        self.context.exclusions = self.store.context_exclusions().unwrap_or_default();
+        self.reload_exclusions();
         self.sync_reminders();
+        self.review.refresh();
         if !self.settings.collecting_context() {
             if self.context.monitor.take().is_some() {
                 self.context._events = None;
@@ -789,7 +817,8 @@ impl AppModel {
         if let Err(e) = self.store.add_exclusion(kind, value) {
             eprintln!("quarter: could not save exclusion: {e}");
         }
-        self.context.exclusions = self.store.context_exclusions().unwrap_or_default();
+        self.reload_exclusions();
+        self.review.refresh();
         // The open interval may be in what was just excluded.
         self.context.consolidator = Consolidator::default();
         self.context.current = None;
@@ -799,9 +828,20 @@ impl AppModel {
     }
 
     pub fn remove_exclusion(&mut self, kind: ExclusionKind, value: &str, cx: &mut Cx<Self>) {
-        let _ = self.store.remove_exclusion(kind, value);
-        self.context.exclusions = self.store.context_exclusions().unwrap_or_default();
+        if let Err(e) = self.store.remove_exclusion(kind, value) {
+            eprintln!("quarter: could not remove exclusion: {e}");
+        }
+        self.reload_exclusions();
+        self.review.refresh();
         cx.notify();
+    }
+
+    fn reload_exclusions(&mut self) {
+        self.context.exclusions = self.store.context_exclusions().unwrap_or_default();
+        self.context.excluded = labelled_exclusions(
+            &self.context.exclusions,
+            quarter_platform::context::installed_app_name,
+        );
     }
 
     /// What the current context can be excluded as: (kind, value, label).
@@ -810,13 +850,19 @@ impl AppModel {
         let mut out = Vec::new();
         if let Some(k) = ctx.key(ContextKind::Host) {
             let host = k.value.split(':').next().unwrap_or(&k.value).to_string();
-            out.push((ExclusionKind::Host, host.clone(), format!("site {host}")));
+            out.push((
+                ExclusionKind::Host,
+                host.clone(),
+                exclusion_label(ExclusionKind::Host, &host),
+            ));
         }
         if let Some(k) = ctx.key(ContextKind::Workspace) {
-            out.push((ExclusionKind::Workspace, k.value.clone(), format!("workspace {}", k.value)));
+            let label = exclusion_label(ExclusionKind::Workspace, &k.value);
+            out.push((ExclusionKind::Workspace, k.value.clone(), label));
         }
         if !ctx.app.is_empty() {
-            out.push((ExclusionKind::App, ctx.app.clone(), format!("app {}", ctx.app_name)));
+            let label = exclusion_label(ExclusionKind::App, &ctx.app_name);
+            out.push((ExclusionKind::App, ctx.app.clone(), label));
         }
         out
     }
@@ -824,6 +870,7 @@ impl AppModel {
     pub fn clear_activity(&mut self, cx: &mut Cx<Self>) {
         self.context.consolidator = Consolidator::default();
         let _ = self.store.clear_activity();
+        self.review.forget_answers();
         self.end_stretch();
         self.debug.clear();
         cx.notify();
@@ -843,108 +890,12 @@ impl AppModel {
         self.sync_context(cx);
         cx.notify();
     }
-
-    // ---- Review Time -------------------------------------------------------------
-
-    /// Untracked or possibly misclassified time in `[start, end)`, from the
-    /// activity timeline. Empty unless the timeline is on.
-    pub fn review_suggestions(&self, start: Millis, end: Millis) -> Vec<ReviewSuggestion> {
-        if !self.settings.context_enabled || !self.settings.context_timeline {
-            return Vec::new();
-        }
-        let Ok(intervals) = self.store.intervals_between(self.provider_key(), start, end) else {
-            return Vec::new();
-        };
-        if intervals.is_empty() {
-            return Vec::new();
-        }
-        const UNKNOWN: ProjectId = ProjectId(u32::MAX);
-        let mut tracked: Vec<TrackedSpan> = self
-            .sessions
-            .iter()
-            .filter(|s| !s.status.gone())
-            .map(|s| TrackedSpan {
-                start: s.started_at,
-                end: s.ended_at,
-                task: s.task_id,
-                project: self.catalog.task(s.task_id).map_or(UNKNOWN, |t| t.project_id),
-            })
-            .collect();
-        if let Some(active) = self.state().running() {
-            tracked.push(TrackedSpan {
-                start: active.started_at,
-                end: now_ms(),
-                task: active.task_id,
-                project: self.catalog.task(active.task_id).map_or(UNKNOWN, |t| t.project_id),
-            });
-        }
-        let catalog = &self.catalog;
-        suggest(
-            &intervals,
-            &tracked,
-            |t| catalog.task(t).map(|t| t.project_id),
-            quarter_core::context::review::MIN_SUGGESTION,
-        )
-        .into_iter()
-        .filter(|s| {
-            !matches!(s.kind, SuggestionKind::Misclassified { tracked, .. } if tracked == UNKNOWN)
-                && self.catalog.project(s.project).is_some()
-                && !self.context.dismissed.contains(&(s.start, s.end))
-                && s.start >= start
-        })
-        .collect()
-    }
-
-    /// The task an untracked-time suggestion would be added to.
-    pub fn suggestion_task(&self, s: &ReviewSuggestion) -> Option<TaskId> {
-        match s.target {
-            Target::Task(t) if self.catalog.task(t).is_some() => Some(t),
-            _ => self
-                .catalog
-                .task_indices_in(s.project)
-                .first()
-                .map(|&i| self.catalog.tasks[i as usize].id),
-        }
-    }
-
-    /// Adds an untracked-time suggestion as a draft entry (an undoable time
-    /// edit). Only on the user's explicit confirmation.
-    pub fn accept_suggestion(
-        &mut self,
-        s: &ReviewSuggestion,
-        cx: &mut Cx<Self>,
-    ) -> Result<String, String> {
-        if s.kind != SuggestionKind::Untracked {
-            return Err("Only untracked time can be added".into());
-        }
-        let task = self.suggestion_task(s).ok_or("No task to add this time to")?;
-        let name = self.catalog.task(task).map(|t| t.name.clone()).unwrap_or_default();
-        let plan = Plan {
-            created: vec![NewEntry {
-                task_id: task,
-                started_at: s.start,
-                ended_at: s.end,
-                note: String::new(),
-                billable_ms: None,
-                sources: Vec::new(),
-            }],
-            ..Plan::default()
-        };
-        let summary = format!("Added {} to {name}", quarter_core::format::hm(s.end - s.start));
-        self.apply_time_edit("context suggestion", &summary, &plan, cx)?;
-        self.context.dismissed.insert((s.start, s.end));
-        Ok(summary)
-    }
-
-    pub fn dismiss_suggestion(&mut self, s: &ReviewSuggestion, cx: &mut Cx<Self>) {
-        self.context.dismissed.insert((s.start, s.end));
-        cx.notify();
-    }
 }
 
 #[cfg(test)]
 mod learning_tests {
     use quarter_core::context::{ActivityState, Interval};
+    use quarter_core::timeedit::NewEntry;
     use quarter_core::{Tracker, TrackerConfig};
     use quarter_storage::{EditInput, NewSessions, TaskLabel};
 
@@ -1038,6 +989,22 @@ mod learning_tests {
         assert_eq!(support(&cache, &store, P, false), hour);
         let halved = support(&cache, &store, P, true);
         assert!(halved > 0.0 && halved < hour);
+    }
+
+    #[test]
+    fn exclusions_are_listed_by_name_and_can_be_removed_by_value() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.add_exclusion(ExclusionKind::App, "com.apple.Safari").unwrap();
+        store.add_exclusion(ExclusionKind::App, "gone.app").unwrap();
+        store.add_exclusion(ExclusionKind::Host, "bank.com").unwrap();
+        let name = |id: &str| (id == "com.apple.safari").then(|| "Safari".to_string());
+        let listed = labelled_exclusions(&store.context_exclusions().unwrap(), name);
+        let labels: Vec<_> = listed.iter().map(|(_, _, l)| l.as_str()).collect();
+        assert_eq!(labels, ["site bank.com", "app Safari", "app gone.app"]);
+        for (kind, value, _) in &listed {
+            assert!(store.remove_exclusion(*kind, value).unwrap());
+        }
+        assert!(store.context_exclusions().unwrap().is_empty());
     }
 
     #[test]

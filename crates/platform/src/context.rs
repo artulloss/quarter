@@ -152,7 +152,8 @@ pub fn parse_browser_output(out: &str) -> Option<(String, bool)> {
 
 #[cfg(target_os = "macos")]
 pub use crate::context_macos::{
-    ContextMonitor, accessibility_trusted, os_version, request_accessibility, supported,
+    ContextMonitor, accessibility_trusted, installed_app_name, os_version, request_accessibility,
+    supported,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -174,6 +175,10 @@ mod fallback {
         false
     }
 
+    pub fn installed_app_name(_bundle_id: &str) -> Option<String> {
+        None
+    }
+
     pub fn accessibility_trusted() -> bool {
         false
     }
@@ -187,7 +192,8 @@ mod fallback {
 
 #[cfg(not(target_os = "macos"))]
 pub use fallback::{
-    ContextMonitor, accessibility_trusted, os_version, request_accessibility, supported,
+    ContextMonitor, accessibility_trusted, installed_app_name, os_version, request_accessibility,
+    supported,
 };
 
 #[cfg(test)]

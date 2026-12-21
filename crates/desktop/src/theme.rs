@@ -21,7 +21,7 @@ pub struct Theme {
 }
 
 /// The system UI font. Key hints use symbols the system font lacks (↵ ⇥ ⌫ …);
-/// gpui-ce's fallback does not always find them, so name a font that has them.
+/// gpui's fallback does not always find them, so name a font that has them.
 #[cfg(not(target_family = "wasm"))]
 pub fn ui_font() -> Font {
     Font {
@@ -65,7 +65,7 @@ pub fn load_web_fonts(cx: &mut gpui::App) {
 }
 
 fn c(color: Rgba) -> Hsla {
-    gpui::rgb_to_hsla(color)
+    color.into()
 }
 
 impl Theme {
@@ -118,7 +118,7 @@ impl Theme {
     pub fn badge(&self, key: &str) -> (Hsla, Hsla) {
         let hash = key.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
         let hue = (hash % 360) as f32 / 360.0;
-        let dark = self.bg.lightness < 0.5;
+        let dark = self.bg.l < 0.5;
         let fg = gpui::hsla(hue, 0.55, if dark { 0.72 } else { 0.38 }, 1.0);
         let bg = gpui::hsla(hue, 0.5, 0.5, if dark { 0.18 } else { 0.14 });
         (fg, bg)

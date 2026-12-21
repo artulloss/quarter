@@ -106,6 +106,8 @@ pub struct AppModel {
     settings_window: Option<WindowHandle<SettingsView>>,
     task_window: Option<WindowHandle<TaskView>>,
     email_window: Option<WindowHandle<EmailView>>,
+    /// Windows asked for but not open yet: gpui opens them in a later task.
+    opening: Vec<OpeningWindow>,
     pub(crate) work: crate::sync::Work,
     pub(crate) updater: crate::update::Updater,
     /// AI backend; `None` when AI is off or not set up.
@@ -113,6 +115,8 @@ pub struct AppModel {
     pub ai_state: crate::ai::AiState,
     /// Context awareness (opt-in): monitor, activity timeline, learning.
     pub(crate) context: crate::context::ContextState,
+    /// Review Time's suggestions and their answers.
+    pub(crate) review: crate::review_suggestions::ReviewState,
     /// The last backdated switch, while it can be undone.
     switch: Option<Switch>,
     /// The reminders to start tracking and to switch (opt-in).
@@ -186,11 +190,13 @@ impl AppModel {
             settings_window: None,
             task_window: None,
             email_window: None,
+            opening: Vec::new(),
             work: Default::default(),
             updater: crate::update::Updater::new(),
             ai: None,
             ai_state: Default::default(),
             context: Default::default(),
+            review: Default::default(),
             switch: None,
             reminder: Default::default(),
             debug: Default::default(),
@@ -227,7 +233,13 @@ impl AppModel {
 
     pub(crate) fn reload_catalog(&mut self) {
         match self.store.load_catalog(self.provider_key()) {
-            Ok(catalog) => self.catalog = Arc::new(catalog),
+            Ok(catalog) => {
+                let old = &self.catalog;
+                if catalog.projects != old.projects || catalog.tasks != old.tasks {
+                    self.review.refresh();
+                }
+                self.catalog = Arc::new(catalog);
+            }
             Err(e) => eprintln!("quarter: could not load cached tasks: {e}"),
         }
     }
@@ -875,6 +887,7 @@ impl AppModel {
         self.rebuild_ai();
         if provider_changed {
             self.reset_reminders();
+            self.review.forget_answers();
         }
         self.sync_context(cx);
         if self.settings.context_enabled
@@ -917,7 +930,7 @@ impl AppModel {
             PlatformEvent::BusyChanged(busy) => self.integration.set_busy(busy),
             PlatformEvent::AccessibilityChanged => self.integration.refresh_animation(),
             PlatformEvent::TogglePalette => {
-                if self.palette_window_alive(cx) {
+                if self.palette_window_alive(cx) || self.opening.contains(&OpeningWindow::Palette) {
                     self.close_palette(cx);
                 } else {
                     self.open_palette(cx);
@@ -999,10 +1012,13 @@ impl AppModel {
     }
 
     fn open_palette_with(&mut self, request: Option<PickerRequest>, cx: &mut Context<Self>) {
+        if self.opening.contains(&OpeningWindow::Palette) {
+            return;
+        }
         if self.palette_window_alive(cx) {
             // Never create a second palette; just bring the existing one forward.
             if let Some(handle) = self.palette {
-                let _ = handle.update(cx, |_, window, _| window.activate());
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
             }
             return;
         }
@@ -1035,25 +1051,43 @@ impl AppModel {
             // Blur whatever is behind the palette, like Spotlight. The
             // palette paints translucent fills over it (`palette::glass`).
             #[cfg(target_os = "macos")]
-            macos_window_background: gpui::MacosWindowBackground::Blurred,
+            window_background: gpui::WindowBackgroundAppearance::Blurred,
             ..Default::default()
         };
         let model = cx.entity();
         let bench = self.bench;
+        self.opening.push(OpeningWindow::Palette);
         // Opening a window renders it, and rendering reads this model, which is
         // locked while we are inside its update — so open it right after.
         cx.defer(move |cx| {
-            let result = cx.open_window(options, |window, cx| {
-                cx.new(|cx| PaletteView::new(model.clone(), request, opened_at, bench, window, cx))
+            let view_model = model.clone();
+            let opening = cx.open_window(options, move |window, cx| {
+                cx.new(|cx| PaletteView::new(view_model, request, opened_at, bench, window, cx))
             });
-            match result {
-                Ok(handle) => model.update(cx, |m, _| m.palette = Some(handle)),
-                Err(e) => eprintln!("quarter: failed to open palette: {e}"),
-            }
+            when_open(opening, cx, move |result, cx| match result {
+                Ok(handle) => {
+                    let wanted = model.update(cx, |m, _| {
+                        let wanted = m.finish_opening(OpeningWindow::Palette);
+                        if wanted {
+                            m.palette = Some(handle);
+                        }
+                        wanted
+                    });
+                    if !wanted {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                }
+                Err(e) => {
+                    model.update(cx, |m, _| m.finish_opening(OpeningWindow::Palette));
+                    eprintln!("quarter: failed to open palette: {e}");
+                }
+            });
         });
     }
 
     pub fn close_palette(&mut self, cx: &mut Context<Self>) {
+        // One still opening closes itself when it finds it is no longer wanted.
+        self.opening.retain(|w| *w != OpeningWindow::Palette);
         if let Some(handle) = self.palette.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
@@ -1061,12 +1095,16 @@ impl AppModel {
 
     pub fn open_history(&mut self, cx: &mut Context<Self>) {
         self.close_palette(cx);
+        if self.opening.contains(&OpeningWindow::History) {
+            return;
+        }
         if let Some(handle) = self.history
-            && handle.update(cx, |_, window, _| window.activate()).is_ok()
+            && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
         {
             cx.activate(true);
             return;
         }
+        self.review.refresh();
         // QUARTER_HISTORY_WIDTH lets visual checks open the window at other widths.
         let width = std::env::var("QUARTER_HISTORY_WIDTH")
             .ok()
@@ -1091,23 +1129,30 @@ impl AppModel {
             ..Default::default()
         };
         let model = cx.entity();
+        self.opening.push(OpeningWindow::History);
         cx.defer(move |cx| {
             // Activate first: a window made key while the app is inactive takes
             // a fragile AppKit path (spurious key-status events).
             cx.activate(true);
-            match open_titled(cx, options, |window, cx| {
-                cx.new(|cx| HistoryView::new(model.clone(), window, cx))
-            }) {
+            let view_model = model.clone();
+            let opening = open_titled(cx, options, move |window, cx| {
+                cx.new(|cx| HistoryView::new(view_model, window, cx))
+            });
+            when_open(opening, cx, move |result, cx| match result {
                 Ok(handle) => {
                     model.update(cx, |m, _| {
+                        m.finish_opening(OpeningWindow::History);
                         m.history = Some(handle);
                         m.sync_dock();
                     });
                     // Accessory apps are not activated automatically.
                     cx.activate(true);
                 }
-                Err(e) => eprintln!("quarter: failed to open history: {e}"),
-            }
+                Err(e) => {
+                    model.update(cx, |m, _| m.finish_opening(OpeningWindow::History));
+                    eprintln!("quarter: failed to open history: {e}");
+                }
+            });
         });
     }
 
@@ -1115,11 +1160,14 @@ impl AppModel {
     /// another task switches the open window to it.
     pub fn open_task(&mut self, task: TaskId, cx: &mut Context<Self>) {
         self.close_palette(cx);
+        if self.opening.contains(&OpeningWindow::Task) {
+            return;
+        }
         if let Some(handle) = self.task_window
             && handle
                 .update(cx, |view, window, cx| {
                     view.switch_task(task, window, cx);
-                    window.activate();
+                    window.activate_window();
                 })
                 .is_ok()
         {
@@ -1129,35 +1177,45 @@ impl AppModel {
         let title = self.task_label(task).0;
         let options = aux_window_options(&title, size(px(560.), px(620.)), cx);
         let model = cx.entity();
+        self.opening.push(OpeningWindow::Task);
         cx.defer(move |cx| {
             // Activate first: a window made key while the app is inactive takes
             // a fragile AppKit path (spurious key-status events).
             cx.activate(true);
-            match open_titled(cx, options, |window, cx| {
-                cx.new(|cx| TaskView::new(model.clone(), task, window, cx))
-            }) {
+            let view_model = model.clone();
+            let opening = open_titled(cx, options, move |window, cx| {
+                cx.new(|cx| TaskView::new(view_model, task, window, cx))
+            });
+            when_open(opening, cx, move |result, cx| match result {
                 Ok(handle) => {
                     model.update(cx, |m, _| {
+                        m.finish_opening(OpeningWindow::Task);
                         m.task_window = Some(handle);
                         m.sync_dock();
                     });
                     cx.activate(true);
                 }
-                Err(e) => eprintln!("quarter: failed to open task: {e}"),
-            }
+                Err(e) => {
+                    model.update(cx, |m, _| m.finish_opening(OpeningWindow::Task));
+                    eprintln!("quarter: failed to open task: {e}");
+                }
+            });
         });
     }
 
     /// Opens "New Task from Email" (or brings it to the front).
     pub fn open_email(&mut self, path: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
         self.close_palette(cx);
+        if self.opening.contains(&OpeningWindow::Email) {
+            return;
+        }
         if let Some(handle) = self.email_window
             && handle
                 .update(cx, |view, window, cx| {
                     if let Some(p) = path.clone() {
                         view.load_path(p, window, cx);
                     }
-                    window.activate()
+                    window.activate_window()
                 })
                 .is_ok()
         {
@@ -1166,15 +1224,19 @@ impl AppModel {
         }
         let options = aux_window_options("New Task from Email", size(px(620.), px(680.)), cx);
         let model = cx.entity();
+        self.opening.push(OpeningWindow::Email);
         cx.defer(move |cx| {
             // Activate first: a window made key while the app is inactive takes
             // a fragile AppKit path (spurious key-status events).
             cx.activate(true);
-            match open_titled(cx, options, |window, cx| {
-                cx.new(|cx| EmailView::new(model.clone(), window, cx))
-            }) {
+            let view_model = model.clone();
+            let opening = open_titled(cx, options, move |window, cx| {
+                cx.new(|cx| EmailView::new(view_model, window, cx))
+            });
+            when_open(opening, cx, move |result, cx| match result {
                 Ok(handle) => {
                     model.update(cx, |m, _| {
+                        m.finish_opening(OpeningWindow::Email);
                         m.email_window = Some(handle);
                         m.sync_dock();
                     });
@@ -1183,8 +1245,11 @@ impl AppModel {
                     }
                     cx.activate(true);
                 }
-                Err(e) => eprintln!("quarter: failed to open email import: {e}"),
-            }
+                Err(e) => {
+                    model.update(cx, |m, _| m.finish_opening(OpeningWindow::Email));
+                    eprintln!("quarter: failed to open email import: {e}");
+                }
+            });
         });
     }
 
@@ -1207,8 +1272,11 @@ impl AppModel {
 
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.close_palette(cx);
+        if self.opening.contains(&OpeningWindow::Settings) {
+            return;
+        }
         if let Some(handle) = self.settings_window
-            && handle.update(cx, |_, window, _| window.activate()).is_ok()
+            && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
         {
             cx.activate(true);
             return;
@@ -1232,22 +1300,29 @@ impl AppModel {
             ..Default::default()
         };
         let model = cx.entity();
+        self.opening.push(OpeningWindow::Settings);
         cx.defer(move |cx| {
             // Activate first: a window made key while the app is inactive takes
             // a fragile AppKit path (spurious key-status events).
             cx.activate(true);
-            match open_titled(cx, options, |window, cx| {
-                cx.new(|cx| SettingsView::new(model.clone(), window, cx))
-            }) {
+            let view_model = model.clone();
+            let opening = open_titled(cx, options, move |window, cx| {
+                cx.new(|cx| SettingsView::new(view_model, window, cx))
+            });
+            when_open(opening, cx, move |result, cx| match result {
                 Ok(handle) => {
                     model.update(cx, |m, _| {
+                        m.finish_opening(OpeningWindow::Settings);
                         m.settings_window = Some(handle);
                         m.sync_dock();
                     });
                     cx.activate(true);
                 }
-                Err(e) => eprintln!("quarter: failed to open settings: {e}"),
-            }
+                Err(e) => {
+                    model.update(cx, |m, _| m.finish_opening(OpeningWindow::Settings));
+                    eprintln!("quarter: failed to open settings: {e}");
+                }
+            });
         });
     }
 
@@ -1266,8 +1341,16 @@ impl AppModel {
         }
     }
 
+    /// Whether the window was still wanted (see [`Self::opening`]).
+    fn finish_opening(&mut self, window: OpeningWindow) -> bool {
+        let before = self.opening.len();
+        self.opening.retain(|w| *w != window);
+        self.opening.len() != before
+    }
+
     fn has_normal_window(&self) -> bool {
-        self.history.is_some()
+        self.opening.iter().any(|w| *w != OpeningWindow::Palette)
+            || self.history.is_some()
             || self.settings_window.is_some()
             || self.task_window.is_some()
             || self.email_window.is_some()
@@ -1285,14 +1368,36 @@ impl AppModel {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum OpeningWindow {
+    Palette,
+    History,
+    Task,
+    Email,
+    Settings,
+}
+
+/// Runs `done` once a window is open or has failed to.
+fn when_open<V: 'static>(
+    opening: Task<anyhow::Result<WindowHandle<V>>>,
+    cx: &mut App,
+    done: impl FnOnce(anyhow::Result<WindowHandle<V>>, &mut App) + 'static,
+) {
+    cx.spawn(async move |cx| {
+        let result = opening.await;
+        cx.update(|cx| done(result, cx));
+    })
+    .detach();
+}
+
 /// `cx.open_window` that also applies the titlebar title once the window is
 /// open: gpui on Linux ignores it at creation, and the website demo's taskbar
 /// lists windows by title.
 fn open_titled<V: 'static + gpui::Render>(
     cx: &mut App,
     options: WindowOptions,
-    build: impl FnOnce(&mut gpui::Window, &mut App) -> Entity<V>,
-) -> anyhow::Result<WindowHandle<V>> {
+    build: impl FnOnce(&mut gpui::Window, &mut App) -> Entity<V> + 'static,
+) -> Task<anyhow::Result<WindowHandle<V>>> {
     let title = options.titlebar.as_ref().and_then(|t| t.title.clone());
     cx.open_window(options, move |window, cx| {
         if let Some(title) = &title {

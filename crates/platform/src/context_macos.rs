@@ -211,6 +211,15 @@ impl Drop for ContextMonitor {
     }
 }
 
+/// The name of the installed app with this bundle id (any case), from its
+/// file name.
+pub fn installed_app_name(bundle_id: &str) -> Option<String> {
+    let url = NSWorkspace::sharedWorkspace()
+        .URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))?;
+    let path = url.path()?.to_string();
+    Some(std::path::Path::new(&path).file_stem()?.to_str()?.to_string())
+}
+
 fn front_app() -> Option<FrontApp> {
     let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
     Some(FrontApp {
