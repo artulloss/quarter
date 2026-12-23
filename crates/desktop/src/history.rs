@@ -23,7 +23,7 @@
 //! * With AI on, `/` opens the chat bar for the selected entry's day: describe
 //!   a change ("I took lunch from 12 to 12:45"), check the preview, refine it
 //!   in follow-ups, then ⌘↵ (or ↵ on an empty line) applies it and esc
-//!   discards it. ⌘Z undoes the last applied edit.
+//!   discards it. ⌘Z undoes the last applied edit, ⇧⌘Z applies it again.
 //!
 //! * With Context Awareness and its activity timeline on, a strip above the
 //!   table points out time that looks worked but untracked ("You appear to
@@ -77,6 +77,7 @@ actions!(
         ChatApply,
         ChatEscape,
         UndoEdit,
+        RedoEdit,
         ManageUsage,
         OpenTask,
         Merge,
@@ -329,7 +330,7 @@ impl HistoryView {
 
     /// Position of session `session_ix` in the day-grouped list.
     fn item_index(&self, session_ix: usize, cx: &App) -> usize {
-        group_by_day(self.sessions(cx), day_start)
+        group_by_day(self.sessions(cx), day_start, &self.model.read(cx).settings.merge_rule())
             .iter()
             .position(|i| *i == Item::Session(session_ix))
             .unwrap_or(session_ix)
@@ -1037,16 +1038,17 @@ impl HistoryView {
         cx.notify();
     }
 
-    /// `M`: previews merging the selected draft with its consecutive
-    /// same-task drafts.
+    /// `M`: previews merging the selected draft with the consecutive
+    /// same-task drafts close to it.
     fn merge(&mut self, _: &Merge, _: &mut Window, cx: &mut Context<Self>) {
         if self.chat.is_some() {
             return;
         }
         let Some(sel) = self.selected_session(cx) else { return };
-        let ids = merge_run(self.sessions(cx), sel.id, day_start);
+        let rule = self.model.read(cx).settings.merge_rule();
+        let ids = merge_run(self.sessions(cx), sel.id, day_start, &rule);
         if ids.len() < 2 {
-            self.notice = Some("Nothing to merge with".into());
+            self.notice = Some("Nothing close enough to merge with".into());
             cx.notify();
             return;
         }
@@ -1238,6 +1240,12 @@ impl HistoryView {
 
     fn undo_edit(&mut self, _: &UndoEdit, _: &mut Window, cx: &mut Context<Self>) {
         let msg = self.model.update(cx, |m, cx| m.undo_review(cx));
+        self.notice = Some(msg);
+        cx.notify();
+    }
+
+    fn redo_edit(&mut self, _: &RedoEdit, _: &mut Window, cx: &mut Context<Self>) {
+        let msg = self.model.update(cx, |m, cx| m.redo_review(cx));
         self.notice = Some(msg);
         cx.notify();
     }
@@ -1663,7 +1671,7 @@ impl Render for HistoryView {
         let model = self.model.read(cx);
         let now = now_ms();
         let when = |ts| model.settings.time(ts);
-        let items = group_by_day(&model.sessions, day_start);
+        let items = group_by_day(&model.sessions, day_start, &model.settings.merge_rule());
         let today = day_start(now);
         let (week, week_end) = model.history_week();
         let current_week = week_start(now, model.settings.week_starts_monday);
@@ -2114,6 +2122,7 @@ impl Render for HistoryView {
                     .on_action(cx.listener(Self::discard_or_restore))
                     .on_action(cx.listener(Self::open_chat))
                     .on_action(cx.listener(Self::undo_edit))
+                    .on_action(cx.listener(Self::redo_edit))
                     .on_action(cx.listener(Self::open_task))
                     .on_action(cx.listener(Self::merge))
                     .on_action(cx.listener(Self::merge_apply))

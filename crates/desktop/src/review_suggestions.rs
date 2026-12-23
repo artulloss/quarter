@@ -25,7 +25,7 @@ use quarter_core::context::{
     SuggestionKind, Target, TrackedSpan, evidence, reguess, suggest, without_settled,
 };
 use quarter_core::timeedit::{self, NewEntry, Op, Plan, TaskRef};
-use quarter_core::{Millis, ProjectId, TaskId, format, now_ms};
+use quarter_core::{MergeRule, Millis, ProjectId, RoundingPolicy, TaskId, format, now_ms};
 use quarter_storage::{LinkChange, Store, Undo};
 
 use crate::model::AppModel;
@@ -44,6 +44,8 @@ pub struct ReviewState {
     cache: RefCell<Option<(CacheKey, Review)>>,
     /// Answers that can be undone, oldest first.
     answers: Vec<Answer>,
+    /// Undone answers that made an edit, for when the edit is redone.
+    undone: Vec<Answer>,
 }
 
 impl ReviewState {
@@ -55,6 +57,7 @@ impl ReviewState {
     /// Answers can't be undone any more.
     pub fn forget_answers(&mut self) {
         self.answers.clear();
+        self.undone.clear();
         self.refresh();
     }
 }
@@ -110,6 +113,7 @@ struct Answer {
     edit: Option<i64>,
     /// The latest time edit when a Dismiss or Reject was given.
     after_edit: Option<i64>,
+    range: Settled,
     /// Row id of the settled range.
     settled: i64,
     links: Vec<LinkChange>,
@@ -183,6 +187,19 @@ fn take_back(store: &mut Store, provider: &str, a: &Answer) -> Result<(), String
         .map_err(|e| format!("Undo failed: {e}"))
 }
 
+/// Does again what [`take_back`] undid.
+fn give_again(store: &mut Store, provider: &str, a: &mut Answer) -> Result<(), String> {
+    let failed = |e| format!("could not save the answer: {e}");
+    a.settled = store.settle_review(provider, a.range).map_err(failed)?;
+    let again: Vec<LinkChange> = a
+        .links
+        .iter()
+        .rev()
+        .map(|l| LinkChange { before: l.after.clone(), after: l.before.clone(), ..l.clone() })
+        .collect();
+    store.restore_links(provider, &again).map_err(failed)
+}
+
 /// What a Reject that changed `links` did: names the site, else the most
 /// specific key.
 fn reject_summary(project: &str, links: &[LinkChange]) -> String {
@@ -221,6 +238,12 @@ fn plan_move(
         day_start: day.start,
         running: day.running,
         twelve_hour,
+        // A move never merges.
+        merge: MergeRule {
+            rounding: RoundingPolicy::default(),
+            align_ms: 0,
+            utc_offset_ms: &|_| 0,
+        },
         resolve: &|r| match r {
             TaskRef::Id(id) => Some(*id),
             TaskRef::Query(_) => None,
@@ -435,6 +458,7 @@ impl AppModel {
         self.review.answers.push(Answer {
             edit,
             after_edit,
+            range: Settled { project: s.project, start: s.start, end: s.end },
             settled,
             links,
             summary: summary.clone(),
@@ -465,10 +489,34 @@ impl AppModel {
         self.review.refresh();
         self.end_stretch();
         cx.notify();
-        match result {
+        let message = match result {
             Ok(()) => format!("Undid: {}", answer.summary),
-            Err(e) => e,
+            Err(e) => return e,
+        };
+        if answer.edit.is_some() {
+            self.review.undone.push(answer);
         }
+        message
+    }
+
+    /// ⇧⌘Z in Review Time: applies the latest undone time edit again, with
+    /// the answer that made it. Returns a message for the footer.
+    pub fn redo_review(&mut self, cx: &mut Cx<Self>) -> String {
+        let (redo, message) = self.redo_time_edit(cx);
+        if !matches!(redo, Some(Undo::Redone(_))) {
+            return message;
+        }
+        let edit = self.last_edit();
+        let Some(i) = self.review.undone.iter().position(|a| a.edit == edit) else {
+            return message;
+        };
+        let mut answer = self.review.undone.remove(i);
+        let result = give_again(&mut self.store, self.settings.provider.key(), &mut answer);
+        self.review.answers.push(answer);
+        self.review.refresh();
+        self.end_stretch();
+        cx.notify();
+        result.err().unwrap_or(message)
     }
 }
 
@@ -548,7 +596,8 @@ mod tests {
     }
 
     fn answer(edit: Option<i64>, after_edit: Option<i64>) -> Answer {
-        Answer { edit, after_edit, settled: 1, links: Vec::new(), summary: String::new() }
+        let range = Settled { project: WSP, start: 0, end: 30 * MINUTE };
+        Answer { edit, after_edit, range, settled: 1, links: Vec::new(), summary: String::new() }
     }
 
     #[test]
@@ -592,7 +641,11 @@ mod tests {
             record_answer(&mut store, P, &before[0], &e, Some(Feedback::Wrong), NOW).unwrap();
         assert_eq!(suggested(&store, &intervals), []);
 
-        let answer = Answer { settled, links, ..answer(None, None) };
+        let mut answer = Answer { settled, links, ..answer(None, None) };
+        take_back(&mut store, P, &answer).unwrap();
+        assert_eq!(suggested(&store, &intervals), before);
+        give_again(&mut store, P, &mut answer).unwrap();
+        assert_eq!(suggested(&store, &intervals), []);
         take_back(&mut store, P, &answer).unwrap();
         assert_eq!(suggested(&store, &intervals), before);
     }

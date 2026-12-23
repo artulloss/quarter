@@ -893,7 +893,7 @@ fn edits_supersede_originals_and_undo_restores_them_exactly() {
 }
 
 #[test]
-fn edits_refuse_sessions_in_flight_and_undo_refuses_after_submission() {
+fn edits_and_undo_refuse_sessions_in_flight() {
     let (mut store, t1, _) = seeded();
     let id = record(&mut store, t1, 60, AUTO);
     let sub = store.next_submission("mock", T0 + 2 * HOUR).unwrap().unwrap();
@@ -910,7 +910,7 @@ fn edits_refuse_sessions_in_flight_and_undo_refuses_after_submission() {
     assert_eq!(store.recent_sessions(10).unwrap().len(), 1, "rolled back");
     assert_eq!(store.last_edit().unwrap(), None);
 
-    // An edit whose result was submitted can no longer be undone.
+    // Nor can an edit be undone while its result is being submitted.
     let draft = record(&mut store, t1, 60, DRAFTS);
     let mut c = created.clone();
     c[0].sources = vec![draft];
@@ -1155,8 +1155,12 @@ fn merging_sent_entries_updates_one_and_deletes_the_other_last() {
     let second = store.next_submission("mock", T0).unwrap().unwrap();
     assert_eq!(second.action, SubmitAction::Delete("r2".into()));
 
-    // Once the deletion is submitted the edit can't be undone.
-    assert!(matches!(store.undo_last_edit(T0).unwrap(), Undo::Blocked(_)));
+    // Undone before the deletion goes out: r2 is kept, r1 gets its values back.
+    assert!(matches!(store.undo_last_edit(T0).unwrap(), Undo::Undone(_)));
+    for (id, rid) in [(a, "r1"), (b, "r2")] {
+        let s = record_of(&store, id);
+        assert_eq!((s.status, s.remote_id.as_deref()), (SubmitStatus::Resync, Some(rid)));
+    }
 }
 
 #[test]
@@ -2021,4 +2025,484 @@ fn undoing_a_switch_keeps_a_session_that_was_changed_or_sent() {
         assert_eq!(store.load_state().unwrap(), TimerState::Running(resumed));
         assert_eq!(store.session_count().unwrap(), 1, "{change}");
     }
+}
+
+// ---- Undo and redo of edits that reached the provider --------------------------
+
+/// The provider's side: entry id → (task, start in minutes from `T0`, minutes).
+#[derive(Default)]
+struct Remote {
+    entries: std::collections::BTreeMap<String, (String, i64, i64)>,
+    logged: usize,
+}
+
+impl Remote {
+    fn put(&mut self, id: &str, e: &quarter_core::TimeEntry) {
+        let start = (e.started_at - T0) / MINUTE;
+        self.entries.insert(id.into(), (e.task_id.clone(), start, e.minutes));
+    }
+
+    /// Answers one request as the app does.
+    fn step(&mut self, store: &mut Store) -> bool {
+        let Some(sub) = store.next_submission("mock", T0).unwrap() else { return false };
+        assert!(store.mark_sending(sub.session_id).unwrap());
+        match sub.action {
+            SubmitAction::Log { .. } => {
+                self.logged += 1;
+                let id = format!("r{}", self.logged);
+                self.put(&id, &sub.entry);
+                store.mark_sent(sub.session_id, &id, T0).unwrap();
+            }
+            SubmitAction::Update(id) => {
+                assert!(self.entries.contains_key(&id), "update of a missing entry {id}");
+                self.put(&id, &sub.entry);
+                store.mark_updated(sub.session_id, T0).unwrap();
+            }
+            SubmitAction::Delete(id) => {
+                self.entries.remove(&id);
+                store.mark_deleted(sub.session_id).unwrap();
+            }
+        }
+        true
+    }
+
+    fn sync(&mut self, store: &mut Store) {
+        while self.step(store) {}
+    }
+
+    /// (start, minutes) of every entry, in order.
+    fn spans(&self) -> Vec<(i64, i64)> {
+        let mut v: Vec<_> = self.entries.values().map(|(_, s, m)| (*s, *m)).collect();
+        v.sort_unstable();
+        v
+    }
+}
+
+fn draft_span(store: &mut Store, task: TaskId, from: i64, minutes: i64) -> i64 {
+    let mut t = Tracker::new(TrackerConfig::default(), TimerState::Idle);
+    let start = T0 + from * MINUTE;
+    store.apply(&t.start(task, start).unwrap(), label, DRAFTS).unwrap();
+    store.apply(&t.stop(start + minutes * MINUTE).unwrap(), label, DRAFTS).unwrap().unwrap()
+}
+
+/// (start, status) of every visible session, in order.
+fn visible(store: &Store) -> Vec<(i64, SubmitStatus)> {
+    let rows = store.recent_sessions(50).unwrap();
+    rows.iter().rev().map(|s| ((s.started_at - T0) / MINUTE, s.status)).collect()
+}
+
+fn submit_edit(store: &mut Store, from: i64) {
+    let id = created_at(store, from).id;
+    store.queue(&store.with_edit_siblings(&[id]).unwrap()).unwrap();
+}
+
+const FIVE: [(i64, i64); 5] = [(0, 30), (30, 30), (60, 30), (90, 30), (120, 30)];
+
+/// Five entries merged into one; `sent` before the merge.
+fn merged_five(store: &mut Store, remote: &mut Remote, t: TaskId, sent: bool) -> Vec<i64> {
+    let ids: Vec<i64> = FIVE.iter().map(|&(s, m)| draft_span(store, t, s, m)).collect();
+    if sent {
+        store.queue(&ids).unwrap();
+        remote.sync(store);
+    }
+    store.apply_edit(&edit_input(&ids, &[piece(t, 0, 150, &ids)])).unwrap().unwrap();
+    ids
+}
+
+#[test]
+fn a_synced_merge_can_be_undone_and_redone_repeatedly() {
+    for sent in [true, false] {
+        let (mut store, t1, _) = seeded();
+        let mut remote = Remote::default();
+        let ids = merged_five(&mut store, &mut remote, t1, sent);
+        submit_edit(&mut store, 0);
+        remote.sync(&mut store);
+        assert_eq!(remote.spans(), [(0, 150)]);
+
+        for _ in 0..3 {
+            assert!(matches!(store.undo_last_edit(T0).unwrap(), Undo::Undone(_)));
+            remote.sync(&mut store);
+            assert_eq!(remote.spans(), FIVE, "sent before: {sent}");
+            assert_eq!(visible(&store), FIVE.map(|(s, _)| (s, SubmitStatus::Sent)));
+            assert!(ids.iter().all(|id| status(&store, *id) == SubmitStatus::Sent));
+
+            assert!(matches!(store.redo_last_edit().unwrap(), Undo::Redone(_)));
+            remote.sync(&mut store);
+            assert_eq!(remote.spans(), [(0, 150)]);
+            assert_eq!(visible(&store), [(0, SubmitStatus::Sent)]);
+        }
+        assert_eq!(store.redo_last_edit().unwrap(), Undo::Nothing);
+    }
+}
+
+#[test]
+fn undo_and_redo_between_any_two_requests_leave_no_duplicates() {
+    // Undo after `a` requests of the merge, redo after `b` of the undo.
+    for a in 0..=5 {
+        for b in 0..=6 {
+            let (mut store, t1, _) = seeded();
+            let mut remote = Remote::default();
+            merged_five(&mut store, &mut remote, t1, true);
+            submit_edit(&mut store, 0);
+            (0..a).for_each(|_| _ = remote.step(&mut store));
+            assert!(matches!(store.undo_last_edit(T0).unwrap(), Undo::Undone(_)), "{a} {b}");
+            (0..b).for_each(|_| _ = remote.step(&mut store));
+            assert!(matches!(store.redo_last_edit().unwrap(), Undo::Redone(_)), "{a} {b}");
+            remote.sync(&mut store);
+            assert_eq!(remote.spans(), [(0, 150)], "{a} {b}");
+            store.undo_last_edit(T0).unwrap();
+            remote.sync(&mut store);
+            assert_eq!(remote.spans(), FIVE, "{a} {b}");
+        }
+    }
+}
+
+#[test]
+fn a_synced_split_and_a_synced_move_can_be_undone_and_redone() {
+    let (mut store, t1, _) = seeded();
+    let t2 =
+        store.load_catalog("mock").unwrap().tasks.iter().find(|t| t.name == "Copy").unwrap().id;
+    let mut remote = Remote::default();
+    let id = draft_span(&mut store, t1, 0, 60);
+    store.queue(&[id]).unwrap();
+    remote.sync(&mut store);
+    let before = remote.entries.clone();
+    let created = [piece(t1, 0, 30, &[id]), piece(t2, 30, 60, &[id])];
+    store.apply_edit(&edit_input(&[id], &created)).unwrap().unwrap();
+    submit_edit(&mut store, 0);
+    remote.sync(&mut store);
+    let tasks = |r: &Remote| r.entries.values().cloned().collect::<Vec<_>>();
+    let after = tasks(&remote);
+    assert_eq!(after.len(), 2);
+
+    store.undo_last_edit(T0).unwrap();
+    remote.sync(&mut store);
+    assert_eq!(remote.entries, before, "the same remote entry, as it was");
+    assert_eq!(visible(&store), [(0, SubmitStatus::Sent)], "the deleted half is hidden");
+    store.redo_last_edit().unwrap();
+    remote.sync(&mut store);
+    assert_eq!(tasks(&remote), after);
+}
+
+#[test]
+fn undoing_an_unsubmitted_edit_sends_nothing_and_redo_stages_it_again() {
+    let (mut store, t1, _) = seeded();
+    let mut remote = Remote::default();
+    merged_five(&mut store, &mut remote, t1, true);
+    let staged = visible(&store);
+    store.undo_last_edit(T0).unwrap();
+    assert_eq!(visible(&store), FIVE.map(|(s, _)| (s, SubmitStatus::Sent)));
+    assert_eq!(store.outbox_len("mock").unwrap(), 0);
+    store.redo_last_edit().unwrap();
+    assert_eq!(visible(&store), staged);
+    assert_eq!(store.outbox_len("mock").unwrap(), 0);
+}
+
+#[test]
+fn undo_waits_for_a_request_in_flight() {
+    let (mut store, t1, _) = seeded();
+    let mut remote = Remote::default();
+    merged_five(&mut store, &mut remote, t1, true);
+    submit_edit(&mut store, 0);
+    let sub = store.next_submission("mock", T0).unwrap().unwrap();
+    store.mark_sending(sub.session_id).unwrap();
+    assert!(matches!(store.undo_last_edit(T0).unwrap(), Undo::Blocked(_)));
+    // The answer never came: the update may have landed, so undo sends the
+    // original values rather than assuming the old ones are still there.
+    remote.put("r1", &sub.entry);
+    store.mark_retry(sub.session_id, "timeout", T0, true).unwrap();
+    assert!(matches!(store.undo_last_edit(T0).unwrap(), Undo::Undone(_)));
+    remote.sync(&mut store);
+    assert_eq!(remote.spans(), FIVE);
+
+    // A deletion that may have landed has to be settled first.
+    store.redo_last_edit().unwrap();
+    remote.step(&mut store);
+    let sub = store.next_submission("mock", T0).unwrap().unwrap();
+    assert!(matches!(sub.action, SubmitAction::Delete(_)));
+    store.mark_sending(sub.session_id).unwrap();
+    store.mark_retry(sub.session_id, "timeout", T0, true).unwrap();
+    assert!(matches!(store.undo_last_edit(T0).unwrap(), Undo::Blocked(_)));
+    remote.sync(&mut store);
+    assert!(matches!(store.undo_last_edit(T0).unwrap(), Undo::Undone(_)));
+    remote.sync(&mut store);
+    assert_eq!(remote.spans(), FIVE);
+}
+
+#[test]
+fn undo_sends_the_originals_when_the_submitted_result_was_edited_again() {
+    let (mut store, t1, _) = seeded();
+    let mut remote = Remote::default();
+    merged_five(&mut store, &mut remote, t1, true);
+    submit_edit(&mut store, 0);
+    remote.sync(&mut store);
+    let merged = created_at(&store, 0).id;
+    store.edit_session(merged, HOUR, "later", false).unwrap();
+    assert_eq!(status(&store, merged), SubmitStatus::Edited);
+    store.undo_last_edit(T0).unwrap();
+    remote.sync(&mut store);
+    assert_eq!(remote.spans(), FIVE);
+}
+
+#[test]
+fn chained_edits_undo_and_redo_in_order_and_a_new_edit_ends_redo() {
+    let (mut store, t1, _) = seeded();
+    let mut remote = Remote::default();
+    let ids: Vec<i64> = FIVE[..3].iter().map(|&(s, m)| draft_span(&mut store, t1, s, m)).collect();
+    store.queue(&ids).unwrap();
+    remote.sync(&mut store);
+    store.apply_edit(&edit_input(&ids[..2], &[piece(t1, 0, 60, &ids[..2])])).unwrap().unwrap();
+    submit_edit(&mut store, 0);
+    remote.sync(&mut store);
+    let pair = [created_at(&store, 0).id, ids[2]];
+    store.apply_edit(&edit_input(&pair, &[piece(t1, 0, 90, &pair)])).unwrap().unwrap();
+    submit_edit(&mut store, 0);
+    remote.sync(&mut store);
+
+    let steps: [&[(i64, i64)]; 3] = [&[(0, 90)], &[(0, 60), (60, 30)], &FIVE[..3]];
+    for want in &steps[1..] {
+        store.undo_last_edit(T0).unwrap();
+        remote.sync(&mut store);
+        assert_eq!(remote.spans(), *want);
+    }
+    for want in [steps[1], steps[0]] {
+        store.redo_last_edit().unwrap();
+        remote.sync(&mut store);
+        assert_eq!(remote.spans(), want);
+    }
+    store.undo_last_edit(T0).unwrap();
+    store.undo_last_edit(T0).unwrap();
+    // Undone while its reversal is still queued, then edited differently.
+    remote.sync(&mut store);
+    store.apply_edit(&edit_input(&ids[1..], &[piece(t1, 30, 90, &ids[1..])])).unwrap().unwrap();
+    assert_eq!(store.redo_last_edit().unwrap(), Undo::Nothing);
+    store.undo_last_edit(T0).unwrap();
+    remote.sync(&mut store);
+    assert_eq!(remote.spans(), FIVE[..3]);
+}
+
+#[test]
+fn after_undo_restored_drafts_are_submitted_one_by_one() {
+    let (mut store, t1, _) = seeded();
+    let mut remote = Remote::default();
+    let ids = merged_five(&mut store, &mut remote, t1, false);
+    store.undo_last_edit(T0).unwrap();
+    assert_eq!(store.with_edit_siblings(&ids[..1]).unwrap(), ids[..1]);
+    store.queue(&ids[..1]).unwrap();
+    remote.sync(&mut store);
+    // Redo takes over what was sent meanwhile instead of logging it twice.
+    store.redo_last_edit().unwrap();
+    submit_edit(&mut store, 0);
+    remote.sync(&mut store);
+    assert_eq!(remote.spans(), [(0, 150)]);
+}
+
+#[test]
+fn a_merge_synced_by_an_older_version_can_be_undone() {
+    let (mut store, t1, _) = seeded();
+    let mut remote = Remote::default();
+    merged_five(&mut store, &mut remote, t1, true);
+    submit_edit(&mut store, 0);
+    remote.sync(&mut store);
+    // Versions up to 0.4.1 showed originals deleted remotely as discarded.
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET status = 'discarded'
+             WHERE superseded_by IS NOT NULL AND prev_remote_id IS NULL",
+            [],
+        )
+        .unwrap();
+    assert_eq!(visible(&store).len(), 5);
+    assert!(matches!(store.undo_last_edit(T0).unwrap(), Undo::Undone(_)));
+    remote.sync(&mut store);
+    assert_eq!(remote.spans(), FIVE);
+    store.redo_last_edit().unwrap();
+    remote.sync(&mut store);
+    assert_eq!(remote.spans(), [(0, 150)]);
+    assert_eq!(visible(&store), [(0, SubmitStatus::Sent)]);
+}
+
+// ---- Consolidating short entries ---------------------------------------------------
+
+const UP_15: quarter_core::MergeRule<'static> = quarter_core::MergeRule {
+    rounding: quarter_core::RoundingPolicy {
+        increment_ms: 15 * MINUTE,
+        mode: quarter_core::RoundingMode::Up,
+    },
+    align_ms: 0,
+    utc_offset_ms: &|_| 0,
+};
+
+/// [`seeded`] with a task in the other project: `(store, t1, t2, other)`.
+fn two_projects() -> (Store, TaskId, TaskId, TaskId) {
+    let (mut store, t1, _) = seeded();
+    store.sync_project_tasks("mock", "p2", &[rt("t3", "p2", "Other", true)], T0).unwrap();
+    let cat = store.load_catalog("mock").unwrap();
+    let id = |name: &str| cat.tasks.iter().find(|t| t.name == name).unwrap().id;
+    (store, t1, id("Copy"), id("Other"))
+}
+
+/// Tracks `task` for `minutes`, `from` minutes after T0, rounding up.
+fn short(store: &mut Store, task: TaskId, from: i64, minutes: i64, new: NewSessions<'_>) -> i64 {
+    let config = TrackerConfig { rounding: UP_15.rounding, ..TrackerConfig::default() };
+    let mut t = Tracker::new(config, TimerState::Idle);
+    let start = T0 + from * MINUTE;
+    store.apply(&t.start(task, start).unwrap(), label, new).unwrap();
+    store.apply(&t.stop(start + minutes * MINUTE).unwrap(), label, new).unwrap().unwrap()
+}
+
+fn send(store: &mut Store, id: i64, rid: &str) {
+    store.queue(&[id]).unwrap();
+    assert!(store.mark_sending(id).unwrap());
+    store.mark_sent(id, rid, T0).unwrap();
+}
+
+fn consolidated(store: &mut Store, id: i64) -> i64 {
+    match store.consolidate(id, &UP_15, T0).unwrap() {
+        Consolidation::Done { session, .. } => session,
+        other => panic!("not consolidated: {other:?}"),
+    }
+}
+
+fn visible_ids(store: &Store) -> Vec<i64> {
+    store.recent_sessions(50).unwrap().iter().map(|s| s.id).collect()
+}
+
+#[test]
+fn short_entries_of_a_project_are_billed_once_on_the_newer_task() {
+    let (mut store, t1, t2, _) = two_projects();
+    let a = short(&mut store, t1, 0, 6, DRAFTS);
+    let b = short(&mut store, t2, 6, 7, DRAFTS);
+    store.set_note(a, "hero").unwrap();
+    store.set_note(b, "copy").unwrap();
+    let before = (record_of(&store, b), record_of(&store, a));
+    let m = consolidated(&mut store, b);
+
+    let r = record_of(&store, m);
+    assert_eq!((r.task_id, r.task_name.as_str()), (t2, "Copy"));
+    assert_eq!((r.started_at, r.actual_ms, r.billable_ms), (T0, 13 * MINUTE, 15 * MINUTE));
+    assert_eq!((r.note.as_str(), r.status), ("hero; copy", SubmitStatus::Draft));
+    assert_eq!(visible_ids(&store), [m]);
+    assert_eq!((store.successor(a).unwrap(), store.successor(b).unwrap()), (m, m));
+
+    assert!(matches!(store.undo_last_edit(T0).unwrap(), Undo::Undone(_)));
+    assert_eq!((record_of(&store, b), record_of(&store, a)), before);
+    assert_eq!(store.successor(a).unwrap(), a);
+    assert!(matches!(store.redo_last_edit().unwrap(), Undo::Redone(_)));
+    assert_eq!(visible_ids(&store), [m]);
+}
+
+#[test]
+fn short_entries_that_do_not_belong_together_stay_apart() {
+    let (mut store, t1, t2, other) = two_projects();
+    let apart = |store: &mut Store, id| {
+        assert_eq!(store.consolidate(id, &UP_15, T0).unwrap(), Consolidation::None);
+    };
+    short(&mut store, t1, 0, 6, DRAFTS);
+    let x = short(&mut store, other, 6, 1, DRAFTS);
+    apart(&mut store, x);
+    let b = short(&mut store, t2, 7, 2, DRAFTS);
+    apart(&mut store, b); // another project in between
+
+    // Billable time set by hand.
+    let c = short(&mut store, t1, 9, 2, DRAFTS);
+    store.edit_session(b, 30 * MINUTE, "", false).unwrap();
+    apart(&mut store, c);
+    // Only one is billable.
+    store.edit_session(b, 15 * MINUTE, "", false).unwrap();
+    store.set_billable(b, false, false).unwrap();
+    apart(&mut store, c);
+    store.set_billable(b, true, false).unwrap();
+    consolidated(&mut store, c);
+}
+
+#[test]
+fn a_third_entry_joins_while_the_total_fits() {
+    let (mut store, t1, t2, _) = two_projects();
+    let a = short(&mut store, t1, 0, 4, DRAFTS);
+    let b = short(&mut store, t2, 4, 5, DRAFTS);
+    let ab = consolidated(&mut store, b);
+    let c = short(&mut store, t1, 9, 6, DRAFTS);
+    let abc = consolidated(&mut store, c);
+    assert_eq!(record_of(&store, abc).billable_ms, 15 * MINUTE);
+    assert_eq!(store.successor(a).unwrap(), abc);
+    let d = short(&mut store, t2, 15, 1, DRAFTS);
+    assert_eq!(store.consolidate(d, &UP_15, T0).unwrap(), Consolidation::None);
+    // Undo takes back one step, and it is not repeated for the next entry.
+    store.undo_last_edit(T0).unwrap();
+    assert_eq!(visible_ids(&store), [d, c, ab]);
+}
+
+#[test]
+fn consolidating_a_sent_entry_corrects_the_provider() {
+    let (mut store, t1, t2, _) = two_projects();
+    let a = short(&mut store, t1, 0, 4, AUTO);
+    send(&mut store, a, "r1");
+    let b = short(&mut store, t2, 4, 5, AUTO);
+    let Consolidation::Done { session: m, replaced, submit } =
+        store.consolidate(b, &UP_15, T0).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!((replaced, submit), ([a, b], true));
+    // A third joins before any of that is submitted: the deletion of r1
+    // still goes out with the result.
+    let c = short(&mut store, t2, 9, 3, AUTO);
+    let m2 = consolidated(&mut store, c);
+    assert_eq!(store.successor(m).unwrap(), m2);
+    store.queue(&store.with_edit_siblings(&[m2]).unwrap()).unwrap();
+
+    let sub = store.next_submission("mock", T0).unwrap().unwrap();
+    assert_eq!((sub.session_id, sub.entry.minutes), (m2, 15));
+    assert_eq!(sub.action, SubmitAction::Log { uncertain: false });
+    send(&mut store, m2, "r2");
+    let sub = store.next_submission("mock", T0).unwrap().unwrap();
+    assert_eq!((sub.session_id, sub.action), (a, SubmitAction::Delete("r1".into())));
+}
+
+#[test]
+fn a_sent_entry_of_the_same_task_is_updated_and_takes_a_late_note() {
+    let (mut store, t1, ..) = two_projects();
+    let a = short(&mut store, t1, 0, 6, AUTO);
+    send(&mut store, a, "r1");
+    let b = short(&mut store, t1, 8, 6, DRAFTS);
+    let m = consolidated(&mut store, b);
+    assert_eq!(record_of(&store, m).status, SubmitStatus::Edited);
+    assert!(store.add_note(m, "late").unwrap());
+    assert!(store.add_note(m, "more").unwrap());
+    store.queue(&[m]).unwrap();
+    let sub = store.next_submission("mock", T0).unwrap().unwrap();
+    assert_eq!(sub.action, SubmitAction::Update("r1".into()));
+    assert_eq!(sub.entry.description, "late; more");
+}
+
+#[test]
+fn consolidation_waits_for_a_request_in_flight() {
+    let (mut store, t1, t2, _) = two_projects();
+    let a = short(&mut store, t1, 0, 6, AUTO);
+    assert!(store.mark_sending(a).unwrap());
+    let b = short(&mut store, t2, 6, 7, AUTO);
+    assert_eq!(store.consolidate(b, &UP_15, T0).unwrap(), Consolidation::Blocked);
+    assert_eq!(visible_ids(&store), [b, a]);
+    store.mark_sent(a, "r1", T0).unwrap();
+    consolidated(&mut store, b);
+}
+
+#[test]
+fn used_before_needs_settings_or_tracked_time() {
+    let mut store = Store::open_in_memory().unwrap();
+    assert!(!store.used_before().unwrap());
+    store.set_setting("ai.host_id", "x").unwrap();
+    assert!(!store.used_before().unwrap());
+    store.set_setting("provider", "local").unwrap();
+    assert!(store.used_before().unwrap());
+}
+
+#[test]
+fn one_tracked_session_counts_as_used_before() {
+    let (mut store, t1, _) = seeded();
+    assert!(!store.used_before().unwrap());
+    record(&mut store, t1, 30, DRAFTS);
+    assert!(store.used_before().unwrap());
 }

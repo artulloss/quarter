@@ -66,8 +66,9 @@ const FIXED_KEYS: &[&str] = &[
     "pagedown",
 ];
 
-/// Every key bound by `text_input::bind_keys` (both contexts), except ⌘Z: a
-/// field with nothing to undo passes it on, so a window can use it too.
+/// Every key bound by `text_input::bind_keys` (both contexts), except ⌘Z and
+/// ⇧⌘Z: a field with nothing to undo or redo passes them on, so a window can
+/// use them too.
 const TEXT_KEYS: &[&str] = &[
     "backspace",
     "delete",
@@ -95,7 +96,6 @@ const TEXT_KEYS: &[&str] = &[
     "cmd-v",
     "cmd-c",
     "cmd-x",
-    "cmd-shift-z",
     "enter",
     "shift-enter",
     "up",
@@ -123,7 +123,10 @@ macro_rules! entry {
     };
 }
 
-use crate::{email_view as ev, history as hi, palette as pa, settings_view as se, task_view as tv};
+use crate::{
+    email_view as ev, history as hi, onboarding as ob, palette as pa, settings_view as se,
+    task_view as tv,
+};
 
 pub static ENTRIES: &[Entry] = &[
     // Palette
@@ -337,6 +340,16 @@ pub static ENTRIES: &[Entry] = &[
         ["cmd-z"],
         true,
         hi::UndoEdit
+    ),
+    entry!(
+        "review.redo",
+        Review,
+        "Redo edit",
+        hi::TABLE_CONTEXT,
+        [],
+        ["cmd-shift-z"],
+        true,
+        hi::RedoEdit
     ),
     entry!(
         "review.open_task",
@@ -664,6 +677,7 @@ pub static ENTRIES: &[Entry] = &[
         false,
         se::PrevTab
     ),
+    entry!("onboarding.back", Settings, "Setup: back", ob::CONTEXT, [], ["cmd-["], false, ob::Back),
     entry!("settings.next_field", Settings, "", se::CONTEXT, ["tab"], [], false, se::NextField),
     entry!(
         "settings.prev_field",
@@ -1262,9 +1276,10 @@ mod tests {
     fn binding_count_matches_old_bind_keys() {
         // 103 before context awareness added pin, not-this, the Context tab
         // and the three Review Time suggestion keys; 109 before ↓ opened the
-        // email window's due date calendar.
+        // email window's due date calendar; 111 before first-launch setup
+        // got its Back key.
         let cx = gpui::TestAppContext::single();
-        assert_eq!(cx.read(|cx| bindings(&Overrides::default(), cx).len()), 110);
+        assert_eq!(cx.read(|cx| bindings(&Overrides::default(), cx).len()), 112);
     }
 
     #[test]

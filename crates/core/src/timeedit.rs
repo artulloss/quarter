@@ -17,7 +17,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use serde_json::Value;
 
-use crate::{MINUTE, Millis, SECOND, TaskId};
+use crate::{MINUTE, MergeCandidate, MergeRule, Millis, SECOND, TaskId};
 
 /// Pieces shorter than this are dropped (same floor as the tracker's
 /// minimum session length).
@@ -80,7 +80,8 @@ pub enum Op {
         entry: i64,
         at: Millis,
     },
-    /// Combine entries of the same task into one.
+    /// Combine consecutive entries of the same task into one; [`MergeRule`]
+    /// says how close together they must be.
     Merge {
         entries: Vec<i64>,
         note: Option<String>,
@@ -111,6 +112,8 @@ pub struct Context<'a> {
     pub running: Option<(TaskId, Millis)>,
     /// Write times in error messages as `2:05 PM` rather than `14:05`.
     pub twelve_hour: bool,
+    /// Which entries may be merged.
+    pub merge: MergeRule<'a>,
     /// Resolves [`TaskRef`]s; `None` = no such task.
     pub resolve: &'a dyn Fn(&TaskRef) -> Option<TaskId>,
 }
@@ -277,7 +280,16 @@ fn apply(ctx: &Context<'_>, pieces: &mut Vec<Piece>, op: &Op) -> Result<(), Stri
                 _ => None,
             };
             check_ids(pieces, entries)?;
-            let hit: Vec<usize> = (0..pieces.len())
+            // Times in an edit are whole minutes, but entries end on a second:
+            // one that ends at 14:01:51 is shown as ending at 14:01. So a time
+            // in an entry's last minute means the entry's end; taken literally
+            // it would leave the odd seconds behind as an entry of their own.
+            let at_end_of = |t: Millis, p: &Piece| {
+                t < p.end
+                    && (t - ctx.day_start).div_euclid(MINUTE)
+                        == (p.end - ctx.day_start).div_euclid(MINUTE)
+            };
+            let mut hit: Vec<usize> = (0..pieces.len())
                 .filter(|&i| {
                     let p = &pieces[i];
                     p.start < *end
@@ -285,6 +297,14 @@ fn apply(ctx: &Context<'_>, pieces: &mut Vec<Piece>, op: &Op) -> Result<(), Stri
                         && (entries.is_empty() || p.sources.iter().any(|s| entries.contains(s)))
                 })
                 .collect();
+            // A range from an entry's end is about what follows it, if anything.
+            let follows = |i: &usize| {
+                let p = &pieces[*i];
+                !(p.start < *start && at_end_of(*start, p))
+            };
+            if hit.iter().any(follows) {
+                hit.retain(follows);
+            }
             if hit.is_empty() {
                 return Err(format!("no entry between {} and {}", hm(*start), hm(*end)));
             }
@@ -294,7 +314,8 @@ fn apply(ctx: &Context<'_>, pieces: &mut Vec<Piece>, op: &Op) -> Result<(), Stri
             let mut out = Vec::new();
             for i in hit.iter().rev() {
                 let p = pieces.remove(*i);
-                let (cut_start, cut_end) = (p.start.max(*start), p.end.min(*end));
+                let cut_start = p.start.max(*start);
+                let cut_end = if at_end_of(*end, &p) { p.end } else { p.end.min(*end) };
                 for (s, e) in [(p.start, cut_start), (cut_end, p.end)] {
                     if e - s >= MIN_PIECE {
                         out.push(Piece {
@@ -379,6 +400,7 @@ fn apply(ctx: &Context<'_>, pieces: &mut Vec<Piece>, op: &Op) -> Result<(), Stri
                     "only entries of the same task can be merged; change the task first".into()
                 );
             }
+            check_mergeable(ctx, pieces, &hit)?;
             let mut parts: Vec<Piece> = hit.iter().rev().map(|&i| pieces.remove(i)).collect();
             parts.sort_by_key(|p| p.start);
             let start = parts[0].start;
@@ -450,6 +472,31 @@ fn apply(ctx: &Context<'_>, pieces: &mut Vec<Piece>, op: &Op) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+/// `hit` (indices into `pieces`) must be neighbours in one mergeable run.
+fn check_mergeable(ctx: &Context<'_>, pieces: &[Piece], hit: &[usize]) -> Result<(), String> {
+    let candidates: Vec<MergeCandidate> = pieces
+        .iter()
+        .map(|p| MergeCandidate {
+            id: p.sources.first().copied().unwrap_or(0),
+            task_id: p.task_id,
+            started_at: p.start,
+            ended_at: p.end,
+            locked: p.locked,
+        })
+        .collect();
+    let together = ctx
+        .merge
+        .runs(&candidates)
+        .iter()
+        .any(|run| run.windows(hit.len()).any(|w| w.iter().all(|i| hit.contains(i))));
+    if together {
+        return Ok(());
+    }
+    Err("only consecutive entries can be merged, with no other entry between them and at most \
+         half the rounding interval between their tracked or rounded times"
+        .into())
 }
 
 fn check_ids(pieces: &[Piece], ids: &[i64]) -> Result<(), String> {
@@ -721,11 +768,17 @@ pub fn extract_json(text: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::HOUR;
+    use crate::{HOUR, RoundingMode, RoundingPolicy};
 
     const DAY: Millis = 1_796_256_000_000; // a UTC midnight
     const A: TaskId = TaskId(1);
     const B: TaskId = TaskId(2);
+
+    const MERGE_15: MergeRule<'static> = MergeRule {
+        rounding: RoundingPolicy { increment_ms: 15 * MINUTE, mode: RoundingMode::Up },
+        align_ms: 15 * MINUTE,
+        utc_offset_ms: &|_| 0,
+    };
 
     fn at(h: i64, m: i64) -> Millis {
         DAY + h * HOUR + m * MINUTE
@@ -799,6 +852,55 @@ mod tests {
         );
     }
 
+    /// An entry whose times have seconds, like tracked ones do.
+    fn tracked(id: i64, from: (i64, i64, i64), to: (i64, i64, i64)) -> Entry {
+        Entry {
+            started_at: at(from.0, from.1) + from.2 * SECOND,
+            ended_at: at(to.0, to.1) + to.2 * SECOND,
+            ..entry(id, A, (0, 0), (0, 0), "")
+        }
+    }
+
+    fn move_range(start: Millis, end: Millis) -> Op {
+        Op::MoveRange { start, end, entries: vec![], task: TaskRef::Id(B), note: None }
+    }
+
+    fn exact_spans(p: &Plan) -> Vec<(TaskId, Millis, Millis)> {
+        p.created.iter().map(|e| (e.task_id, e.started_at, e.ended_at)).collect()
+    }
+
+    #[test]
+    fn a_range_to_the_end_of_an_entry_takes_its_last_seconds() {
+        let e = tracked(1, (13, 17, 5), (14, 1, 51));
+        let (start, end) = (e.started_at, e.ended_at);
+        let es = [e];
+        // The assistant sees the end as 14:01.
+        let p = run(&es, &[move_range(at(13, 31), at(14, 1))]).unwrap();
+        assert_eq!(exact_spans(&p), vec![(A, start, at(13, 31)), (B, at(13, 31), end)]);
+
+        let remove = Op::RemoveRange { start: at(13, 31), end: at(14, 1), entries: vec![] };
+        let p = run(&es, &[remove]).unwrap();
+        assert_eq!(exact_spans(&p), vec![(A, start, at(13, 31))]);
+
+        // A range that ends a minute earlier still leaves the rest.
+        let p = run(&es, &[move_range(at(13, 31), at(14, 0))]).unwrap();
+        assert_eq!(p.created.len(), 3);
+        assert_eq!(exact_spans(&p)[2], (A, at(14, 0), end));
+    }
+
+    #[test]
+    fn a_range_from_the_end_of_an_entry_leaves_that_entry_alone() {
+        let es = [tracked(1, (9, 0, 0), (10, 15, 30)), tracked(2, (10, 15, 30), (11, 0, 10))];
+        let (mid, end) = (es[1].started_at, es[1].ended_at);
+        let p = run(&es, &[move_range(at(10, 15), at(11, 0))]).unwrap();
+        assert_eq!(p.superseded, vec![2]);
+        assert_eq!(exact_spans(&p), vec![(B, mid, end)]);
+
+        // With nothing else in the range, the last seconds are what was meant.
+        let p = run(&es[..1], &[move_range(at(10, 15), at(10, 16))]).unwrap();
+        assert_eq!(exact_spans(&p), vec![(A, at(9, 0), at(10, 15)), (B, at(10, 15), mid)]);
+    }
+
     #[test]
     fn edits_of_drafts_have_no_provider_labels() {
         let p = run(&[entry(1, A, (9, 0), (10, 0), "")], &[Op::Split { entry: 1, at: at(9, 30) }])
@@ -821,6 +923,7 @@ mod tests {
             day_start: DAY,
             running: None,
             twelve_hour: false,
+            merge: MERGE_15,
             resolve: &resolve,
         };
         plan(&ctx, ops)
@@ -876,13 +979,41 @@ mod tests {
 
     #[test]
     fn merge_makes_one_contiguous_entry_with_combined_notes() {
-        let es = [entry(1, A, (9, 0), (9, 30), "a"), entry(2, A, (9, 40), (10, 0), "b")];
+        let es = [entry(1, A, (9, 0), (9, 30), "a"), entry(2, A, (9, 37), (9, 57), "b")];
         let p = run(&es, &[Op::Merge { entries: vec![1, 2], note: None }]).unwrap();
         assert_eq!(p.superseded, vec![1, 2]);
         assert_eq!(p.created.len(), 1);
         let m = &p.created[0];
         assert_eq!((m.started_at, m.ended_at), (at(9, 0), at(9, 50)));
         assert_eq!((m.note.as_str(), m.sources.clone()), ("a; b", vec![1, 2]));
+    }
+
+    #[test]
+    fn merge_keeps_the_tracked_duration_not_the_gap() {
+        let es = [entry(1, A, (9, 0), (9, 7), ""), entry(2, A, (9, 22), (9, 30), "")];
+        let p = run(&es, &[Op::Merge { entries: vec![1, 2], note: None }]).unwrap();
+        assert_eq!(exact_spans(&p), vec![(A, at(9, 0), at(9, 15))]);
+        assert_eq!(p.created[0].billable_ms, None);
+    }
+
+    #[test]
+    fn merge_refuses_separate_sessions_and_skipped_entries() {
+        let merge =
+            |es: &[Entry], ids: &[i64]| run(es, &[Op::Merge { entries: ids.to_vec(), note: None }]);
+        let far = [entry(1, A, (9, 0), (9, 7), ""), entry(2, A, (13, 0), (13, 30), "")];
+        let err = merge(&far, &[1, 2]).unwrap_err();
+        assert!(err[0].contains("only consecutive entries"), "{err:?}");
+
+        // 9:00–9:05, 9:05–9:10, 9:10–9:20: close enough, but 2 is between.
+        for between in [B, A] {
+            let es = [
+                entry(1, A, (9, 0), (9, 5), ""),
+                entry(2, between, (9, 5), (9, 10), ""),
+                entry(3, A, (9, 10), (9, 20), ""),
+            ];
+            let err = merge(&es, &[1, 3]).unwrap_err();
+            assert!(err[0].contains("only consecutive entries"), "{err:?}");
+        }
     }
 
     #[test]
@@ -942,6 +1073,7 @@ mod tests {
             day_start: DAY,
             running: Some((A, at(10, 0))),
             twelve_hour: false,
+            merge: MERGE_15,
             resolve: &resolve,
         };
         let add = Op::Add {

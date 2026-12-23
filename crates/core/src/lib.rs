@@ -7,6 +7,7 @@
 pub mod catalog;
 pub mod context;
 pub mod format;
+pub mod merge;
 pub mod mock;
 pub mod provider;
 pub mod rounding;
@@ -22,6 +23,7 @@ pub const MINUTE: Millis = 60 * SECOND;
 pub const HOUR: Millis = 60 * MINUTE;
 
 pub use catalog::{Catalog, Project, ProjectId, Task, TaskId};
+pub use merge::{MergeCandidate, MergeRule};
 pub use mock::{MockProvider, mock_catalog, mock_tasks};
 pub use provider::{
     Attachment, Comment, Identity, NewTask, Provider, ProviderError, ProviderResult, RemoteProject,

@@ -66,6 +66,30 @@ impl WebTextSystem {
         }
     }
 
+    /// QUARTER PATCH: a family the page has not added resolves to the first
+    /// added family that can be a primary font, as a desktop resolves it to
+    /// a default font. GPUI panics when neither the family nor one of its
+    /// fixed fallbacks (Helvetica, Arial, DejaVu Sans...) resolves, and a
+    /// page bundles only its own fonts, so asking whether a font exists
+    /// (GPUI Kit does for its monospace default) would otherwise end the app.
+    fn native_font_id_or_default(&self, font: &Font) -> Result<FontId> {
+        let error = match self.native.font_id(font) {
+            Ok(font_id) => return Ok(font_id),
+            Err(error) => error,
+        };
+        for family in self.native.all_font_names() {
+            if family == font.family.as_ref() {
+                continue;
+            }
+            let fallback = Font { family: family.into(), ..font.clone() };
+            if let Ok(font_id) = self.native.font_id(&fallback) {
+                log::debug!("font family {:?} is not on the page: {error:#}", font.family);
+                return Ok(font_id);
+            }
+        }
+        Err(error)
+    }
+
     fn canvas_font(&self, font_id: FontId) -> Option<Arc<CanvasFont>> {
         if font_id.0 & CANVAS_FONT_BIT == 0 {
             return None;
@@ -264,7 +288,7 @@ impl PlatformTextSystem for WebTextSystem {
     }
 
     fn font_id(&self, font: &Font) -> Result<FontId> {
-        let font_id = self.native.font_id(font)?;
+        let font_id = self.native_font_id_or_default(font)?;
         ensure!(
             font_id.0 & CANVAS_FONT_BIT == 0,
             "native font ID space exhausted"

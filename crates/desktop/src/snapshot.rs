@@ -9,7 +9,7 @@
 //! `QUARTER_SNAPSHOT_KEYS` is a space-separated script run against each window
 //! first: a keystroke (`cmd-2`, `tab`, `down`), `click:X,Y` (window points), or
 //! `snap:NAME` (write `<dir>/NAME-<title>.png` now). After every step the
-//! Settings window's state is printed as `[snapshot] <step> -> <state>`.
+//! Settings or setup window's state is printed as `[snapshot] <step> -> <state>`.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -38,9 +38,14 @@ pub fn start(cx: &mut App) {
                     // goes to whatever the last frame showed.
                     let _ = handle.update(cx, |_, window, cx| window.draw(cx).clear(cx));
                     if let Ok(Some(state)) = handle.update(cx, |root, window, cx| {
-                        root.downcast::<crate::settings_view::SettingsView>()
-                            .ok()
-                            .map(|view| view.read(cx).debug_state(window, cx))
+                        use crate::{onboarding::OnboardingView, settings_view::SettingsView};
+                        match root.downcast::<SettingsView>() {
+                            Ok(view) => Some(view.read(cx).debug_state(window, cx)),
+                            Err(root) => root
+                                .downcast::<OnboardingView>()
+                                .ok()
+                                .map(|view| view.read(cx).debug_state(window, cx)),
+                        }
                     }) {
                         eprintln!("[snapshot] {step} -> {state}");
                     }

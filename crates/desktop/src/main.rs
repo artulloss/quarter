@@ -14,6 +14,7 @@ mod history;
 mod keymap;
 mod kit;
 mod model;
+mod onboarding;
 mod palette;
 #[cfg(feature = "reel")]
 mod reel;
@@ -22,6 +23,7 @@ mod review_ai;
 mod review_list;
 mod review_suggestions;
 mod settings;
+mod settings_form;
 mod settings_view;
 #[cfg(feature = "snapshot")]
 mod snapshot;
@@ -196,10 +198,26 @@ fn run(app: gpui::Application, store: Store, demo: bool, launched: Instant) {
     });
 }
 
-/// Windows to show at launch: any window requested through `QUARTER_OPEN_*`.
+/// Windows to show at launch: first-launch setup until it is completed, and
+/// any window requested through `QUARTER_OPEN_*`.
 fn open_startup_windows(cx: &mut App) {
-    // Without a menu bar item the picker is the way in, so show it.
-    if std::env::var_os("QUARTER_OPEN_PALETTE").is_some() || !cfg!(target_os = "macos") {
+    let onboarding = std::env::var_os("QUARTER_OPEN_ONBOARDING").is_some() || {
+        let model = crate::model::model(cx);
+        let completed = model.read(cx).store.setting(onboarding::COMPLETED).ok().flatten();
+        let scripted = demo::enabled()
+            || ["QUARTER_BENCH_LOG", "QUARTER_AUTOPILOT", "QUARTER_REEL"]
+                .iter()
+                .any(|v| std::env::var_os(v).is_some());
+        onboarding::should_open(completed.as_deref(), scripted)
+    };
+    if onboarding {
+        crate::model::model(cx).update(cx, |m, cx| m.open_onboarding(cx));
+    }
+    // Without a menu bar item the picker is the way in, so show it (after
+    // setup, if that is open).
+    if std::env::var_os("QUARTER_OPEN_PALETTE").is_some()
+        || (!cfg!(target_os = "macos") && !onboarding)
+    {
         crate::model::model(cx).update(cx, |m, cx| m.open_palette(cx));
     }
     if std::env::var_os("QUARTER_OPEN_HISTORY").is_some() {

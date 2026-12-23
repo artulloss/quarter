@@ -444,6 +444,11 @@ impl SubmitStatus {
         matches!(self, SubmitStatus::Draft | SubmitStatus::Queued | SubmitStatus::Failed)
     }
 
+    /// A request for it is unanswered.
+    pub fn in_flight(self) -> bool {
+        matches!(self, SubmitStatus::Sending | SubmitStatus::Updating | SubmitStatus::Deleting)
+    }
+
     /// Exists at the provider (has a remote id).
     pub fn remote(self) -> bool {
         matches!(
@@ -529,14 +534,283 @@ pub struct RemoteValues {
     pub started_at: Option<Millis>,
 }
 
-/// Outcome of [`Store::undo_last_edit`].
+/// Outcome of [`Store::undo_last_edit`] and [`Store::redo_last_edit`], with
+/// the edit's summary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Undo {
     Nothing,
-    /// The edit's summary.
     Undone(String),
-    /// Some of its entries were submitted since; nothing was changed.
+    Redone(String),
+    /// A request for one of its entries is in flight, or may have landed;
+    /// nothing was changed. Works once the outcome is known.
     Blocked(String),
+}
+
+/// Outcome of [`Store::consolidate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Consolidation {
+    /// The entries don't belong together; nothing was changed.
+    None,
+    /// They do, but a request for one of them is in flight. Works once the
+    /// outcome is known.
+    Blocked,
+    Done {
+        /// The new session, staged like any edit.
+        session: i64,
+        /// The sessions it replaced, older first.
+        replaced: [i64; 2],
+        /// The newer one had been submitted, so the result should be too.
+        submit: bool,
+    },
+}
+
+/// Setting that lists the undone edits that can be redone, the next one last:
+/// `id:released`, separated by spaces.
+const REDO: &str = "time_edits.redo";
+
+/// What the provider has for a session, as recorded: length, note, start,
+/// billable, when.
+type SentValues = (Option<Millis>, Option<String>, Option<Millis>, Option<bool>, Option<Millis>);
+
+/// A session on one side of a time edit: replaced by it or created by it.
+struct EditRow {
+    id: i64,
+    task: u32,
+    provider: String,
+    status: String,
+    prev_status: Option<String>,
+    remote: Option<String>,
+    prev_remote: Option<String>,
+    sent: SentValues,
+    billable_ms: Millis,
+    error: bool,
+}
+
+impl EditRow {
+    /// Not in use: replaced, undone or gone at the provider (or about to be).
+    fn hidden(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "superseded" | "discarded" | "marked_delete" | "delete" | "delete_failed"
+        )
+    }
+
+    /// Its last request is unanswered or, for a deletion, may have landed. (An
+    /// update that may have landed is no problem: it is simply overwritten.)
+    fn uncertain(&self) -> bool {
+        matches!(self.status.as_str(), "sending" | "updating" | "deleting")
+            || (self.status == "delete" && self.error)
+    }
+}
+
+/// `side` is the column that ties sessions to the edit.
+fn edit_rows(tx: &Transaction<'_>, side: &str, edit: i64) -> Result<Vec<EditRow>> {
+    let mut stmt = tx.prepare(&format!(
+        "SELECT id, task_id, provider, status, prev_status, remote_id, prev_remote_id,
+                sent_ms, sent_note, sent_start, sent_billable, sent_at,
+                COALESCE(billable_ms, rounded_ms), error IS NOT NULL
+         FROM sessions WHERE {side} = ?1 ORDER BY started_at, id"
+    ))?;
+    stmt.query_map([edit], |r| {
+        Ok(EditRow {
+            id: r.get(0)?,
+            task: r.get(1)?,
+            provider: r.get(2)?,
+            status: r.get(3)?,
+            prev_status: r.get(4)?,
+            remote: r.get(5)?,
+            prev_remote: r.get(6)?,
+            sent: (r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?),
+            billable_ms: r.get(12)?,
+            error: r.get(13)?,
+        })
+    })?
+    .collect()
+}
+
+/// Statuses of a session that exists at the provider and is kept there.
+fn kept_remotely(status: &str) -> bool {
+    matches!(status, "sent" | "edited" | "resync" | "updating" | "update_failed")
+}
+
+/// Whether any of an applied edit was submitted, so that undoing it takes
+/// requests too.
+fn edit_submitted(before: &[EditRow], after: &[EditRow]) -> bool {
+    after.iter().any(|a| {
+        matches!(a.status.as_str(), "resync" | "update_failed" | "delete" | "delete_failed")
+            // Its entry is not one it took over, or no longer as it was then.
+            || (a.remote.is_some()
+                && !before.iter().any(|b| b.prev_remote == a.remote && b.sent == a.sent))
+    }) || before.iter().any(|b| {
+        matches!(b.status.as_str(), "delete" | "delete_failed")
+            // Its entry was deleted, here or after it was handed over.
+            || (b.remote.is_none()
+                && b.prev_status.as_deref().is_some_and(kept_remotely)
+                && !after.iter().any(|a| a.remote.is_some() && a.remote == b.prev_remote))
+    })
+}
+
+/// Swaps the two sides of an edit: hides `from` and brings `to` back.
+///
+/// Remote entries follow: each goes back to the session it was taken from,
+/// else to one of the same task, and is updated. One that nobody takes is
+/// deleted, through the session that has it. A session that had an entry (or,
+/// with `release`, that stands in for submitted ones) and gets none is logged
+/// anew. So each remote entry belongs to exactly one session throughout.
+///
+/// With `release` the changes are submitted, otherwise only staged.
+fn swap_edit(tx: &Transaction<'_>, from: &[EditRow], to: &[EditRow], release: bool) -> Result<()> {
+    // Which entry of `from` each session of `to` takes.
+    let mut takes: Vec<Option<usize>> = vec![None; to.len()];
+    for (t, take) in to.iter().zip(&mut takes) {
+        if t.remote.is_none() && t.prev_remote.is_some() {
+            *take = from.iter().position(|f| f.remote == t.prev_remote);
+        }
+    }
+    for (i, f) in from.iter().enumerate() {
+        if f.remote.is_none() || takes.contains(&Some(i)) {
+            continue;
+        }
+        let heir = to.iter().zip(&takes).position(|(t, take)| {
+            take.is_none()
+                && t.hidden()
+                && t.remote.is_none()
+                && t.prev_status.as_deref() != Some("discarded")
+                && (t.task, &t.provider) == (f.task, &f.provider)
+                && t.billable_ms >= 30_000
+        });
+        if let Some(t) = heir {
+            takes[t] = Some(i);
+        }
+    }
+
+    for (i, f) in from.iter().enumerate() {
+        let handed = takes.contains(&Some(i));
+        let status = match (&f.remote, handed, release) {
+            (None, ..) | (_, true, _) => "superseded",
+            (_, _, true) => "delete",
+            (_, _, false) => "marked_delete",
+        };
+        tx.execute(
+            "UPDATE sessions
+             SET prev_status = status, status = ?2, next_attempt_at = NULL,
+                 error = CASE WHEN ?2 = 'superseded' THEN error END,
+                 prev_remote_id = CASE WHEN ?3 THEN remote_id END,
+                 remote_id = CASE WHEN ?3 THEN NULL ELSE remote_id END
+             WHERE id = ?1",
+            params![f.id, status, handed],
+        )?;
+    }
+
+    for (t, take) in to.iter().zip(&takes) {
+        if !t.hidden() {
+            continue; // the user brought it back already
+        }
+        let holder = take.map(|i| &from[i]);
+        if let Some(f) = holder {
+            tx.execute(
+                "UPDATE sessions SET (remote_id, sent_at, sent_ms, sent_note, sent_start,
+                                      sent_billable) =
+                     (SELECT prev_remote_id, sent_at, sent_ms, sent_note, sent_start,
+                             sent_billable
+                      FROM sessions WHERE id = ?2)
+                 WHERE id = ?1",
+                params![t.id, f.id],
+            )?;
+        }
+        let linked = holder.is_some() || t.remote.is_some();
+        // The recorded remote values are certain only without a pending change.
+        let certain = holder.is_some_and(|f| f.status == "sent");
+        let prev = t.prev_status.as_deref().unwrap_or("draft");
+        let status = match prev {
+            // Was discarded by the user before it was hidden.
+            "discarded" | "marked_delete" | "delete" | "delete_failed" => match (linked, release) {
+                (false, _) => "discarded",
+                (true, true) => "delete",
+                (true, false) => "marked_delete",
+            },
+            _ if linked && release => "resync",
+            "edited" | "resync" | "update_failed" if linked => prev,
+            _ if linked => "edited",
+            _ if release && t.provider != LOCAL_PROVIDER && t.billable_ms >= 30_000 => "queued",
+            "draft" | "queued" | "failed" => prev,
+            _ => "draft",
+        };
+        tx.execute(
+            &format!(
+                "UPDATE sessions
+                 SET status = CASE
+                         WHEN ?2 = 'resync' AND ?3 AND {in_sync} THEN 'sent'
+                         WHEN ?2 = 'edited' AND NOT ?4
+                              AND ({in_sync} OR (sent_ms IS NULL AND prev_status = 'sent'))
+                             THEN 'sent'
+                         ELSE ?2 END,
+                     error = CASE WHEN ?4 THEN NULL ELSE error END,
+                     next_attempt_at = NULL, prev_status = NULL, prev_remote_id = NULL
+                 WHERE id = ?1",
+                in_sync = in_sync("COALESCE(billable_ms, rounded_ms)", "note", BILLABLE)
+            ),
+            params![t.id, status, certain, release],
+        )?;
+        if !linked {
+            tx.execute(
+                "UPDATE sessions SET sent_at = NULL, sent_ms = NULL, sent_note = NULL,
+                                     sent_start = NULL, sent_billable = NULL
+                 WHERE id = ?1",
+                [t.id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Two descriptions as one, without repeating the same text.
+fn join_notes(a: &str, b: &str) -> String {
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() || a.to_lowercase() == b.to_lowercase() {
+        b.into()
+    } else if b.is_empty() {
+        a.into()
+    } else {
+        format!("{a}; {b}")
+    }
+}
+
+fn redo_stack(tx: &Transaction<'_>) -> Result<Vec<(i64, bool)>> {
+    let value: Option<String> = tx
+        .query_row("SELECT value FROM settings WHERE key = ?1", [REDO], |r| r.get(0))
+        .optional()?;
+    let entry = |s: &str| {
+        let (id, released) = s.split_once(':')?;
+        Some((id.parse().ok()?, released == "1"))
+    };
+    Ok(value.unwrap_or_default().split_whitespace().filter_map(entry).collect())
+}
+
+fn set_redo_stack(tx: &Transaction<'_>, stack: &[(i64, bool)]) -> Result<()> {
+    let value: Vec<String> =
+        stack.iter().map(|(id, released)| format!("{id}:{}", u8::from(*released))).collect();
+    tx.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![REDO, value.join(" ")],
+    )?;
+    Ok(())
+}
+
+/// A new edit was made: the undone ones can't be redone any more. Sessions
+/// they created are dropped, except ones whose remote entry is still to be
+/// deleted.
+fn forget_undone_edits(tx: &Transaction<'_>) -> Result<()> {
+    for (edit, _) in redo_stack(tx)? {
+        tx.execute(
+            "DELETE FROM sessions
+             WHERE edit_id = ?1 AND status = 'superseded' AND remote_id IS NULL",
+            [edit],
+        )?;
+        tx.execute("UPDATE sessions SET superseded_by = NULL WHERE superseded_by = ?1", [edit])?;
+    }
+    set_redo_stack(tx, &[])
 }
 
 /// Everything needed to file the sessions an edit creates.
@@ -879,6 +1153,7 @@ impl Store {
     /// edited — e.g. it was submitted while the edit was being reviewed.
     pub fn apply_edit(&mut self, input: &EditInput<'_>) -> Result<Option<i64>> {
         let tx = self.conn.transaction()?;
+        forget_undone_edits(&tx)?;
         tx.execute(
             "INSERT INTO time_edits (created_at, request, summary) VALUES (?1, ?2, ?3)",
             params![input.now, input.request, input.summary],
@@ -1037,6 +1312,145 @@ impl Store {
         Ok(Some(edit))
     }
 
+    /// Replaces session `id` and the one just before it by one on `id`'s task,
+    /// if both are in the same project and `rule` says they are billed as one
+    /// ([`quarter_core::MergeRule::consolidates`]). Entries whose billable
+    /// time was set by hand, or of which only one is billable, stay apart.
+    /// An ordinary time edit: undone and redone like one.
+    pub fn consolidate(
+        &mut self,
+        id: i64,
+        rule: &quarter_core::MergeRule<'_>,
+        now: Millis,
+    ) -> Result<Consolidation> {
+        struct Row {
+            id: i64,
+            task: TaskId,
+            name: String,
+            project: Option<i64>,
+            provider: String,
+            span: (Millis, Millis),
+            status: SubmitStatus,
+            note: String,
+            by_hand: bool,
+            billable: bool,
+        }
+        let row = |tail: &str, params: &[&dyn rusqlite::ToSql]| {
+            self.conn
+                .query_row(
+                    &format!(
+                        "SELECT id, task_id, task_name,
+                                (SELECT project_id FROM tasks WHERE tasks.id = sessions.task_id),
+                                provider, started_at, ended_at, status, note,
+                                billable_ms IS NOT NULL, {BILLABLE}
+                         FROM sessions WHERE {tail}"
+                    ),
+                    params,
+                    |r| {
+                        Ok(Row {
+                            id: r.get(0)?,
+                            task: TaskId(r.get(1)?),
+                            name: r.get(2)?,
+                            project: r.get(3)?,
+                            provider: r.get(4)?,
+                            span: (r.get(5)?, r.get(6)?),
+                            status: SubmitStatus::parse(&r.get::<_, String>(7)?)
+                                .unwrap_or(SubmitStatus::Discarded),
+                            note: r.get(8)?,
+                            by_hand: r.get(9)?,
+                            billable: r.get(10)?,
+                        })
+                    },
+                )
+                .optional()
+        };
+        let Some(next) = row("id = ?1", &[&id])? else { return Ok(Consolidation::None) };
+        let prev = row(
+            "id != ?1 AND (started_at, id) < (?2, ?1)
+               AND status NOT IN ('discarded', 'superseded', 'marked_delete', 'delete', 'deleting')
+             ORDER BY started_at DESC, id DESC LIMIT 1",
+            &[&id, &next.span.0],
+        )?;
+        let Some(prev) = prev else { return Ok(Consolidation::None) };
+        let usable = |s: SubmitStatus| s.editable() || s.in_flight();
+        if next.project.is_none()
+            || prev.project != next.project
+            || prev.by_hand
+            || next.by_hand
+            || prev.billable != next.billable
+            || !usable(prev.status)
+            || !usable(next.status)
+            || !rule.consolidates(prev.span, next.span)
+        {
+            return Ok(Consolidation::None);
+        }
+        let waiting = |s: SubmitStatus| s.in_flight() || s == SubmitStatus::Resync;
+        if waiting(prev.status) || waiting(next.status) {
+            return Ok(Consolidation::Blocked);
+        }
+        let summary = if prev.task == next.task {
+            format!("Consolidated 2 short entries of {}", next.name)
+        } else {
+            format!("Consolidated {} into {}", prev.name, next.name)
+        };
+        let created = [quarter_core::timeedit::NewEntry {
+            task_id: next.task,
+            started_at: prev.span.0,
+            ended_at: next.span.1 - (next.span.0 - prev.span.1),
+            note: join_notes(&prev.note, &next.note),
+            billable_ms: None,
+            // Newer first: the result keeps its billable choice.
+            sources: vec![next.id, prev.id],
+        }];
+        let edit = self.apply_edit(&EditInput {
+            request: "consolidate",
+            summary: &summary,
+            superseded: &[prev.id, next.id],
+            created: &created,
+            provider: &next.provider,
+            rounding: rule.rounding,
+            align_ms: rule.align_ms,
+            utc_offset_ms: rule.utc_offset_ms,
+            now,
+            release: false,
+            expect_remote: None,
+        })?;
+        let Some(edit) = edit else { return Ok(Consolidation::None) };
+        let session =
+            self.conn
+                .query_row("SELECT id FROM sessions WHERE edit_id = ?1", [edit], |r| r.get(0))?;
+        Ok(Consolidation::Done {
+            session,
+            replaced: [prev.id, next.id],
+            submit: !matches!(next.status, SubmitStatus::Draft | SubmitStatus::Failed),
+        })
+    }
+
+    /// The session that stands in for `id` now: itself, or what edits merged
+    /// it into. A session that was split or removed has none.
+    pub fn successor(&self, id: i64) -> Result<i64> {
+        let mut current = id;
+        loop {
+            // Both columns point at newer edits only, so this ends.
+            let next: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT MAX(new.id) FROM sessions old
+                     JOIN sessions new ON new.edit_id = old.superseded_by
+                     JOIN time_edits e ON e.id = new.edit_id
+                     WHERE old.id = ?1 AND old.superseded_by IS NOT NULL AND e.undone_at IS NULL
+                     HAVING COUNT(*) = 1",
+                    [current],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match next {
+                Some(n) => current = n,
+                None => return Ok(current),
+            }
+        }
+    }
+
     /// The most recent edit that can still be undone: `(id, summary)`.
     pub fn last_edit(&self) -> Result<Option<(i64, String)>> {
         self.conn
@@ -1048,44 +1462,64 @@ impl Store {
             .optional()
     }
 
-    /// Undoes the most recent edit: deletes the sessions it created and
-    /// restores the ones it replaced to their previous status. Refused if any
-    /// created session has been submitted (or is being submitted) since.
+    /// Undoes the most recent edit: hides the sessions it created (kept for
+    /// [`Store::redo_last_edit`]) and restores the ones it replaced. If any of
+    /// the edit was submitted, the reversal is submitted too (`swap_edit`);
+    /// otherwise the originals return to their previous status and nothing
+    /// is sent.
     pub fn undo_last_edit(&mut self, now: Millis) -> Result<Undo> {
         let Some((edit, summary)) = self.last_edit()? else {
             return Ok(Undo::Nothing);
         };
         let tx = self.conn.transaction()?;
-        // Refused once any of it reached the provider: a created session was
-        // logged or its update/deletion submitted, or a replaced session's
-        // deletion was submitted. Staged changes are fine.
-        let locked: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM sessions
-             WHERE (edit_id = ?1
-                    AND status NOT IN ('draft', 'queued', 'failed', 'discarded', 'superseded',
-                                       'edited', 'marked_delete'))
-                OR (superseded_by = ?1
-                    AND status IN ('delete', 'deleting', 'delete_failed', 'discarded'))",
-            [edit],
-            |r| r.get(0),
-        )?;
-        if locked > 0 {
+        let before = edit_rows(&tx, "superseded_by", edit)?;
+        let after = edit_rows(&tx, "edit_id", edit)?;
+        if before.iter().chain(&after).any(EditRow::uncertain) {
             return Ok(Undo::Blocked(summary));
         }
-        // Created rows that a later edit superseded in turn: that later edit
-        // was undone first (edits undo newest-first), so none remain here.
-        tx.execute("DELETE FROM sessions WHERE edit_id = ?1", [edit])?;
-        tx.execute(
-            "UPDATE sessions SET status = COALESCE(prev_status, 'draft'), prev_status = NULL,
-                                 superseded_by = NULL,
-                                 remote_id = COALESCE(prev_remote_id, remote_id),
-                                 prev_remote_id = NULL
-             WHERE superseded_by = ?1",
-            [edit],
-        )?;
+        let submitted = edit_submitted(&before, &after);
+        swap_edit(&tx, &after, &before, submitted)?;
         tx.execute("UPDATE time_edits SET undone_at = ?2 WHERE id = ?1", params![edit, now])?;
+        let mut stack = redo_stack(&tx)?;
+        stack.push((edit, submitted));
+        set_redo_stack(&tx, &stack)?;
         tx.commit()?;
         Ok(Undo::Undone(summary))
+    }
+
+    /// Applies the most recently undone edit again, unless another edit was
+    /// made since. Submitted if the edit had been when it was undone,
+    /// otherwise staged.
+    pub fn redo_last_edit(&mut self) -> Result<Undo> {
+        let tx = self.conn.transaction()?;
+        let mut stack = redo_stack(&tx)?;
+        let Some((edit, submitted)) = stack.pop() else {
+            return Ok(Undo::Nothing);
+        };
+        let summary: Option<String> = tx
+            .query_row(
+                "SELECT summary FROM time_edits
+                 WHERE id = ?1 AND undone_at IS NOT NULL
+                   -- An older version doesn't clear the list when it edits.
+                   AND NOT EXISTS (SELECT 1 FROM time_edits
+                                   WHERE id > ?1 AND undone_at IS NULL)",
+                [edit],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(summary) = summary else {
+            return Ok(Undo::Nothing);
+        };
+        let before = edit_rows(&tx, "superseded_by", edit)?;
+        let after = edit_rows(&tx, "edit_id", edit)?;
+        if before.iter().chain(&after).any(EditRow::uncertain) {
+            return Ok(Undo::Blocked(summary));
+        }
+        swap_edit(&tx, &before, &after, submitted)?;
+        tx.execute("UPDATE time_edits SET undone_at = NULL WHERE id = ?1", [edit])?;
+        set_redo_stack(&tx, &stack)?;
+        tx.commit()?;
+        Ok(Undo::Redone(summary))
     }
 
     /// Edits the billable duration and note. Setting the duration back to
@@ -1171,6 +1605,27 @@ impl Store {
                  status = CASE WHEN status = 'failed' THEN 'draft' ELSE status END
              WHERE id = ?1 AND status IN ('draft', 'queued', 'failed')",
             params![id, note.trim()],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Adds to the description of a session that is not sent, or whose change
+    /// is still staged.
+    pub fn add_note(&mut self, id: i64, note: &str) -> Result<bool> {
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row("SELECT note, status FROM sessions WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((old, status)) = row else { return Ok(false) };
+        let joined = join_notes(&old, note);
+        if status != "edited" {
+            return self.set_note(id, &joined);
+        }
+        let n = self.conn.execute(
+            "UPDATE sessions SET note = ?2 WHERE id = ?1 AND status = 'edited'",
+            params![id, joined],
         )?;
         Ok(n == 1)
     }
@@ -1368,13 +1823,22 @@ impl Store {
     pub fn with_edit_siblings(&self, ids: &[i64]) -> Result<Vec<i64>> {
         let mut out: Vec<i64> = ids.to_vec();
         let mut stmt = self.conn.prepare_cached(
-            "SELECT s.id FROM sessions s
-             JOIN sessions me ON me.id = ?1
+            // Also the edits that made the entries this one replaced: a
+            // deletion staged by one of them belongs to the result too.
+            "WITH RECURSIVE edits(id) AS (
+                 SELECT e.id FROM sessions me
+                 JOIN time_edits e ON e.id IN (me.edit_id, me.superseded_by)
+                 WHERE me.id = ?1 AND e.undone_at IS NULL
+                 UNION
+                 SELECT e.id FROM edits
+                 JOIN sessions old ON old.superseded_by = edits.id
+                 JOIN time_edits e ON e.id = old.edit_id
+                 WHERE e.undone_at IS NULL
+             )
+             SELECT s.id FROM sessions s
              WHERE s.status != 'superseded'
-               AND ((me.edit_id IS NOT NULL
-                     AND (s.edit_id = me.edit_id OR s.superseded_by = me.edit_id))
-                 OR (me.superseded_by IS NOT NULL
-                     AND (s.edit_id = me.superseded_by OR s.superseded_by = me.superseded_by)))",
+               AND (s.edit_id IN (SELECT id FROM edits)
+                    OR s.superseded_by IN (SELECT id FROM edits))",
         )?;
         for id in ids {
             for row in stmt.query_map([id], |r| r.get::<_, i64>(0))? {
@@ -1448,10 +1912,17 @@ impl Store {
     }
 
     /// The remote entry is gone: the session is discarded and no longer
-    /// linked to it, so restoring it later logs a new entry.
+    /// linked to it, so restoring it later logs a new entry. One that a time
+    /// edit (or undoing it) replaced is hidden instead: its time is still
+    /// there, in what replaced it, and undo or redo brings it back.
     pub fn mark_deleted(&mut self, id: i64) -> Result<()> {
         self.conn.execute(
-            "UPDATE sessions SET status = 'discarded', remote_id = NULL, sent_at = NULL,
+            "UPDATE sessions SET status = CASE WHEN EXISTS (
+                                     SELECT 1 FROM time_edits e
+                                     WHERE (e.id = superseded_by AND e.undone_at IS NULL)
+                                        OR (e.id = edit_id AND e.undone_at IS NOT NULL))
+                                 THEN 'superseded' ELSE 'discarded' END,
+                                 remote_id = NULL, sent_at = NULL,
                                  sent_ms = NULL, sent_note = NULL, sent_start = NULL,
                                  sent_billable = NULL,
                                  error = NULL, next_attempt_at = NULL
@@ -1861,6 +2332,17 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    /// Whether Quarter was used with this database before: settings were
+    /// saved (which always writes the provider) or time was tracked.
+    pub fn used_before(&self) -> Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM settings WHERE key = 'provider')
+                 OR EXISTS (SELECT 1 FROM sessions)",
+            [],
+            |r| r.get(0),
+        )
     }
 }
 

@@ -5,3 +5,6 @@ target/
 .wrangler/
 /quarter.db*
 /quarter.lock
+
+# Provisioning profile for scripts/bundle.sh
+/signing/

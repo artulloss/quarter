@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use quarter_ai::AiProvider;
 use quarter_core::context::Ordering;
-use quarter_core::{MINUTE, Millis, MockProvider, Provider, RoundingMode, RoundingPolicy, format};
+use quarter_core::{
+    MINUTE, MergeRule, Millis, MockProvider, Provider, ProviderError, RoundingMode, RoundingPolicy,
+    SECOND, format,
+};
 use quarter_platform::{secrets, utc_offset_secs};
 use quarter_storage::Store;
 use quarter_teamwork::{TeamworkProvider, normalize_site};
@@ -132,6 +135,9 @@ pub struct Settings {
     /// As typed by the user; normalised when the provider is built.
     pub teamwork_site: String,
     pub rounding: RoundingPolicy,
+    /// With rounding up: bill consecutive entries of a project that fit in one
+    /// interval together, on the latest task.
+    pub consolidate_short: bool,
     /// Queue sessions for submission as soon as they are recorded.
     pub auto_submit: bool,
     /// Line submitted start times up on this grid (minutes; 0 = actual start).
@@ -210,6 +216,16 @@ impl Settings {
         format::local_time(ts, utc_offset_secs(ts), self.twelve_hour)
     }
 
+    /// Which entries Review Time may merge: everything that offers or checks
+    /// a merge uses this.
+    pub fn merge_rule(&self) -> MergeRule<'static> {
+        MergeRule {
+            rounding: self.rounding,
+            align_ms: self.align_minutes * MINUTE,
+            utc_offset_ms: &|ts| Millis::from(utc_offset_secs(ts)) * SECOND,
+        }
+    }
+
     /// Whether Review Time suggests entries.
     pub fn suggests_in_review(&self) -> bool {
         self.context_enabled && self.context_timeline && self.review_suggestions
@@ -240,6 +256,7 @@ impl Default for Settings {
             provider: ProviderKind::Local,
             teamwork_site: String::new(),
             rounding: RoundingPolicy::default(),
+            consolidate_short: true,
             auto_submit: false,
             align_minutes: 0,
             ask_description: false,
@@ -321,6 +338,7 @@ impl Settings {
                 increment_ms: minutes.map_or(d.rounding.increment_ms, |m| m * MINUTE),
                 mode,
             },
+            consolidate_short: get("rounding.consolidate").is_none_or(|v| v != "0"),
             auto_submit: get("submit.auto").is_some_and(|v| v == "1"),
             align_minutes: get("submit.align_minutes")
                 .and_then(|m| m.parse::<i64>().ok())
@@ -374,6 +392,8 @@ impl Settings {
         store
             .set_setting("rounding.minutes", &(self.rounding.increment_ms / MINUTE).to_string())?;
         store.set_setting("rounding.mode", mode_key(self.rounding.mode))?;
+        store
+            .set_setting("rounding.consolidate", if self.consolidate_short { "1" } else { "0" })?;
         store.set_setting("submit.auto", if self.auto_submit { "1" } else { "0" })?;
         store.set_setting("submit.align_minutes", &self.align_minutes.to_string())?;
         store.set_setting("describe.ask", if self.ask_description { "1" } else { "0" })?;
@@ -435,6 +455,45 @@ pub fn has_teamwork_key(site: &str) -> bool {
         || teamwork_account(site).and_then(|a| stored_secret(&a)).is_some()
 }
 
+/// The saved Teamwork key for a Keychain account; `QUARTER_TEAMWORK_API_KEY`
+/// overrides it (development and scripted runs).
+pub(crate) fn stored_teamwork_key(account: &str) -> Option<String> {
+    std::env::var("QUARTER_TEAMWORK_API_KEY").ok().or_else(|| stored_secret(account))
+}
+
+/// Builds a Teamwork provider from a site and the key typed for it. With no
+/// key typed, `stored` is asked for the one saved under the site's account.
+pub(crate) fn teamwork_provider(
+    site: &str,
+    typed_key: &str,
+    stored: impl Fn(&str) -> Option<String>,
+    settings_name: &str,
+) -> Result<TeamworkProvider, String> {
+    let site = site.trim();
+    if site.is_empty() {
+        return Err(format!("Set your Teamwork site in {settings_name}"));
+    }
+    let account =
+        teamwork_account(site).ok_or_else(|| format!("“{site}” is not a valid Teamwork site"))?;
+    let key = match typed_key.trim() {
+        "" => stored(&account)
+            .ok_or_else(|| format!("Add your Teamwork API key in {settings_name}"))?,
+        typed => typed.to_string(),
+    };
+    TeamworkProvider::new(site, &key)
+}
+
+/// Why checking a new connection failed, in terms of what to fix.
+pub(crate) fn connection_error(e: &ProviderError) -> String {
+    match e {
+        ProviderError::Auth(_) => "Teamwork rejected this API key".into(),
+        ProviderError::Network(_) => {
+            "Could not reach Teamwork. Check the site and your connection".into()
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Builds the configured provider. `Err` carries a message for the user
 /// (e.g. missing API key); the app keeps working from its cache meanwhile.
 pub fn build_provider(
@@ -445,17 +504,8 @@ pub fn build_provider(
         ProviderKind::Local => Ok(None),
         ProviderKind::Mock => Ok(Some(Arc::new(MockProvider::from_env(MOCK_TASKS)))),
         ProviderKind::Teamwork => {
-            let site = settings.teamwork_site.trim();
-            if site.is_empty() {
-                return Err(format!("Set your Teamwork site in {settings_name}"));
-            }
-            let account = teamwork_account(site)
-                .ok_or_else(|| format!("“{site}” is not a valid Teamwork site"))?;
-            let key = std::env::var("QUARTER_TEAMWORK_API_KEY")
-                .ok()
-                .or_else(|| stored_secret(&account))
-                .ok_or_else(|| format!("Add your Teamwork API key in {settings_name}"))?;
-            Ok(Some(Arc::new(TeamworkProvider::new(site, &key)?)))
+            let site = &settings.teamwork_site;
+            Ok(Some(Arc::new(teamwork_provider(site, "", stored_teamwork_key, settings_name)?)))
         }
     }
 }
@@ -534,6 +584,7 @@ mod tests {
             provider: ProviderKind::Teamwork,
             teamwork_site: "acme".into(),
             rounding: RoundingPolicy::minutes(6, RoundingMode::Up),
+            consolidate_short: false,
             auto_submit: true,
             align_minutes: 15,
             ask_description: true,
@@ -614,5 +665,26 @@ mod tests {
         let s = Settings { provider: ProviderKind::Teamwork, ..Settings::default() };
         assert!(build_provider(&s, "Settings").err().unwrap().contains("Settings"));
         assert_eq!(teamwork_account("acme").as_deref(), Some("teamwork:https://acme.teamwork.com"));
+    }
+
+    #[test]
+    fn a_blank_key_uses_the_stored_one() {
+        let stored = |a: &str| (a == "teamwork:https://acme.teamwork.com").then(|| "k".to_string());
+        assert!(teamwork_provider("acme", " ", stored, "Settings").is_ok());
+        let err = teamwork_provider("other", "", stored, "Settings").err().unwrap();
+        assert!(err.contains("API key"));
+        assert!(teamwork_provider("other", "typed", stored, "Settings").is_ok());
+    }
+
+    #[test]
+    fn connection_errors_say_what_to_fix() {
+        let msg = |e| connection_error(&e);
+        assert_eq!(msg(ProviderError::Auth("401".into())), "Teamwork rejected this API key");
+        assert_eq!(
+            msg(ProviderError::Network("dns".into())),
+            "Could not reach Teamwork. Check the site and your connection"
+        );
+        let other = ProviderError::Server("500".into());
+        assert_eq!(connection_error(&other), other.to_string());
     }
 }

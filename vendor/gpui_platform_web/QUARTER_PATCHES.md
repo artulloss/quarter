@@ -24,6 +24,11 @@ go, so the website's demo needs several at once. Changes are marked
 - `events.rs`: focus listeners are `focusin`/`focusout` (plus window `blur`)
   and only schedule the active-status refresh.
 - `viewport.rs`: `set_canvas_height` is unused, since `resize` sizes the host.
+- `text_system.rs` `font_id`: a family the page has not added resolves to the
+  first added family that can be a primary font. GPUI panics when neither the
+  family nor one of its fixed fallbacks resolves, and the page has none of
+  those (its DejaVu Sans is a symbols subset, which GPUI will not use as a
+  primary font), so GPUI Kit checking for its monospace default ended the app.
 
 The page must not transform a host or its ancestors: the IME mirror inside is
 `position: fixed`. To update, copy the new upstream release here, then reapply

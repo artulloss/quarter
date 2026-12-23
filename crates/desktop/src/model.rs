@@ -25,12 +25,15 @@ use quarter_core::{
     format, now_ms, reconcile_end,
 };
 use quarter_platform::{Integration, PlatformEvent, TrayStatus, secrets, utc_offset_secs};
-use quarter_storage::{LOCAL_PROVIDER, LocalItem, NewSessions, SessionRecord, Store, TaskLabel};
+use quarter_storage::{
+    Consolidation, LOCAL_PROVIDER, LocalItem, NewSessions, SessionRecord, Store, TaskLabel,
+};
 use web_time::Instant;
 
 use crate::context::PickerContext;
 use crate::email_view::EmailView;
 use crate::history::HistoryView;
+use crate::onboarding::OnboardingView;
 use crate::palette::PaletteView;
 use crate::reminder::{Backdate, PickerRequest};
 use crate::review_ai::{next_week, week_start};
@@ -106,6 +109,7 @@ pub struct AppModel {
     settings_window: Option<WindowHandle<SettingsView>>,
     task_window: Option<WindowHandle<TaskView>>,
     email_window: Option<WindowHandle<EmailView>>,
+    onboarding: Option<WindowHandle<OnboardingView>>,
     /// Windows asked for but not open yet: gpui opens them in a later task.
     opening: Vec<OpeningWindow>,
     pub(crate) work: crate::sync::Work,
@@ -117,6 +121,8 @@ pub struct AppModel {
     pub(crate) context: crate::context::ContextState,
     /// Review Time's suggestions and their answers.
     pub(crate) review: crate::review_suggestions::ReviewState,
+    /// Sessions to consolidate once a request in flight is answered.
+    unconsolidated: Vec<i64>,
     /// The last backdated switch, while it can be undone.
     switch: Option<Switch>,
     /// The reminders to start tracking and to switch (opt-in).
@@ -190,6 +196,7 @@ impl AppModel {
             settings_window: None,
             task_window: None,
             email_window: None,
+            onboarding: None,
             opening: Vec::new(),
             work: Default::default(),
             updater: crate::update::Updater::new(),
@@ -197,6 +204,7 @@ impl AppModel {
             ai_state: Default::default(),
             context: Default::default(),
             review: Default::default(),
+            unconsolidated: Vec::new(),
             switch: None,
             reminder: Default::default(),
             debug: Default::default(),
@@ -457,8 +465,15 @@ impl AppModel {
                 if self.bench {
                     eprintln!("[bench] persist_us={}", t0.elapsed().as_micros());
                 }
-                if let (true, Some(id), Some(session)) = (ask, id, recorded) {
-                    self.request_description(id, &session, cx);
+                if let (Some(id), Some(session)) = (id, recorded) {
+                    if ask {
+                        // The prompt still open belongs to an earlier session.
+                        self.finish_describe(None, cx);
+                    }
+                    let id = self.consolidate(id);
+                    if ask {
+                        self.request_description(id, &session, cx);
+                    }
                 }
                 if let Some(ClosedSession::Recorded(_)) = change.closed {
                     self.reload_sessions();
@@ -475,6 +490,56 @@ impl AppModel {
         }
         self.after_state_change(cx);
         session
+    }
+
+    /// Bills a new session together with the one before it if they are short
+    /// entries of one project. Returns the session that now holds its time.
+    fn consolidate(&mut self, id: i64) -> i64 {
+        if !self.settings.consolidate_short {
+            return id;
+        }
+        match self.store.consolidate(id, &self.settings.merge_rule(), now_ms()) {
+            Ok(Consolidation::Done { session, replaced, submit }) => {
+                let waiting = self.unconsolidated.len();
+                self.unconsolidated.retain(|w| !replaced.contains(w));
+                if self.unconsolidated.len() < waiting {
+                    self.unconsolidated.push(session);
+                }
+                // A description still being typed is submitted with it.
+                let describing = self
+                    .describe
+                    .as_ref()
+                    .is_some_and(|d| self.store.successor(d.session_id).ok() == Some(session));
+                if submit && !describing {
+                    self.queue_with_edit(session);
+                }
+                session
+            }
+            Ok(Consolidation::Blocked) => {
+                if !self.unconsolidated.contains(&id) {
+                    self.unconsolidated.push(id);
+                }
+                id
+            }
+            Ok(Consolidation::None) => id,
+            Err(e) => {
+                eprintln!("quarter: could not consolidate short entries: {e}");
+                id
+            }
+        }
+    }
+
+    /// Consolidates what had to wait for a request.
+    pub(crate) fn consolidate_waiting(&mut self) {
+        for id in std::mem::take(&mut self.unconsolidated) {
+            self.consolidate(id);
+        }
+    }
+
+    /// Queues a session with the rest of the edit it came from.
+    fn queue_with_edit(&mut self, id: i64) {
+        let ids = self.store.with_edit_siblings(&[id]).unwrap_or_else(|_| vec![id]);
+        let _ = self.store.queue(&ids);
     }
 
     /// Refreshes the menu bar and (re)schedules the once-a-minute tick.
@@ -715,13 +780,15 @@ impl AppModel {
         let Some(req) = self.describe.take() else {
             return;
         };
+        // It may have been consolidated while the prompt was open.
+        let id = self.store.successor(req.session_id).unwrap_or(req.session_id);
         if let Some(note) = note.map(str::trim).filter(|n| !n.is_empty())
-            && let Err(e) = self.store.set_note(req.session_id, note)
+            && let Err(e) = self.store.add_note(id, note)
         {
             eprintln!("quarter: could not save description: {e}");
         }
         if req.queue_after {
-            let _ = self.store.queue(&[req.session_id]);
+            self.queue_with_edit(id);
             self.pump_outbox(cx);
         }
         self.reload_sessions();
@@ -1272,7 +1339,7 @@ impl AppModel {
 
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.close_palette(cx);
-        if self.opening.contains(&OpeningWindow::Settings) {
+        if self.opening.contains(&OpeningWindow::Settings) || self.show_onboarding(cx) {
             return;
         }
         if let Some(handle) = self.settings_window
@@ -1331,6 +1398,94 @@ impl AppModel {
         self.hide_if_no_windows(cx);
     }
 
+    /// Brings first-launch setup to the front if it is open or opening. It
+    /// edits the same settings as the Settings window, so only one of them
+    /// is open at a time.
+    fn show_onboarding(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.opening.contains(&OpeningWindow::Onboarding) {
+            return true;
+        }
+        let shown = self.onboarding.is_some_and(|handle| {
+            handle.update(cx, |_, window, _| window.activate_window()).is_ok()
+        });
+        if shown {
+            cx.activate(true);
+        }
+        shown
+    }
+
+    /// Opens first-launch setup in place of Settings.
+    pub fn open_onboarding(&mut self, cx: &mut Context<Self>) {
+        self.close_palette(cx);
+        if self.show_onboarding(cx) {
+            return;
+        }
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(560.), px(620.)),
+                cx,
+            ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Welcome to Quarter".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(12.), px(12.))),
+            }),
+            focus: true,
+            show: true,
+            kind: WindowKind::Normal,
+            is_resizable: false,
+            is_minimizable: true,
+            ..Default::default()
+        };
+        let model = cx.entity();
+        self.opening.push(OpeningWindow::Onboarding);
+        cx.defer(move |cx| {
+            // Activate first: a window made key while the app is inactive takes
+            // a fragile AppKit path (spurious key-status events).
+            cx.activate(true);
+            if let Some(settings) = model.read(cx).settings_window {
+                let _ = settings.update(cx, |_, window, _| window.remove_window());
+            }
+            let view_model = model.clone();
+            let opening = open_titled(cx, options, move |window, cx| {
+                cx.new(|cx| OnboardingView::new(view_model, window, cx))
+            });
+            when_open(opening, cx, move |result, cx| match result {
+                Ok(handle) => {
+                    model.update(cx, |m, _| {
+                        m.finish_opening(OpeningWindow::Onboarding);
+                        m.onboarding = Some(handle);
+                        m.sync_dock();
+                    });
+                    cx.activate(true);
+                }
+                Err(e) => {
+                    model.update(cx, |m, _| m.finish_opening(OpeningWindow::Onboarding));
+                    eprintln!("quarter: failed to open setup: {e}");
+                }
+            });
+        });
+    }
+
+    pub fn onboarding_closed(&mut self, cx: &mut Context<Self>) {
+        self.onboarding = None;
+        // Without a menu bar item the picker is the way in.
+        if !cfg!(target_os = "macos") && !self.has_normal_window() {
+            self.open_palette(cx);
+        }
+        self.hide_if_no_windows(cx);
+    }
+
+    /// First-launch setup is done and no longer opens by itself.
+    pub fn finish_onboarding(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.store
+            .set_setting(crate::onboarding::COMPLETED, "1")
+            .map_err(|e| format!("could not save: {e}"))?;
+        cx.notify();
+        Ok(())
+    }
+
     /// Return focus to whatever app was active before, unless another of our
     /// normal windows is still open or the palette (which never activated
     /// us) is up.
@@ -1354,6 +1509,7 @@ impl AppModel {
             || self.settings_window.is_some()
             || self.task_window.is_some()
             || self.email_window.is_some()
+            || self.onboarding.is_some()
     }
 
     /// Show the Dock icon (and a Cmd-Tab entry) only while a normal window is
@@ -1375,6 +1531,7 @@ enum OpeningWindow {
     Task,
     Email,
     Settings,
+    Onboarding,
 }
 
 /// Runs `done` once a window is open or has failed to.

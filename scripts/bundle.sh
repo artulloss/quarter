@@ -13,6 +13,12 @@
 # build is a new app to the Keychain every time and asks again.
 #   QUARTER_UPDATE_REPO    GitHub owner/name to take updates from. Defaults to the
 #                          public release repo artulloss/quarter; empty = no updates.
+#   QUARTER_PROVISIONING_PROFILE
+#                          Developer ID provisioning profile for dev.quarter.app with the
+#                          Time Sensitive Notifications capability. Defaults to
+#                          signing/Quarter.provisionprofile (not in git). Without one,
+#                          reminders are ordinary notifications: macOS refuses to launch
+#                          an app that claims the entitlement with no profile behind it.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -52,6 +58,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+time_sensitive="off, no provisioning profile"
 identity="${QUARTER_SIGN_IDENTITY-}"
 if [[ -z "$identity" ]]; then
   identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
@@ -65,7 +72,34 @@ if [[ -n "$identity" && "$identity" != "-" ]]; then
   # builds skip it.
   timestamp="--timestamp=none"
   [[ "${QUARTER_SIGN_TIMESTAMP:-0}" == 1 ]] && timestamp="--timestamp"
-  codesign --force --options runtime "$timestamp" --sign "$identity" "$app"
+  sign_args=(--force --options runtime "$timestamp" --sign "$identity")
+  profile="${QUARTER_PROVISIONING_PROFILE:-$root/signing/Quarter.provisionprofile}"
+  if [[ -n "${QUARTER_PROVISIONING_PROFILE:-}" && ! -f "$profile" ]]; then
+    echo "error: no provisioning profile at $profile" >&2
+    exit 1
+  fi
+  if [[ -f "$profile" && "$identity" == "Developer ID Application: "* ]]; then
+    entitlements="$(mktemp)"
+    trap 'rm -f "$entitlements"' EXIT
+    # Claims only what the profile grants; fails if it is for another app or
+    # lacks the capability.
+    security cms -D -i "$profile" | python3 -I -c '
+import plistlib, sys
+granted = plistlib.loads(sys.stdin.buffer.read())["Entitlements"]
+time_sensitive = "com.apple.developer.usernotifications.time-sensitive"
+app_id = granted.get("com.apple.application-identifier", "")
+if not app_id.endswith(".dev.quarter.app"):
+    sys.exit(f"error: the provisioning profile is for {app_id!r}, not dev.quarter.app")
+if not granted.get(time_sensitive):
+    sys.exit("error: the provisioning profile lacks Time Sensitive Notifications")
+keys = ("com.apple.application-identifier", "com.apple.developer.team-identifier", time_sensitive)
+plistlib.dump({k: granted[k] for k in keys}, sys.stdout.buffer)
+' > "$entitlements"
+    cp "$profile" "$app/Contents/embedded.provisionprofile"
+    sign_args+=(--entitlements "$entitlements")
+    time_sensitive="on"
+  fi
+  codesign "${sign_args[@]}" "$app"
   signed="$identity"
 else
   # Ad-hoc signature so Gatekeeper/TCC can identify the bundle locally.
@@ -74,4 +108,4 @@ else
 fi
 
 size="$(du -sh "$app" | cut -f1)"
-echo "built $app ($size, v$version, signed: $signed, updates: ${QUARTER_UPDATE_REPO:-off})"
+echo "built $app ($size, v$version, signed: $signed, updates: ${QUARTER_UPDATE_REPO:-off}, time-sensitive notifications: $time_sensitive)"

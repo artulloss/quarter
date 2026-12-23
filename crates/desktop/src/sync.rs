@@ -428,6 +428,7 @@ impl AppModel {
                 false
             }
         };
+        self.consolidate_waiting();
         self.reload_sessions();
         cx.notify();
         go_on

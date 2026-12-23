@@ -132,5 +132,15 @@ pub fn sync_theme(appearance: WindowAppearance, cx: &mut App) {
         k.tab_foreground = t.muted;
         k.tab_active_foreground = t.text;
         k.tab_bar = t.bg;
+
+        // Browsers have no system fonts, and GPUI panics laying out text in a
+        // family it cannot find. The kit's defaults there are Linux's
+        // (`DejaVu Sans Mono` for its text fields), so name the bundled one.
+        #[cfg(target_family = "wasm")]
+        {
+            let family = crate::theme::ui_font().family;
+            k.font_family = family.clone();
+            k.mono_font_family = family;
+        }
     });
 }

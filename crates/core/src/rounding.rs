@@ -34,6 +34,11 @@ impl RoundingPolicy {
         Self { increment_ms: minutes * MINUTE, mode }
     }
 
+    /// Whether every started increment is charged in full.
+    pub fn rounds_up(&self) -> bool {
+        self.mode == RoundingMode::Up && self.increment_ms > 0
+    }
+
     /// Rounds a non-negative duration. Negative input is treated as zero.
     pub fn apply(&self, actual_ms: Millis) -> Millis {
         let actual = actual_ms.max(0);

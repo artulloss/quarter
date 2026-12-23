@@ -59,6 +59,12 @@ pub async fn run_text(ai: Arc<dyn AiProvider>, request: Request) -> AiResult<Str
     ai.complete_async(&request).await.map(|a| a.text)
 }
 
+/// What an AI choice still needs before it can be saved in first-launch
+/// setup. `built` is the outcome of building its backend.
+pub(crate) fn missing(settings: &settings::Settings, built: Result<(), String>) -> Option<String> {
+    if settings.ai == AiKind::Off { None } else { built.err() }
+}
+
 impl AppModel {
     /// The AI backend, if AI is on and usable.
     pub fn ai(&self) -> Option<Arc<dyn AiProvider>> {
@@ -225,3 +231,18 @@ impl AppModel {
 }
 
 pub use quarter_platform::open_url;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+
+    #[test]
+    fn ai_without_credentials_is_reported() {
+        let on = Settings { ai: AiKind::ApiKey, ..Settings::default() };
+        let err = || Err("Add an OpenAI API key".to_string());
+        assert_eq!(missing(&on, err()).as_deref(), Some("Add an OpenAI API key"));
+        assert_eq!(missing(&on, Ok(())), None);
+        assert_eq!(missing(&Settings::default(), err()), None);
+    }
+}

@@ -42,13 +42,13 @@ Native and fast: built in Rust with
 1. Download the latest `.zip` from
    [Releases](https://github.com/artulloss/quarter/releases/latest), unzip it,
    and move **Quarter.app** to Applications.
-2. Open it. A **Q** appears in the menu bar.
-3. Press **⌘,**, pick **Teamwork** as the provider, then enter your site
-   (`yourcompany` or `yourcompany.eu.teamwork.com`) and your API key
-   (Teamwork: avatar › Edit my details › API & Mobile).
+2. Open it. A **Q** appears in the menu bar, and a setup window opens.
+3. Follow the setup window. For Teamwork, enter your site (`yourcompany` or
+   `yourcompany.eu.teamwork.com`) and your API key (Teamwork: avatar › Edit my
+   details › API & Mobile). Change anything later with **⌘,**.
 
-Requires macOS on Apple Silicon. Without Teamwork set up, Quarter runs on mock
-data so you can try it out.
+Requires macOS on Apple Silicon. Without Teamwork, Quarter tracks time against
+projects and tasks saved on your Mac.
 
 ## Keyboard
 
@@ -66,7 +66,7 @@ data so you can try it out.
 | Review Time | **↵** | Edit billable time (`1:15`, `75m`, `1.5h`) and note |
 | | **S** / **⇧S** | Submit entry / submit all drafts |
 | | **/** | Ask AI to fix the day |
-| | **⌘Z** | Undo the last AI edit |
+| | **⌘Z** / **⇧⌘Z** | Undo / redo the last merge, consolidation or AI edit, also after it was submitted |
 
 ## AI (optional)
 

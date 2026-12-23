@@ -4,6 +4,16 @@ Each release's section here becomes its GitHub release notes and the message
 of its commit in the public repository (scripts/release.sh). Keep each bullet
 on one line: GitHub shows line breaks in release notes as they are.
 
+## 0.5.0
+
+- When rounding is always up, short consecutive entries in the same project that fit in one rounding interval are now billed together on the latest task: 6 and 7 minutes make one 15-minute entry, not two. ⌘Z in Review Time undoes it, and Settings › Time turns it off.
+- A setup window at first launch: choose where your tasks come from, check the Teamwork connection, set rounding, and optionally turn on AI and context awareness. If you already use Quarter it opens once after updating, and Skip Setup leaves everything as it is. Open it again from Settings › General.
+- Undo in Review Time now works after a merge or AI edit was submitted: the original entries come back and your time tracker is updated to match, without duplicates.
+- ⇧⌘Z in Review Time redoes the edit you just undid.
+- Review Time only offers to merge entries that belong together: consecutive entries of one task whose tracked or rounded times are at most half the rounding interval apart. Separate sessions of the same task are left alone.
+- AI time edits no longer leave an extra entry of a few seconds when a change runs up to the end of an entry.
+- The web demo no longer crashes when opening windows such as Review Time or Settings.
+
 ## 0.4.0
 
 - Review Time suggestions can be applied, dismissed for good, or rejected, which stops Quarter from making that match again. ⌘Z undoes each.

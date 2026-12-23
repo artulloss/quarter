@@ -128,6 +128,7 @@ impl AppModel {
             day_start: day.start,
             running: day.running,
             twelve_hour: self.settings.twelve_hour,
+            merge: self.settings.merge_rule(),
             resolve: &resolve,
         };
         timeedit::plan(&ctx, ops)
@@ -174,15 +175,33 @@ impl AppModel {
     /// message for the footer.
     pub(crate) fn undo_time_edit(&mut self, cx: &mut Context<Self>) -> (Option<Undo>, String) {
         let result = self.store.undo_last_edit(now_ms());
+        self.after_undo(result, "undo", cx)
+    }
+
+    /// Applies the latest undone time edit again; returns as
+    /// [`Self::undo_time_edit`].
+    pub(crate) fn redo_time_edit(&mut self, cx: &mut Context<Self>) -> (Option<Undo>, String) {
+        let result = self.store.redo_last_edit();
+        self.after_undo(result, "redo", cx)
+    }
+
+    fn after_undo(
+        &mut self,
+        result: quarter_storage::Result<Undo>,
+        verb: &str,
+        cx: &mut Context<Self>,
+    ) -> (Option<Undo>, String) {
         self.reload_sessions();
+        self.pump_outbox(cx); // submitted edits: the reversal goes out
         cx.notify();
         let message = match &result {
-            Ok(Undo::Nothing) => "Nothing to undo".into(),
+            Ok(Undo::Nothing) => format!("Nothing to {verb}"),
             Ok(Undo::Undone(s)) => format!("Undid: {s}"),
+            Ok(Undo::Redone(s)) => format!("Redid: {s}"),
             Ok(Undo::Blocked(s)) => {
-                format!("Can't undo “{s}”: its changes were already submitted")
+                format!("Can't {verb} “{s}” while it is being submitted; try again in a moment")
             }
-            Err(e) => format!("Undo failed: {e}"),
+            Err(e) => format!("Could not {verb}: {e}"),
         };
         (result.ok(), message)
     }
@@ -293,8 +312,10 @@ another task (\"the first 20 minutes of this were really X\").
 - add {start, end, task_id|task_query, note}: time that was not tracked; must not \
 overlap other entries.
 - split {entry, at}: split an entry in two.
-- merge {entries, note?}: combine entries of the SAME task into one (it starts at \
-the earliest start and lasts their total time). Gaps between them are not added.
+- merge {entries, note?}: combine consecutive entries of the SAME task into one (it \
+starts at the earliest start and lasts their total time). Gaps between them are not \
+added. Only for work fragmented by stopping and restarting the timer: no other entry \
+in between, and at most half the rounding interval between their tracked or rounded times.
 - set_note {entry, note}: replace a description (\"\" clears it).
 - set_billable {entry, minutes}: override billable minutes (rounding otherwise \
 applies automatically; do not set it just to round).

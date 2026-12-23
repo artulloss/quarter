@@ -1,7 +1,7 @@
 //! Review Time list layout: sessions grouped under a header per local day,
 //! and the run of consecutive same-task drafts that `M` merges.
 
-use quarter_core::Millis;
+use quarter_core::{MergeCandidate, MergeRule, Millis};
 use quarter_storage::{SessionRecord, SubmitStatus};
 
 /// Summary shown in a day's header.
@@ -25,7 +25,11 @@ pub enum Item {
 }
 
 /// `sessions` newest-first (as loaded). A header precedes each day's sessions.
-pub fn group_by_day(sessions: &[SessionRecord], day_of: impl Fn(Millis) -> Millis) -> Vec<Item> {
+pub fn group_by_day(
+    sessions: &[SessionRecord],
+    day_of: impl Fn(Millis) -> Millis,
+    rule: &MergeRule<'_>,
+) -> Vec<Item> {
     let mut items = Vec::with_capacity(sessions.len() + 8);
     let mut ix = 0;
     while ix < sessions.len() {
@@ -41,7 +45,11 @@ pub fn group_by_day(sessions: &[SessionRecord], day_of: impl Fn(Millis) -> Milli
             actual_ms: counted.clone().map(|s| s.actual_ms).sum(),
             billable_ms: counted.filter(|s| s.billable).map(|s| s.billable_ms).sum(),
             drafts: group.iter().filter(|s| s.status.to_submit() && s.billable_ms > 0).count(),
-            mergeable: runs(group).into_iter().filter(|r| r.len() >= 2).map(|r| r.len()).sum(),
+            mergeable: runs(group, rule)
+                .into_iter()
+                .filter(|r| r.len() >= 2)
+                .map(|r| r.len())
+                .sum(),
         }));
         items.extend((ix..end).map(Item::Session));
         ix = end;
@@ -55,12 +63,16 @@ pub fn merge_run(
     sessions: &[SessionRecord],
     selected: i64,
     day_of: impl Fn(Millis) -> Millis,
+    rule: &MergeRule<'_>,
 ) -> Vec<i64> {
     let Some(sel) = sessions.iter().find(|s| s.id == selected) else { return Vec::new() };
     let day = day_of(sel.started_at);
     let same_day: Vec<SessionRecord> =
         sessions.iter().filter(|s| day_of(s.started_at) == day).cloned().collect();
-    runs(&same_day).into_iter().find(|r| r.contains(&selected)).unwrap_or_else(|| vec![selected])
+    runs(&same_day, rule)
+        .into_iter()
+        .find(|r| r.contains(&selected))
+        .unwrap_or_else(|| vec![selected])
 }
 
 /// Drafts, and sent entries without a pending request (merging those
@@ -76,40 +88,40 @@ fn mergeable(status: SubmitStatus) -> bool {
     )
 }
 
-/// Maximal runs (ids, oldest first) of consecutive same-task mergeable
-/// entries among one day's sessions. Discarded and superseded entries are
-/// ignored; any other entry ends a run.
-fn runs(day: &[SessionRecord]) -> Vec<Vec<i64>> {
-    let mut live: Vec<&SessionRecord> = day
+/// Maximal runs (ids, oldest first) of entries among one day's sessions that
+/// `rule` allows to merge. Discarded, superseded and deleted entries are
+/// ignored, as in `AppModel::review_day`.
+fn runs(day: &[SessionRecord], rule: &MergeRule<'_>) -> Vec<Vec<i64>> {
+    let live: Vec<MergeCandidate> = day
         .iter()
-        .filter(|s| !matches!(s.status, SubmitStatus::Discarded | SubmitStatus::Superseded))
+        .filter(|s| !s.status.gone())
+        .map(|s| MergeCandidate {
+            id: s.id,
+            task_id: s.task_id,
+            started_at: s.started_at,
+            ended_at: s.ended_at,
+            locked: !mergeable(s.status),
+        })
         .collect();
-    live.sort_by_key(|s| (s.started_at, s.id));
-    let mut out: Vec<Vec<i64>> = Vec::new();
-    let mut prev: Option<&SessionRecord> = None;
-    for s in live {
-        if !mergeable(s.status) {
-            prev = None;
-            continue;
-        }
-        match (prev, out.last_mut()) {
-            (Some(p), Some(run)) if p.task_id == s.task_id => run.push(s.id),
-            _ => out.push(vec![s.id]),
-        }
-        prev = Some(s);
-    }
-    out
+    rule.runs(&live).into_iter().map(|r| r.into_iter().map(|i| live[i].id).collect()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quarter_core::TaskId;
+    use quarter_core::{RoundingMode, RoundingPolicy, TaskId};
 
     const MIN: Millis = 60_000;
     const DAY: Millis = 24 * 60 * MIN;
     const D0: Millis = 20_000 * DAY;
     const D1: Millis = D0 + DAY;
+
+    /// One-minute entries ten minutes apart are close enough: 15 min, up.
+    const RULE: MergeRule<'static> = MergeRule {
+        rounding: RoundingPolicy { increment_ms: 15 * MIN, mode: RoundingMode::Up },
+        align_ms: 0,
+        utc_offset_ms: &|_| 0,
+    };
 
     fn day_of(t: Millis) -> Millis {
         t - t.rem_euclid(DAY)
@@ -167,7 +179,7 @@ mod tests {
             s(2, 1, D1 + 540 * MIN, Draft),
             s(3, 1, D0 + 1439 * MIN, Draft),
         ]);
-        let items = group_by_day(&v, day_of);
+        let items = group_by_day(&v, day_of, &RULE);
         assert_eq!(items.len(), 5);
         assert!(matches!(&items[0], Item::Header(h) if h.day == D1));
         assert_eq!(items[1], Item::Session(0));
@@ -179,7 +191,7 @@ mod tests {
     #[test]
     fn midnight_splits_days() {
         let v = newest_first(vec![s(1, 1, D0 + 1439 * MIN, Draft), s(2, 1, D1 + MIN, Draft)]);
-        assert_eq!(header_days(&group_by_day(&v, day_of)), vec![D1, D0]);
+        assert_eq!(header_days(&group_by_day(&v, day_of, &RULE)), vec![D1, D0]);
     }
 
     #[test]
@@ -192,7 +204,7 @@ mod tests {
             s(3, 1, D0 + 30 * MIN, Discarded),
             zero,
         ]);
-        let Item::Header(h) = &group_by_day(&v, day_of)[0] else { panic!("no header") };
+        let Item::Header(h) = &group_by_day(&v, day_of, &RULE)[0] else { panic!("no header") };
         assert_eq!(h.actual_ms, 3 * MIN);
         assert_eq!(h.billable_ms, 30 * MIN);
         assert_eq!(h.drafts, 1);
@@ -205,7 +217,20 @@ mod tests {
             s(2, 1, D0 + 20 * MIN, Draft),
             s(3, 1, D0 + 30 * MIN, Draft),
         ]);
-        assert_eq!(merge_run(&v, 2, day_of), vec![1, 2, 3]);
+        assert_eq!(merge_run(&v, 2, day_of, &RULE), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn header_and_run_leave_out_a_later_session() {
+        let v = newest_first(vec![
+            s(1, 1, D0 + 10 * MIN, Draft),
+            s(2, 1, D0 + 20 * MIN, Draft),
+            s(3, 1, D0 + 300 * MIN, Draft),
+        ]);
+        assert_eq!(merge_run(&v, 1, day_of, &RULE), vec![1, 2]);
+        assert_eq!(merge_run(&v, 3, day_of, &RULE), vec![3]);
+        let Item::Header(h) = &group_by_day(&v, day_of, &RULE)[0] else { panic!("no header") };
+        assert_eq!(h.mergeable, 2);
     }
 
     #[test]
@@ -215,7 +240,7 @@ mod tests {
             s(2, 2, D0 + 20 * MIN, Discarded),
             s(3, 1, D0 + 30 * MIN, Draft),
         ]);
-        assert_eq!(merge_run(&v, 3, day_of), vec![1, 3]);
+        assert_eq!(merge_run(&v, 3, day_of, &RULE), vec![1, 3]);
     }
 
     #[test]
@@ -225,31 +250,31 @@ mod tests {
             s(2, 1, D0 + 20 * MIN, Queued),
             s(3, 1, D0 + 30 * MIN, Draft),
         ]);
-        assert_eq!(merge_run(&queued_between, 3, day_of), vec![3]);
+        assert_eq!(merge_run(&queued_between, 3, day_of, &RULE), vec![3]);
         let other_task = newest_first(vec![
             s(1, 1, D0 + 10 * MIN, Draft),
             s(2, 2, D0 + 20 * MIN, Draft),
             s(3, 1, D0 + 30 * MIN, Draft),
         ]);
-        assert_eq!(merge_run(&other_task, 1, day_of), vec![1]);
+        assert_eq!(merge_run(&other_task, 1, day_of, &RULE), vec![1]);
     }
 
     #[test]
     fn run_never_crosses_days() {
         let v = newest_first(vec![s(1, 1, D0 + 1439 * MIN, Draft), s(2, 1, D1 + MIN, Draft)]);
-        assert_eq!(merge_run(&v, 2, day_of), vec![2]);
+        assert_eq!(merge_run(&v, 2, day_of, &RULE), vec![2]);
     }
 
     #[test]
     fn locked_selection_has_no_run() {
         let v = newest_first(vec![s(1, 1, D0 + 10 * MIN, Draft), s(2, 1, D0 + 20 * MIN, Queued)]);
-        assert!(merge_run(&v, 2, day_of).len() < 2);
+        assert!(merge_run(&v, 2, day_of, &RULE).len() < 2);
     }
 
     #[test]
     fn sent_entries_merge_with_drafts() {
         let v = newest_first(vec![s(1, 1, D0 + 10 * MIN, Sent), s(2, 1, D0 + 20 * MIN, Draft)]);
-        assert_eq!(merge_run(&v, 2, day_of), vec![1, 2]);
+        assert_eq!(merge_run(&v, 2, day_of, &RULE), vec![1, 2]);
     }
 
     #[test]
@@ -259,7 +284,7 @@ mod tests {
             s(2, 1, D0 + 20 * MIN, Draft),
             s(3, 2, D0 + 30 * MIN, Draft),
         ]);
-        let Item::Header(h) = &group_by_day(&v, day_of)[0] else { panic!("no header") };
+        let Item::Header(h) = &group_by_day(&v, day_of, &RULE)[0] else { panic!("no header") };
         assert_eq!(h.mergeable, 2);
     }
 }

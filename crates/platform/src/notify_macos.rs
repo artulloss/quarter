@@ -11,9 +11,9 @@ use objc2_foundation::{NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, N
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification,
     UNNotificationAction, UNNotificationActionOptions, UNNotificationCategory,
-    UNNotificationCategoryOptions, UNNotificationPresentationOptions, UNNotificationRequest,
-    UNNotificationResponse, UNNotificationSettings, UNUserNotificationCenter,
-    UNUserNotificationCenterDelegate,
+    UNNotificationCategoryOptions, UNNotificationInterruptionLevel,
+    UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
+    UNNotificationSettings, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 
 use crate::notify::{
@@ -129,6 +129,10 @@ pub fn show(reminder: &Reminder) {
     content.setTitle(&NSString::from_str(&reminder.title));
     content.setBody(&NSString::from_str(&reminder.body));
     content.setCategoryIdentifier(&id);
+    // Breaks through Focus. Only honoured when the app is signed with the
+    // time-sensitive entitlement (see scripts/bundle.sh); otherwise macOS
+    // treats it as an ordinary notification.
+    content.setInterruptionLevel(UNNotificationInterruptionLevel::TimeSensitive);
     let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &content, None);
     let done = RcBlock::new(|error: *mut NSError| log_error("could not show reminder", error));
     center.addNotificationRequest_withCompletionHandler(&request, Some(&done));
