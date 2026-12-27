@@ -2,7 +2,9 @@
 //! user overrides, conflict checks and glyph labels. The views own their
 //! actions and contexts; this module only lists which key triggers what.
 
-use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem};
+use gpui::{
+    Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, Modifiers, OperatingSystem,
+};
 use quarter_storage::Store;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -21,7 +23,7 @@ impl Group {
     pub fn label(self) -> &'static str {
         match self {
             Group::Global => "Global",
-            Group::Palette => "Palette",
+            Group::Palette => "Task Picker",
             Group::Review => "Review Time",
             Group::Task => "Task",
             Group::Email => "Email",
@@ -46,7 +48,7 @@ pub struct Entry {
 }
 
 pub const GLOBAL_PALETTE: &str = "global.palette";
-pub const GLOBAL_NAME: &str = "Open palette";
+pub const GLOBAL_NAME: &str = "Open Task Picker";
 pub const GLOBAL_DEFAULT: &str = "cmd-shift-space";
 
 /// Keys that only move around; never shown or editable.
@@ -412,6 +414,16 @@ pub static ENTRIES: &[Entry] = &[
         true,
         hi::NextWeek
     ),
+    entry!(
+        "review.export",
+        Review,
+        "Export CSV",
+        hi::TABLE_CONTEXT,
+        [],
+        ["cmd-shift-e"],
+        true,
+        hi::Export
+    ),
     entry!("review.save_edit", Review, "", hi::EDIT_CONTEXT, ["enter"], [], false, hi::SaveEdit),
     entry!(
         "review.cancel_edit",
@@ -423,15 +435,26 @@ pub static ENTRIES: &[Entry] = &[
         false,
         hi::CancelEdit
     ),
+    entry!("review.next_field", Review, "", hi::EDIT_CONTEXT, ["tab"], [], false, hi::NextField),
     entry!(
-        "review.next_field",
+        "review.prev_field",
         Review,
         "",
         hi::EDIT_CONTEXT,
-        ["tab", "shift-tab"],
+        ["shift-tab"],
         [],
         false,
-        hi::NextField
+        hi::PrevField
+    ),
+    entry!(
+        "review.toggle_field",
+        Review,
+        "",
+        hi::CHECK_CONTEXT,
+        ["space"],
+        [],
+        false,
+        hi::ToggleField
     ),
     entry!(
         "review.merge_apply",
@@ -677,6 +700,8 @@ pub static ENTRIES: &[Entry] = &[
         false,
         se::PrevTab
     ),
+    entry!("settings.tab_right", Settings, "", se::TABS_CONTEXT, ["right"], [], false, se::NextTab),
+    entry!("settings.tab_left", Settings, "", se::TABS_CONTEXT, ["left"], [], false, se::PrevTab),
     entry!("onboarding.back", Settings, "Setup: back", ob::CONTEXT, [], ["cmd-["], false, ob::Back),
     entry!("settings.next_field", Settings, "", se::CONTEXT, ["tab"], [], false, se::NextField),
     entry!(
@@ -730,6 +755,46 @@ pub static ENTRIES: &[Entry] = &[
         ["cmd-m"],
         false,
         se::ManageUsage
+    ),
+    entry!(
+        "settings.keep_editing",
+        Settings,
+        "",
+        se::UNSAVED_CONTEXT,
+        ["escape"],
+        [],
+        false,
+        se::KeepEditing
+    ),
+    entry!(
+        "settings.next_answer",
+        Settings,
+        "",
+        se::UNSAVED_CONTEXT,
+        ["tab", "right"],
+        [],
+        false,
+        se::NextAnswer
+    ),
+    entry!(
+        "settings.prev_answer",
+        Settings,
+        "",
+        se::UNSAVED_CONTEXT,
+        ["shift-tab", "left"],
+        [],
+        false,
+        se::PrevAnswer
+    ),
+    entry!(
+        "settings.press_answer",
+        Settings,
+        "",
+        se::UNSAVED_CONTEXT,
+        ["enter", "space"],
+        [],
+        false,
+        se::PressAnswer
     ),
     entry!(
         "settings.choice_down",
@@ -916,7 +981,7 @@ impl Refusal {
                 format!("{key_glyphs} is already {name} in {}", group.label())
             }
             Refusal::TextEditing => format!("{key_glyphs} is used for text editing"),
-            Refusal::Global => format!("{key_glyphs} is the global shortcut for the palette"),
+            Refusal::Global => format!("{key_glyphs} is the global shortcut for the Task Picker"),
             Refusal::NeedsModifier => "Use ⌘, ⌃ or ⌥ with this key".into(),
             Refusal::Invalid => format!("{key_glyphs} isn't a key Quarter can use"),
         }
@@ -1003,20 +1068,33 @@ fn taken_by(e: &Entry, key: &str, o: &Overrides, own: Option<(&str, usize)>) -> 
 
 /// Apple-style label: modifiers in ⌃⌥⇧⌘ order, then the key.
 pub fn glyphs(key: &str) -> String {
-    let Ok(k) = parse(key) else { return key.to_string() };
+    keycaps(key).into_iter().map(|cap| cap.label).collect()
+}
+
+/// One key of a shortcut, as drawn on its own keycap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keycap {
+    pub label: String,
+    /// The modifier this is; none for the key itself.
+    pub modifier: Modifiers,
+}
+
+/// The keys of a shortcut in the order [`glyphs`] shows them.
+pub fn keycaps(key: &str) -> Vec<Keycap> {
+    let Ok(k) = parse(key) else {
+        return vec![Keycap { label: key.to_string(), modifier: Modifiers::none() }];
+    };
+    let mut caps: Vec<Keycap> = [
+        (k.modifiers.control, "⌃", Modifiers::control()),
+        (k.modifiers.alt, "⌥", Modifiers::alt()),
+        (k.modifiers.shift, "⇧", Modifiers::shift()),
+        (k.modifiers.platform, "⌘", Modifiers::command()),
+    ]
+    .into_iter()
+    .filter(|(used, ..)| *used)
+    .map(|(_, label, modifier)| Keycap { label: label.to_string(), modifier })
+    .collect();
     let mut out = String::new();
-    if k.modifiers.control {
-        out.push('⌃');
-    }
-    if k.modifiers.alt {
-        out.push('⌥');
-    }
-    if k.modifiers.shift {
-        out.push('⇧');
-    }
-    if k.modifiers.platform {
-        out.push('⌘');
-    }
     match k.key.as_str() {
         "enter" => out.push('↵'),
         "tab" => out.push('⇥'),
@@ -1031,7 +1109,8 @@ pub fn glyphs(key: &str) -> String {
         s if s.chars().count() == 1 => out.extend(s.chars().flat_map(char::to_uppercase)),
         s => out.push_str(s),
     }
-    out
+    caps.push(Keycap { label: out, modifier: Modifiers::none() });
+    caps
 }
 
 const OVERRIDES_ROW: &str = "keymap.overrides";
@@ -1277,9 +1356,12 @@ mod tests {
         // 103 before context awareness added pin, not-this, the Context tab
         // and the three Review Time suggestion keys; 109 before ↓ opened the
         // email window's due date calendar; 111 before first-launch setup
-        // got its Back key.
+        // got its Back key; 112 before Settings asked about unsaved changes;
+        // 119 before Review Time's CSV export got its key; 120 before ← →
+        // switched Settings tabs; 122 before Space ticked Billable in Review
+        // Time's edit bar.
         let cx = gpui::TestAppContext::single();
-        assert_eq!(cx.read(|cx| bindings(&Overrides::default(), cx).len()), 112);
+        assert_eq!(cx.read(|cx| bindings(&Overrides::default(), cx).len()), 123);
     }
 
     #[test]
@@ -1351,6 +1433,19 @@ mod tests {
     #[test]
     fn same_key_in_other_group_is_fine() {
         assert_eq!(ok("task.improve", "cmd-e", &Overrides::default()), Ok(()));
+    }
+
+    #[test]
+    fn export_key_is_free_in_review() {
+        // ⇧⌘E is also the picker's "New task from email", in another window.
+        let o = Overrides::default();
+        let export = find("review.export").unwrap();
+        assert!(editable(export));
+        assert_eq!(effective(export, &o), ["cmd-shift-e"]);
+        assert_eq!(
+            ok("review.submit", "cmd-shift-e", &o),
+            Err(Refusal::Taken { name: "Export CSV", group: Group::Review })
+        );
     }
 
     #[test]
@@ -1435,7 +1530,7 @@ mod tests {
         let before = k.overrides.clone();
         assert_eq!(
             apply_change(&mut k, "palette.stop", None),
-            Err("⌘. is already Review Time in Palette".to_string())
+            Err("⌘. is already Review Time in Task Picker".to_string())
         );
         assert_eq!(k.overrides, before);
     }
@@ -1446,7 +1541,7 @@ mod tests {
         apply_change(&mut k, "palette.stop", Some("cmd-shift-space")).unwrap();
         assert_eq!(
             apply_change(&mut k, GLOBAL_PALETTE, None),
-            Err("⇧⌘Space is already Stop timer in Palette".to_string())
+            Err("⇧⌘Space is already Stop timer in Task Picker".to_string())
         );
         assert_eq!(k.hotkey, "ctrl-alt-k");
     }
@@ -1458,7 +1553,7 @@ mod tests {
         apply_change(&mut k, GLOBAL_PALETTE, Some("cmd-.")).unwrap();
         assert_eq!(
             apply_change(&mut k, "palette.stop", None),
-            Err("⌘. is the global shortcut for the palette".to_string())
+            Err("⌘. is the global shortcut for the Task Picker".to_string())
         );
     }
 
@@ -1475,7 +1570,7 @@ mod tests {
         apply_change(&mut k, GLOBAL_PALETTE, Some("ctrl-alt-k")).unwrap();
         assert_eq!(
             apply_change(&mut k, GLOBAL_PALETTE, None).unwrap(),
-            "Open palette is back to ⇧⌘Space"
+            "Open Task Picker is back to ⇧⌘Space"
         );
         assert_eq!(k.hotkey, GLOBAL_DEFAULT);
     }

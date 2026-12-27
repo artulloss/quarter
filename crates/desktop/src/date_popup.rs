@@ -226,7 +226,7 @@ impl DatePopup {
                     })
                     .when(state.is_in_range(), |d| d.bg(theme.row_selected))
                     .when(state.is_active() && !matches!(kind, MonthToggle | YearToggle), |d| {
-                        d.bg(theme.accent).text_color(gpui::white())
+                        d.bg(theme.accent_fill).text_color(gpui::white())
                     })
                     .when(!quiet && !state.is_active(), |d| {
                         d.cursor_pointer().hover(|s| s.bg(theme.row_hover))
@@ -269,10 +269,14 @@ impl Render for DatePopup {
         let trigger = Button::new("date")
             .key_context(TRIGGER_CONTEXT)
             .track_focus(&self.trigger)
-            .icon(IconName::Calendar);
+            .icon(IconName::Calendar)
+            .on_click(crate::a11y::press);
         let trigger = match self.label() {
-            Some(label) => trigger.small().label(label),
-            None => trigger.ghost().xsmall(),
+            Some(label) => trigger
+                .small()
+                .accessibility_label(format!("Dates to export, {label}"))
+                .label(label),
+            None => trigger.ghost().xsmall().accessibility_label("Choose due date"),
         };
         Popover::new("date-popup")
             // Above the button: both places it is used are near the bottom.

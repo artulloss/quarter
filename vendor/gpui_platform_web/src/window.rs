@@ -684,6 +684,8 @@ impl Drop for WebWindow {
         // out so the inner can actually be freed.
         self.inner.mql_handle.borrow_mut().take();
 
+        self.inner.state.borrow_mut().renderer.destroy();
+        release_webgl_context(&self.inner.canvas);
         let canvas: &web_sys::Element = self.inner.canvas.as_ref();
         canvas.remove();
         self.inner.ime_mirror.remove();
@@ -693,6 +695,26 @@ impl Drop for WebWindow {
             self.active_window.borrow_mut().take();
         }
         self.lifecycle.set(WebWindowLifecycle::Closed);
+    }
+}
+
+/// QUARTER PATCH: gives up a closed window's WebGL2 context now rather than when
+/// the canvas is garbage collected. Browsers keep only so many contexts (16 in
+/// Chrome) and drop the oldest beyond that, which may be an open window's. Does
+/// nothing for a WebGPU canvas, which has no "webgl2" context.
+fn release_webgl_context(canvas: &web_sys::HtmlCanvasElement) {
+    let Ok(Some(context)) = canvas.get_context("webgl2") else {
+        return;
+    };
+    let call = |target: &JsValue, method: &str, argument: &JsValue| {
+        js_sys::Reflect::get(target, &method.into())?
+            .dyn_into::<js_sys::Function>()?
+            .call1(target, argument)
+    };
+    let released = call(&context, "getExtension", &"WEBGL_lose_context".into())
+        .and_then(|extension| call(&extension, "loseContext", &JsValue::UNDEFINED));
+    if let Err(error) = released {
+        log::warn!("Failed to release a closed window's WebGL2 context: {error:?}");
     }
 }
 
@@ -712,6 +734,16 @@ fn create_host(
         .dyn_into()
         .map_err(|error| anyhow::anyhow!("Created element is not HTML: {error:?}"))?;
     host.set_attribute("data-gpui-window", "").ok();
+    // The page draws the window controls and resize edges, so tell it which
+    // sizes the window allows.
+    if params.is_resizable {
+        let min = params.window_min_size.unwrap_or_default();
+        host.set_attribute(
+            "data-min-size",
+            &format!("{} {}", f32::from(min.width), f32::from(min.height)),
+        )
+        .ok();
+    }
     let bounds = params.bounds;
     let style = host.style();
     for (property, value) in [

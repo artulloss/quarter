@@ -186,8 +186,9 @@ pub fn parse_date(input: &str, today: i64) -> Option<i64> {
 }
 
 /// Parses a duration typed by the user: `1:15`, `75`, `75m`, `1h`, `1.25h`,
-/// `1h 15m`, `1h15`. A bare number means minutes. Returns `None` for anything
-/// else or for negative values; the result is rounded to whole minutes.
+/// `1.25`, `1h 15m`, `1h15`. A bare whole number means minutes, one with a
+/// decimal point hours. Returns `None` for anything else or for negative
+/// values; the result is rounded to whole minutes.
 pub fn parse_duration(input: &str) -> Option<Millis> {
     let s: String = input.trim().to_ascii_lowercase().split_whitespace().collect();
     // Only digits, '.', ':' and unit letters; this also rejects any sign.
@@ -207,6 +208,8 @@ pub fn parse_duration(input: &str) -> Option<Millis> {
             m => m.parse().ok()?,
         };
         h * 60.0 + m
+    } else if s.contains('.') && !s.contains('m') {
+        s.parse::<f64>().ok()? * 60.0
     } else {
         s.trim_end_matches("min").trim_end_matches('m').parse().ok()?
     };
@@ -305,6 +308,9 @@ mod tests {
         assert_eq!(parse_duration("45 min"), m(45));
         assert_eq!(parse_duration("1h"), m(60));
         assert_eq!(parse_duration("1.25h"), m(75));
+        assert_eq!(parse_duration("1.25"), m(75));
+        assert_eq!(parse_duration(".5"), m(30));
+        assert_eq!(parse_duration("1.5m"), m(2));
         assert_eq!(parse_duration("1h 15m"), m(75));
         assert_eq!(parse_duration("1H15"), m(75));
         assert_eq!(parse_duration(" 0 "), m(0));

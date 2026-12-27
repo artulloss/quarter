@@ -24,7 +24,10 @@ mod unsupported;
 
 pub use hotkey::parse_hotkey;
 #[cfg(target_os = "macos")]
-pub use macos::{Integration, hide_from_dock, login_item, show_in_dock};
+pub use macos::{
+    Integration, hide_from_dock, login_item, report_key_window, show_in_dock, voice_over_running,
+    wake_accessibility,
+};
 #[cfg(not(target_os = "macos"))]
 pub use unsupported::{Integration, hide_from_dock, login_item, show_in_dock};
 
@@ -289,6 +292,44 @@ pub fn utc_offset_secs(_ts_ms: i64) -> i32 {
     0 // TODO(windows): GetTimeZoneInformationForYear / SystemTimeToTzSpecificLocalTime
 }
 
+/// Whether the system shows times as `2:05 PM` rather than `14:05`: the
+/// region's custom, or the user's own choice in System Settings.
+#[cfg(target_os = "macos")]
+pub fn prefers_twelve_hour() -> bool {
+    use objc2_foundation::{NSDateFormatter, NSLocale, NSString};
+    // "j" stands for the hour in the locale's preferred format.
+    NSDateFormatter::dateFormatFromTemplate_options_locale(
+        &NSString::from_str("j"),
+        0,
+        Some(&NSLocale::currentLocale()),
+    )
+    .is_none_or(|f| is_twelve_hour_pattern(&f.to_string()))
+}
+
+/// The browser's locale decides in the web build.
+#[cfg(target_family = "wasm")]
+pub fn prefers_twelve_hour() -> bool {
+    let options = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&options, &"hour".into(), &"numeric".into());
+    let format = js_sys::Intl::DateTimeFormat::new(&js_sys::Array::new(), &options);
+    js_sys::Reflect::get(&format.resolved_options(), &"hour12".into())
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+#[cfg(not(any(target_os = "macos", target_family = "wasm")))]
+pub fn prefers_twelve_hour() -> bool {
+    true // TODO(windows/linux): GetLocaleInfoEx / nl_langinfo
+}
+
+/// Whether a Unicode date pattern has a 12-hour hour (`h` or `K`), ignoring
+/// quoted text such as the `h` in French `HH 'h'`.
+#[cfg(any(target_os = "macos", test))]
+fn is_twelve_hour_pattern(pattern: &str) -> bool {
+    pattern.split('\'').step_by(2).any(|part| part.contains(['h', 'K']))
+}
+
 /// An exclusive advisory lock that prevents two app instances from tracking
 /// time against the same database at once. Released when dropped or when the
 /// process exits (including crashes).
@@ -336,6 +377,16 @@ mod tests {
         drop(first);
         assert!(InstanceLock::acquire(&dir).unwrap().is_some());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hour_patterns_tell_the_clock() {
+        for twelve in ["h a", "h\u{202f}a", "a h", "Bh時", "aK時"] {
+            assert!(is_twelve_hour_pattern(twelve), "{twelve}");
+        }
+        for twenty_four in ["HH", "H", "HH 'h'", "HH 'Uhr'", "H時"] {
+            assert!(!is_twelve_hour_pattern(twenty_four), "{twenty_four}");
+        }
     }
 
     #[test]

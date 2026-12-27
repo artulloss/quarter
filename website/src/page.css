@@ -1,0 +1,343 @@
+/* The page around the demo's Mac (mac.css): a dim room, always dark, so that
+   Quarter's light window is the bright thing in it. --accent is the blue of
+   Quarter's settings. It is too dim for small text here: fills and the logo
+   only. Other colours appear only as tasks in the examples. */
+
+@font-face { font-family: "Onest"; font-weight: 100 900; font-display: swap; src: url("fonts/onest-latin.woff2") format("woff2"); }
+
+:root {
+  --bg: #20242b; --surface: #2d333d; --ink: #f1f3f6; --soft: #b4bbc6; --line: #ffffff24; --grid: #ffffff1a;
+  --accent: #0a6cff; --on-accent: #fff; --accent-over: #0059dd;
+  --home: #0a6cff; --api: #ec9270; --client: #f0cd6c; --inbox: #a9cbdc; --on-task: #20242b;
+  --gap: clamp(16px, 4vw, 56px);
+  /* Shorter than the window, so there is page to scroll beside the app.
+     Settings is 760px tall, under a 30px menu bar; windows shorter than that
+     get what fits. */
+  --desktop: clamp(590px, calc(100svh - 72px), 900px);
+  --text: "Onest", system-ui, sans-serif;
+  --mac: -apple-system, BlinkMacSystemFont, "Quarter Inter", system-ui, sans-serif;
+  --ease-out: cubic-bezier(.23, 1, .32, 1);
+  color-scheme: dark;
+}
+
+*, ::before, ::after { box-sizing: border-box; }
+[hidden]:not([hidden="until-found"]) { display: none !important; }
+/* No flash on a tap: everything that can be pressed has its own :active style. */
+html { -webkit-text-size-adjust: 100%; -webkit-tap-highlight-color: transparent; scrollbar-color: #59616e var(--bg); }
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+::selection { background: var(--accent); color: var(--on-accent); }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 400 17px/1.6 var(--text); -webkit-font-smoothing: antialiased; }
+a { color: inherit; text-underline-offset: .2em; }
+a, button { touch-action: manipulation; } /* no wait for a double tap */
+button { user-select: none; -webkit-user-select: none; }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; border-radius: 4px; }
+[tabindex="-1"]:focus { outline: none; }
+#note:focus-visible { outline: 3px solid var(--ink); }
+h1, h2, p { margin: 0; }
+h1, h2 { text-wrap: balance; font-weight: 600; letter-spacing: -.03em; }
+h1 { font-size: clamp(36px, 4.1vw, 66px); line-height: 1.06; }
+h2 { font-size: clamp(28px, 2.9vw, 44px); line-height: 1.12; }
+p { text-wrap: pretty; }
+kbd { font: 500 .9em/1 var(--mac); padding: .16em .42em; border-radius: 5px; background: var(--grid); white-space: nowrap; }
+.wrap { width: min(100% - 2 * var(--gap), 1600px); margin-inline: auto; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.lead { max-width: 60ch; margin-top: 16px; color: var(--soft); }
+.band { padding-top: clamp(80px, 9vw, 144px); }
+
+.skip { position: absolute; left: 12px; top: -80px; z-index: 9; padding: 12px 18px; border-radius: 8px;
+        background: var(--accent); color: var(--on-accent); font-weight: 600; }
+.skip:focus { top: 8px; }
+
+/* ---- Above the Mac ---- */
+.site { display: flex; align-items: center; justify-content: space-between; min-height: 60px; }
+.site a { display: inline-flex; align-items: center; min-height: 44px; text-decoration: none; }
+.site nav { display: flex; gap: 24px; }
+/* Hover styles need a real pointer: after a tap they would stay. */
+@media (hover: hover) and (pointer: fine) { .site a:hover, footer a:hover { text-decoration: underline; } }
+.site a:active, footer a:active, .unfold:active, .try-here:active:not(:disabled) { opacity: .6; }
+.brand { gap: 8px; font-weight: 600; font-size: 20px; }
+.brand svg { width: 26px; height: 26px; color: var(--accent); }
+
+.intro { display: grid; gap: 24px clamp(40px, 5vw, 100px); padding-block: 28px 52px; }
+@media (min-width: 900px) { .intro { grid-template-columns: minmax(0, 13fr) minmax(0, 11fr); } }
+.intro p { max-width: 60ch; color: var(--soft); }
+.get { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 4px; margin-top: 20px; }
+.intro .terms { margin-top: 10px; font-size: 15px; }
+.download { display: flex; align-items: center; justify-content: center; min-height: 50px; padding: 8px 24px; border-radius: 10px;
+            background: var(--accent); color: var(--on-accent); font-weight: 600; text-decoration: none; white-space: nowrap; }
+@media (hover: hover) and (pointer: fine) { .download:hover { background: var(--accent-over); } }
+.download:active { background: var(--accent-over); }
+/* The line that starts the demo; its keys light up as they are pressed. */
+.try-here { min-height: 44px; padding: 8px 12px; border: 0; border-radius: 8px; background: none; color: var(--soft);
+            font: inherit; text-align: left; cursor: pointer; }
+.try-here:disabled { cursor: default; }
+@media (hover: hover) and (pointer: fine) { .try-here:hover:not(:disabled) { color: var(--ink); text-decoration: underline; text-underline-offset: .2em; } }
+.keys { white-space: nowrap; }
+/* The keys charge the light that starts Quarter: each symbol ignites, a thread
+   joins the two modifiers, and Space glimmers until it is pressed. The light is
+   behind the text and moves only by transform and opacity. */
+.keys { position: relative; isolation: isolate; color: var(--ink); }
+.keys .pair { position: relative; }
+.keys [data-key] { position: relative; display: inline-block; padding: 0 .16em; transition: color .7s ease, text-shadow .7s ease; }
+.keys [data-key="space"] { margin-left: .1em; }
+.keys .down { color: #fff; text-shadow: 0 0 1px #fff, 0 0 9px #8fbcff; transition-duration: 0s; }
+/* ::before is the steady glow, which lingers like an ember; ::after the flare. */
+.keys [data-key]::before, .keys [data-key]::after { content: ""; position: absolute; z-index: -1; inset: -.6em -.75em; opacity: 0; pointer-events: none; }
+.keys [data-key]::before { background: radial-gradient(closest-side, #8fbcff99, #0a6cff80 35%, #0a6cff2e 65%, transparent);
+                           scale: .8; transition: opacity .7s ease, scale .7s var(--ease-out); }
+.keys .down::before { opacity: 1; scale: 1; transition-duration: .12s, .3s; }
+.keys [data-key]::after { background: radial-gradient(closest-side, #fff, #8fbcffcc 30%, #0a6cff66 60%, transparent); }
+.keys .down::after { animation: ignite .5s var(--ease-out); }
+.keys[data-charge="3"] .down::after { animation-name: flare; } /* another name, so that all three start over */
+@keyframes ignite { from { opacity: 1; transform: scale(.6); } to { opacity: 0; transform: scale(1.5); } }
+@keyframes flare { from { opacity: 1; transform: scale(.7); } to { opacity: 0; transform: scale(1.8); } }
+.keys[data-charge="2"] [data-key="space"]::before { opacity: .5; scale: 1; animation: glimmer .9s ease-in-out .3s infinite alternate; }
+@keyframes glimmer { to { opacity: .2; } }
+.thread { position: absolute; z-index: -1; left: 0; right: 0; bottom: -.12em; height: 1.5px;
+          background: linear-gradient(90deg, transparent, #8fbcff 25%, #fff 50%, #8fbcff 75%, transparent); opacity: 0; transform: scaleX(.05);
+          transform-origin: var(--from, left); transition: opacity .5s ease, transform 0s .5s; }
+.keys[data-charge="2"] .thread, .keys[data-charge="3"] .thread { opacity: 1; transform: none; transition: opacity .1s ease, transform .3s var(--ease-out); }
+@media (prefers-reduced-motion: reduce) {
+  .keys [data-key]::before { scale: none; }
+  .keys [data-key]::before, .keys [data-key]::after, .keys[data-charge] .down::after { animation: none !important; }
+  .keys .thread { transform: none !important; }
+}
+
+/* ---- The Mac ---- */
+/* Where demo.mjs centres the first window: halfway across the desktop and 40%
+   down it, below the 30px menu bar. */
+.still, .light { position: absolute; z-index: 1; width: 640px; height: 424px;
+         left: calc(50% - 320px); top: calc(30px + (100% - 30px - 424px) * .4);
+         left: round(calc(50% - 320px), 1px); top: calc(30px + round(calc((100% - 30px - 424px) * .4), 1px)); }
+.screen .still { border-radius: 16px; overflow: hidden; cursor: pointer;
+                 box-shadow: 0 0 0 .5px var(--edge); }
+/* The picture's shadow, apart from it so that the light falls on top. It goes
+   when the real window brings its own (.frame in mac.css). A shadow is hollow:
+   it reaches 16px in, so that no gap shows around the pressed picture. */
+.light::before { content: ""; position: absolute; inset: 16px; border-radius: 8px;
+                 box-shadow: 0 22px 60px 16px #00000073, 0 4px 14px 16px #0000002e; }
+[data-state="ready"] .light::before { opacity: 0; transition: opacity .2s ease; }
+.screen .still:disabled { cursor: default; }
+/* The shortcut's keys press it in, one at a time; launch.mjs lets it go. */
+.still { transition: scale .16s var(--ease-out); }
+.still[data-pressed="1"] { scale: .985; }
+.still[data-pressed="2"] { scale: .97; }
+
+/* The light that starts Quarter (launch.mjs): from the keys, over the
+   wallpaper, then around the window until the app has loaded. */
+.spark { position: absolute; z-index: 3; pointer-events: none; }
+.spark i { position: absolute; width: 96px; height: 96px; margin: -48px; opacity: 0;
+           background: radial-gradient(closest-side, #fff 0 7%, #8fbcff 14%, #0a6cff99 30%, #0a6cff33 58%, transparent); }
+.light { z-index: 0; pointer-events: none; }
+.wave { position: absolute; left: 50%; top: 0; width: 900px; height: 900px; margin: -450px; opacity: 0;
+        background: radial-gradient(closest-side, #8fbcff1f, #8fbcff2e 50%, #dcebffa6 78%, #8fbcff40 88%, transparent); }
+/* Only a ring of it, or Quarter's glass would show the rest: the mask leaves
+   out all but the outer 6px of the window. */
+.rim { position: absolute; inset: -50px; scale: var(--way, 1) 1; padding: 56px; opacity: 0; visibility: hidden;
+       -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor;
+       mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+       transition: opacity .4s ease, visibility 0s .4s; }
+.halo, .beam { position: absolute; inset: 48px; overflow: hidden; border-radius: 18px; }
+.halo { filter: blur(14px); inset: 40px; }
+.rim i { position: absolute; left: 50%; top: 50%; width: 800px; height: 800px; margin: -400px;
+         background: conic-gradient(transparent 35%, var(--accent) 78%, #8fbcff 94%, #eaf3ff); }
+[data-state="starting"] .light[data-lit] .rim { opacity: 1; visibility: visible; transition: opacity .2s var(--ease-out) var(--land, 0s); }
+.light[data-lit] .rim i { animation: around 2.4s linear var(--land, 0s) infinite; }
+@keyframes around { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) {
+  .still { transition: none; }
+  .still[data-pressed] { scale: none; }
+  .rim i { background: var(--accent); }
+  .light[data-lit] .rim i { animation: none; }
+}
+.still img { display: block; width: 640px; height: 424px; }
+.screen .still:focus-visible { outline: 3px solid #fff; outline-offset: 4px; }
+.progress { position: absolute; z-index: 1; left: 50%; bottom: 88px; translate: -50%; padding: 6px 14px; border-radius: 9px;
+            background: #000000a6; color: #fff; font-size: 14px; line-height: 20px; white-space: nowrap; font-variant-numeric: tabular-nums;
+            transition: opacity .2s var(--ease-out) .6s; }
+@starting-style { .progress { opacity: 0; } }
+.about { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px 32px; margin-top: 16px;
+         font-size: 15px; color: var(--soft); }
+.about p { max-width: 92ch; }
+@media (hover: hover) and (pointer: fine) { .plain:hover:not(:disabled) { border-color: var(--soft); } }
+.plain:active:not(:disabled) { border-color: var(--soft); }
+.plain { flex: none; min-height: 44px; padding: 8px 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface);
+         color: var(--ink); font: 500 15px/1.2 var(--text); cursor: pointer; }
+.plain:disabled { opacity: .55; cursor: default; }
+.failed { margin-top: 14px; }
+/* What a click presses. The launch takes the picture on from here (launch.mjs). */
+@media (prefers-reduced-motion: no-preference) {
+  .download, .plain { transition: scale .16s var(--ease-out); }
+  .download:active, .plain:active:not(:disabled), .still:active:not(:disabled) { scale: .97; }
+}
+
+/* The recording takes the Mac's place where Quarter can't run or its windows
+   wouldn't fit (the same sizes as in page.mjs). */
+#reel { display: none; width: calc(100% - 2 * var(--gap)); max-width: 1000px; height: auto; aspect-ratio: 25 / 19; margin-inline: auto; border-radius: 12px; background: #15171c; }
+.recorded .screen, .recorded .about, .recorded .try-here, .recorded .try-link { display: none; }
+.recorded #reel { display: block; }
+@media (max-width: 719px), (max-height: 559px) {
+  .screen, .about, .try-here, .try-link { display: none; }
+  #reel { display: block; }
+}
+
+/* ---- Accordions (accordion.mjs) ---- */
+.unfold { display: flex; align-items: center; gap: 12px; padding: 0; border: 0; background: none; color: inherit;
+          font: inherit; letter-spacing: inherit; text-align: left; cursor: pointer; }
+.unfold::after { content: ""; flex: none; width: 8px; height: 8px; margin: 0 4px; border: solid var(--soft); border-width: 0 2px 2px 0;
+                 transform: translateY(-2px) rotate(45deg); transition: transform .2s var(--ease-out); }
+.unfold:focus-visible { outline-offset: 0; } /* clear of the text below */
+.unfold[aria-expanded="true"]::after { transform: translateY(2px) rotate(225deg); }
+@media (hover: hover) and (pointer: fine) { .unfold:hover { text-decoration: underline; text-underline-offset: .2em; } }
+/* No display while hidden: browsers without until-found need their own none. */
+.fold { opacity: 0; }
+.fold:not([hidden]) { display: grid; grid-template-rows: 0fr;
+                      transition: grid-template-rows .2s var(--ease-out), opacity .2s var(--ease-out); }
+.fold.open:not([hidden]) { grid-template-rows: 1fr; opacity: 1; }
+.fold > div { min-width: 0; min-height: 0; overflow: hidden; }
+@media (prefers-reduced-motion: reduce) {
+  .unfold::after { transition: none; }
+  .fold:not([hidden]) { transition: opacity .2s var(--ease-out); }
+}
+
+/* ---- What you tracked, and what you bill ---- */
+.day { margin-top: clamp(36px, 4vw, 60px); }
+.name { font-weight: 600; }
+.day .name { display: flex; justify-content: space-between; gap: 16px; font-variant-numeric: tabular-nums; }
+.day .row { position: relative; margin-top: 8px; }
+.day .tracked { height: clamp(56px, 6vw, 88px); margin-bottom: 28px; }
+.day .billed { height: clamp(96px, 13vw, 200px); margin-bottom: 12px; background: repeating-linear-gradient(90deg, var(--grid) 0 1px, transparent 1px calc(100% / 32)); }
+.day .row i { position: absolute; top: 0; bottom: 0; left: calc(var(--at) / 480 * 100%); width: calc(var(--for) / 480 * 100%);
+              padding: 8px 10px; overflow: hidden; border-radius: 4px; background-color: var(--c); color: var(--t, #fff);
+              font: 500 15px/1.3 var(--text); }
+.day .tracked i { box-shadow: inset -1.5px 0 0 var(--bg); }
+/* One cell for each quarter hour billed. */
+.day .billed i { background-image: linear-gradient(90deg, transparent calc(100% - 2px), var(--bg) 0);
+                 background-size: calc(100% / (var(--for) / 15)) 100%; }
+.home { --c: var(--home); } .api { --c: var(--api); --t: var(--on-task); } .client { --c: var(--client); } .inbox { --c: var(--inbox); }
+.day .scale { position: relative; height: 22px; font-size: 14px; line-height: 1; color: var(--soft); font-variant-numeric: tabular-nums; }
+.day .scale span { position: absolute; left: calc(var(--at) / 480 * 100%); translate: -50%; }
+.day .scale span:first-child { translate: 0; }
+.day .scale span:last-child { translate: -100%; }
+.day .key { display: flex; flex-wrap: wrap; gap: 6px 24px; margin: 14px 0 0; padding: 0; list-style: none; font-size: 15px; }
+.day .key li { display: flex; align-items: center; gap: 8px; }
+.day .key li::before { content: ""; width: 14px; height: 14px; border-radius: 4px; background: var(--c); }
+@media (max-width: 1099px) { .day .row i { font-size: 0; padding: 0; } }
+/* Phones: the day runs down the page, as in a calendar, tracked beside billed
+   and to the same scale. That leaves room to name every block, so no key. */
+@media (max-width: 599px) {
+  .day { --quarter: 18px; display: grid; grid-template-columns: auto minmax(0, 4fr) minmax(0, 9fr); gap: 10px 8px; }
+  .day .name { grid-row: 1; flex-direction: column; justify-content: flex-end; gap: 0; font-size: 15px; line-height: 1.35; }
+  .day .name span + span { color: var(--soft); font-weight: 400; }
+  .day .name:first-child { grid-column: 2; }
+  .day .billed, .day .name:not(:first-child) { grid-column: 3; }
+  .day .row, .day .scale { grid-row: 2; height: calc(32 * var(--quarter)); margin: 0; }
+  .day .tracked { grid-column: 2; }
+  .day .row { background: repeating-linear-gradient(var(--grid) 0 1px, transparent 1px calc(4 * var(--quarter))); }
+  .day .row i { left: 0; right: 0; width: auto; top: calc(var(--at) / 15 * var(--quarter)); bottom: auto; height: calc(var(--for) / 15 * var(--quarter)); }
+  /* Billed blocks are whole here: cells would look like empty rows. The quarter
+     hours are lines behind them, which only the billed blocks keep to. */
+  .day .billed { background: repeating-linear-gradient(var(--grid) 0 1px, transparent 1px var(--quarter)); }
+  .day .row i { box-shadow: inset 0 -1.5px 0 var(--bg); }
+  .day .billed i { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; background-image: none; }
+  .day .row i::before, .day .row i::after { font-size: 13px; line-height: 16px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .day .billed i::before { content: attr(data-task); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .day .row i::after { content: attr(data-time); }
+  .day .row i { padding: 0 8px; }
+  /* Some room above the text, less in blocks too short for it. */
+  .day .billed i::before, .day .billed i::after { margin-top: clamp(0px, (var(--for) / 15 * var(--quarter) - 18px) / 2, 3px); }
+  .day .tracked i::after { display: block; margin-top: clamp(0px, (var(--for) / 15 * var(--quarter) - 16px) / 2, 4px); line-height: 14px; }
+  .day .client, .day .inbox { --t: var(--on-task); }
+  .day .scale { grid-column: 1; width: 2ch; }
+  .day .scale span { left: auto; right: 0; top: calc(var(--at) / 480 * 100%); translate: 0 -50%; }
+  .day .scale span:first-child { translate: 0; }
+  .day .scale span:last-child { translate: 0 -100%; }
+  .day .key { display: none; }
+}
+@media (max-width: 359px) {
+  .day .row i { padding: 0 6px; }
+  .day .billed i { gap: 4px; }
+  .day .row i::before, .day .row i::after { font-size: 12px; }
+}
+#show-day { margin-top: 20px; }
+
+/* The day as a table: a window like the app's Review Time, always dark as the
+   page is, with the dark colours of crates/desktop/src/theme.rs and the sizes
+   of history.rs. */
+.sheet { --bg: #1c1c1f; --surface: #232327; --ink: #ececf0; --soft: #9a9aa2; --line: #ffffff14; --over: #ffffff0a;
+         --accent: #4c9bff;
+         flex-direction: column; width: min(100% - 32px, 640px); max-width: none; max-height: min(100dvh - 32px, 720px); padding: 0; border: 0;
+         border-radius: 16px; overflow: hidden; background: var(--bg); color: var(--ink); font: 400 13px/1.4 var(--mac);
+         box-shadow: 0 0 0 1px #ffffff1f, 0 22px 60px #00000073, 0 4px 14px #0000002e; }
+.sheet[open] { display: flex; }
+.sheet::backdrop { background: #0d0f13a6; }
+.sheet header { flex: none; display: flex; align-items: center; height: 40px; padding: 0 16px 0 38px; border-bottom: 1px solid var(--line);
+                user-select: none; -webkit-user-select: none; }
+.sheet h3 { margin: 0; font-size: inherit; font-weight: 600; }
+/* The close button of the simulated Mac's windows (mac.css), with more room to press it. */
+.sheet .frame-controls { display: flex; top: 13px; }
+.sheet button { padding: 0; border: 0; cursor: default; }
+.sheet button::before { content: ""; position: absolute; inset: -11px; }
+.sheet :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.sheet button:focus-visible { outline-offset: 2px; border-radius: 50%; }
+@media (pointer: coarse) { .sheet header { height: 48px; } .sheet .frame-controls { top: 17px; } .sheet button::before { inset: -15px; } }
+/* Without hover, the close button always shows its cross. */
+@media (hover: none) { .sheet .frame-controls svg { opacity: 1; } }
+.entries { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-color: auto; }
+.sheet table { width: 100%; border-collapse: separate; border-spacing: 0; font-variant-numeric: tabular-nums; }
+.sheet th, .sheet td { height: 44px; padding: 4px 0 4px 12px; border-bottom: 1px solid var(--line); font-weight: 400; text-align: left; white-space: nowrap; }
+.sheet tr > :first-child { padding-left: 16px; white-space: normal; }
+.sheet tr > :last-child { padding-right: 16px; font-weight: 500; }
+.sheet tr > :nth-last-child(-n+2) { text-align: right; }
+.sheet thead th { position: sticky; top: 0; height: 30px; padding-block: 0; background: var(--surface); color: var(--soft);
+                  font-size: 11px; text-transform: uppercase; }
+.sheet thead tr > *, .sheet .total > * { font-weight: 600 !important; }
+.sheet .total > * { background: var(--surface); }
+@media (hover: hover) and (pointer: fine) { .sheet tbody tr:not(.total):hover { background: var(--over); } }
+.sheet small { display: block; color: var(--soft); font-size: 12px; }
+.sheet > p { flex: none; padding: 7px 16px; border-top: 1px solid var(--line); background: var(--surface); color: var(--soft); font-size: 12px; }
+.sheet tbody tr:last-child > * { border-bottom: 0; }
+@media (min-width: 480px) { .sheet th:nth-last-child(3), .sheet td:nth-last-child(3) { width: 104px; }
+  .sheet tr > :nth-last-child(2) { width: 76px; } .sheet tr > :last-child { width: 100px; } }
+/* Narrow windows leave out Actual, as the app does; each row still says when it was tracked. */
+@media (max-width: 479px) { .sheet tr > :nth-last-child(2) { display: none; } }
+/* The page stays put behind it, without shifting where scrollbars take up room. */
+html:has(.sheet[open]) { overflow: hidden; scrollbar-gutter: stable; }
+/* Opens in 200ms and closes faster. */
+.sheet, .sheet::backdrop { opacity: 0; transition: opacity .15s var(--ease-out), scale .15s var(--ease-out), overlay .15s allow-discrete, display .15s allow-discrete; }
+.sheet { scale: .97; }
+.sheet[open], .sheet[open]::backdrop { opacity: 1; scale: 1; transition-duration: .2s; }
+@starting-style { .sheet[open], .sheet[open]::backdrop { opacity: 0; } .sheet[open] { scale: .97; } }
+@media (prefers-reduced-motion: reduce) { .sheet { scale: 1 !important; } }
+
+/* ---- Describing a fix ---- */
+.fix { display: grid; gap: 32px clamp(40px, 6vw, 96px); align-items: start; }
+.typed { padding: 14px 16px; border-radius: 10px; font-size: clamp(18px, 1.6vw, 21px); background: var(--surface); box-shadow: 0 0 0 2px var(--accent); }
+.edit .name { margin-top: 22px; }
+.bar { position: relative; height: 56px; margin-top: 8px; }
+.bar i { position: absolute; top: 0; bottom: 0; left: calc(var(--at) / 160 * 100%); width: calc(var(--for) / 160 * 100%);
+         padding: 8px 10px; overflow: hidden; border-radius: 4px; background: var(--api); color: var(--on-task); font: 500 14px/1.3 var(--text); }
+.bar .gone { background: none; color: var(--soft); border: 1.5px dashed var(--soft); }
+/* Half of the gap each (examples.mjs), reaching over the blocks' round corners. */
+.bar .cover { width: calc(var(--for) / 320 * 100% + 5px); padding: 0; border-radius: 0; }
+.bar .cover.left { margin-left: -4px; transform-origin: left; }
+.bar .cover.right { margin-left: calc(var(--for) / 320 * 100% - 1px); transform-origin: right; }
+@media (max-width: 480px) { .bar i { padding: 8px 6px; font-size: 12.5px; } }
+
+/* ---- Questions ---- */
+.faq { display: grid; gap: 20px clamp(40px, 6vw, 96px); }
+@media (min-width: 900px) { .fix, .faq { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); } }
+/* Beside the questions, the heading stays in view while they scroll. */
+@media (min-width: 900px) { .faq h2 { position: sticky; top: 32px; align-self: start; } }
+.faq h3 { margin: 0; font-size: inherit; font-weight: 600; }
+.faq .unfold { justify-content: space-between; width: 100%; padding: 14px 0; }
+.faq h3:not(:first-child) { border-top: 1px solid var(--line); }
+.faq > div { border-bottom: 1px solid var(--line); }
+.faq .fold p { max-width: 68ch; padding: 0 0 18px; color: var(--soft); }
+
+footer { display: flex; flex-wrap: wrap; gap: 0 28px; margin-top: clamp(64px, 7vw, 104px); padding-block: 12px 32px; }
+footer a { display: inline-flex; align-items: center; min-height: 44px; }
+/* Not on phones and tablets, even where the demo fits. */
+@media (hover: none) and (pointer: coarse) { footer .try-link { display: none; } }
+
+@media (forced-colors: active) { .keys .down { forced-color-adjust: none; background: Highlight; color: HighlightText; text-shadow: none; } .download, .day .row i, .bar i { border: 1px solid; } }

@@ -3,7 +3,7 @@
 //!
 //! * [`seed`] fills an empty database with a believable working week, so
 //!   Review Time has something to show.
-//! * [`listen`] takes the menu commands: the page's taskbar stands in for the
+//! * [`listen`] takes the menu commands: the page draws a stand-in for the
 //!   menu bar, which the browser does not have. On the web the page calls the
 //!   exported `quarterCommand`; natively they are lines on stdin.
 //! * [`report_tray`] tells the page what the menu bar would show.
@@ -68,13 +68,17 @@ const MEETING: usize = usize::MAX;
 /// Seeds an empty database with the mock catalog and about a week of
 /// recorded time: drafts for the last two working days and today, entries
 /// already submitted before that. Does nothing once anything was tracked.
+///
+/// Today stops at the current time, but the latest work is the same at any
+/// hour: the Task Picker lists it first, and the website shows a picture of
+/// that list until the demo has loaded.
 pub fn seed(store: &mut Store) {
-    if let Err(e) = try_seed(store) {
+    if let Err(e) = try_seed(store, now_ms()) {
         eprintln!("quarter: demo data not seeded: {e}");
     }
 }
 
-fn try_seed(store: &mut Store) -> Result<(), Box<dyn std::error::Error>> {
+fn try_seed(store: &mut Store, now: Millis) -> Result<(), Box<dyn std::error::Error>> {
     if store.session_count()? > 0 {
         return Ok(());
     }
@@ -105,54 +109,60 @@ fn try_seed(store: &mut Store) -> Result<(), Box<dyn std::error::Error>> {
         return Err("no tasks in the mock catalog".into());
     }
 
-    let now = now_ms();
-    let mut tracker = Tracker::new(TrackerConfig::default(), Default::default());
     let mut days = working_days_before(now, DAYS.len());
     days.push(local_midnight(now)); // today, up to now
     let today = days.len() - 1;
-    for (age, midnight) in days.iter().rev().enumerate() {
-        let day = DAYS[(today - age) % DAYS.len()];
-        let mut ids = Vec::new();
-        for &(start, minutes, slot, note) in day {
+    // When there was work (age in days, start, end), and what it was: both oldest first.
+    let (mut times, mut work) = (Vec::new(), Vec::new());
+    for (i, midnight) in days.iter().enumerate() {
+        for &(start, minutes, slot, note) in DAYS[i % DAYS.len()] {
             let started = midnight + start * MINUTE;
             let jitter = (slot % SLOTS) as Millis * 37_000 % MINUTE;
             let ended = started + minutes * MINUTE + jitter;
-            if ended > now {
-                break;
+            if ended <= now {
+                times.push((today - i, started, ended));
             }
-            let task = match slot {
-                MEETING => meeting.unwrap_or(slots[0]),
-                _ => slots[slot % slots.len()],
-            };
-            let label = |id: TaskId| {
-                catalog.task(id).map(|t| TaskLabel {
-                    name: &t.name,
-                    project: &t.project,
-                    client: &t.client,
-                })
-            };
-            let new = NewSessions {
-                provider: "mock",
-                auto_submit: false,
-                align_ms: 0,
-                utc_offset_ms: Millis::from(utc_offset_secs(started)) * 1000,
-            };
-            store.apply(&tracker.start(task, started)?, label, new)?;
-            if let Some(id) = store.apply(&tracker.stop(ended)?, label, new)? {
-                if !note.is_empty() {
-                    store.set_note(id, note)?;
-                }
-                ids.push(id);
+            work.push((slot, note));
+        }
+    }
+    // Matched up from the latest back, so early in the day the oldest work is
+    // left out rather than the newest.
+    let skipped = work.len() - times.len();
+    let mut tracker = Tracker::new(TrackerConfig::default(), Default::default());
+    let mut submitted = Vec::new();
+    for ((age, started, ended), &(slot, note)) in times.into_iter().zip(&work[skipped..]) {
+        let task = match slot {
+            MEETING => meeting.unwrap_or(slots[0]),
+            _ => slots[slot % slots.len()],
+        };
+        let label = |id: TaskId| {
+            catalog.task(id).map(|t| TaskLabel {
+                name: &t.name,
+                project: &t.project,
+                client: &t.client,
+            })
+        };
+        let new = NewSessions {
+            provider: "mock",
+            auto_submit: false,
+            align_ms: 0,
+            utc_offset_ms: Millis::from(utc_offset_secs(started)) * 1000,
+        };
+        store.apply(&tracker.start(task, started)?, label, new)?;
+        if let Some(id) = store.apply(&tracker.stop(ended)?, label, new)? {
+            if !note.is_empty() {
+                store.set_note(id, note)?;
+            }
+            if age >= 3 {
+                submitted.push(id);
             }
         }
-        // Older days were already submitted; the recent ones await review.
-        if age >= 3 {
-            store.queue(&ids)?;
-            for &id in &ids {
-                store.mark_sending(id)?;
-                store.mark_sent(id, &format!("demo-{id}"), now)?;
-            }
-        }
+    }
+    // Older days were already submitted; the recent ones await review.
+    store.queue(&submitted)?;
+    for &id in &submitted {
+        store.mark_sending(id)?;
+        store.mark_sent(id, &format!("demo-{id}"), now)?;
     }
     Ok(())
 }
@@ -185,13 +195,6 @@ fn working_days_before(ts: Millis, count: usize) -> Vec<Millis> {
 /// What the menu bar shows now: (title, detail), as last reported.
 static LAST: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
 
-/// The menu bar title as last reported ("" when idle), for the demo reel.
-#[cfg_attr(not(feature = "reel"), allow(dead_code))]
-pub fn tray_title() -> String {
-    let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    last.as_ref().map(|(title, _)| title.clone()).unwrap_or_default()
-}
-
 /// Tells the page what the menu bar would show, whenever it changes: on the
 /// web through `window.quarterTray(title, detail)`, natively as a stdout line
 /// `tray<TAB><title><TAB><detail>` (both empty when idle).
@@ -210,9 +213,10 @@ pub fn report_tray(status: &TrayStatus) {
 }
 
 /// The event the menu bar would send for one of the page's commands.
-fn command(name: &str) -> Option<PlatformEvent> {
+pub(crate) fn command(name: &str) -> Option<PlatformEvent> {
     Some(match name.trim() {
         "palette" => PlatformEvent::OpenPalette,
+        "toggle" => PlatformEvent::TogglePalette,
         "history" => PlatformEvent::ShowHistory,
         "settings" => PlatformEvent::ShowSettings,
         "email" => PlatformEvent::ImportEmail,
@@ -266,8 +270,8 @@ mod web {
         quarter_platform::web_store::reset()
     }
 
-    /// A menu command from the page: `palette`, `history`, `settings`,
-    /// `email` or `stop`. Returns false for an unknown one, or before
+    /// A command from the page: `toggle` (the global shortcut), or a menu
+    /// item: `palette`, `history`, `settings`, `email` or `stop`. Returns false for an unknown one, or before
     /// Quarter has started.
     #[wasm_bindgen(js_name = quarterCommand)]
     pub fn quarter_command(name: &str) -> bool {
@@ -318,6 +322,33 @@ mod tests {
         seed(&mut store);
         assert_eq!(store.session_count().unwrap(), count);
         assert_eq!(store.load_state().unwrap(), Default::default());
+    }
+
+    /// The website's picture of the Task Picker has to match at any hour.
+    #[test]
+    fn recent_tasks_are_the_same_at_any_hour() {
+        let seeded = |now| {
+            let mut store = Store::open_in_memory().unwrap();
+            try_seed(&mut store, now).unwrap();
+            let sessions = store.recent_sessions(1000).unwrap();
+            assert!(sessions.len() >= 20);
+            assert!(sessions.iter().any(|s| s.note == "Internal team meeting"));
+            store
+                .load_catalog("mock")
+                .unwrap()
+                .tasks
+                .iter()
+                .map(|t| t.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let monday = local_midnight(1_796_040_000_000);
+        let evening = seeded(monday + 20 * HOUR);
+        for day in 0..7 {
+            for hour in [0, 8, 9, 10, 12, 13, 15, 16, 17, 23] {
+                let now = monday + (day * 24 + hour) * HOUR + 30 * MINUTE;
+                assert_eq!(seeded(now), evening, "day {day}, {hour}:30");
+            }
+        }
     }
 
     #[test]

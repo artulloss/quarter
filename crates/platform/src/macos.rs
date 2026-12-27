@@ -20,9 +20,10 @@ use block2::RcBlock;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyClass, AnyObject, ProtocolObject, Sel};
+use objc2::{msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSImage, NSWorkspace,
+    NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSImage, NSView, NSWorkspace,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
     NSWorkspaceWillSleepNotification,
 };
@@ -74,6 +75,86 @@ pub fn show_in_dock() {
     };
     NSApplication::sharedApplication(mtm)
         .setActivationPolicy(NSApplicationActivationPolicy::Regular);
+}
+
+/// Whether VoiceOver is on.
+pub fn voice_over_running() -> bool {
+    NSWorkspace::sharedWorkspace().isVoiceOverEnabled()
+}
+
+/// Has the window of `view` build its accessibility tree now, and say which
+/// element in it has the keyboard focus. GPUI starts the tree when it is first
+/// asked for, and answers that first question with an empty window: VoiceOver
+/// then finds nothing inside a window that just opened.
+///
+/// # Safety
+/// `view` must be a live `NSView`.
+pub unsafe fn wake_accessibility(view: std::ptr::NonNull<std::ffi::c_void>) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: the caller's promise, and this is the main thread.
+    let view = unsafe { view.cast::<NSView>().as_ref() };
+    forward_focus(view.class());
+    if let Some(content) = view.window().and_then(|w| w.contentView()) {
+        let _ = content.accessibilityChildren();
+    }
+}
+
+/// Has the window of `view`, if it has the keyboard, say so to VoiceOver.
+///
+/// A panel has the keyboard as soon as it is made, before GPUI listens for that
+/// on VoiceOver's behalf, so nothing in it is ever said to be focused. An
+/// ordinary window gets it later. GPUI may draw a frame: call it outside of any
+/// update.
+///
+/// # Safety
+/// `view` must be a live `NSView` of a GPUI window.
+pub unsafe fn report_key_window(view: std::ptr::NonNull<std::ffi::c_void>) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: the caller's promise, and this is the main thread.
+    let view = unsafe { view.cast::<NSView>().as_ref() };
+    let Some(window) = view.window().filter(|w| w.isKeyWindow()) else { return };
+    let changed = sel!(windowDidBecomeKey:);
+    if let Some(delegate) = window.delegate()
+        && delegate.respondsToSelector(changed)
+    {
+        // SAFETY: the delegate has the method. GPUI's ignores the notification.
+        let _: () =
+            unsafe { msg_send![&*delegate, windowDidBecomeKey: std::ptr::null_mut::<AnyObject>()] };
+    }
+}
+
+/// Lets VoiceOver follow the keyboard focus. AppKit asks the view with the
+/// keyboard, GPUI's, which element has the focus, but GPUI attaches its
+/// accessibility tree to the content view around it. Unanswered, AppKit names
+/// the whole window, and moving through a form is silent.
+fn forward_focus(class: &AnyClass) {
+    extern "C-unwind" fn focused(view: &NSView, _: Sel) -> *mut AnyObject {
+        match view.window().and_then(|w| w.contentView()) {
+            // SAFETY: a getter of every view, called on the main thread. The
+            // view passed on to is another one: it never has GPUI's class.
+            Some(content) => unsafe { msg_send![&*content, accessibilityFocusedUIElement] },
+            None => std::ptr::null_mut(),
+        }
+    }
+    let focused: extern "C-unwind" fn(&NSView, Sel) -> *mut AnyObject = focused;
+    // SAFETY: the function matches the method's signature, `@@:`. Nothing
+    // happens if the class has the method: from an earlier window, or from a
+    // GPUI that answers for itself.
+    unsafe {
+        objc2::ffi::class_addMethod(
+            std::ptr::from_ref(class).cast_mut(),
+            sel!(accessibilityFocusedUIElement),
+            std::mem::transmute::<
+                extern "C-unwind" fn(&NSView, Sel) -> *mut AnyObject,
+                unsafe extern "C-unwind" fn(),
+            >(focused),
+            c"@@:".as_ptr(),
+        );
+    }
 }
 
 /// Brings the app to the front for a menu item that shows a window.

@@ -3,11 +3,12 @@
 //!
 //! * `[` / `]` page to the previous / next week (the week start is a setting).
 //! * ↑/↓ select · ↵ edit billable time and description · D edit the
-//!   description · B billable / non-billable · S submit · ⇧S submit
+//!   description · B billable / non-billable (local entries too) · S submit · ⇧S submit
 //!   everything waiting · U unqueue / revert · ⌫ discard / restore · T the
-//!   task's comments / complete it · esc close.
+//!   task's comments / complete it · ⇧⌘E export CSV · esc close.
 //! * Whether an entry is billable starts as its task's default from the
-//!   provider (Teamwork: the task list's, else the project's). Non-billable
+//!   provider (Teamwork: the task list's, else the project's); a local task's
+//!   is the last choice made for one of its entries. Non-billable
 //!   time shows struck through and is left out of the billable totals.
 //! * Changes to submitted entries are staged like drafts: an edit shows
 //!   "Edited" and ⌫ shows "Will delete" until S submits it (with auto-submit
@@ -16,8 +17,9 @@
 //!   provider has. Closing with changes not submitted asks once.
 //! * Each row shows its description under the task name. START is the start
 //!   time that is submitted (aligned to the grid when that setting is on).
-//! * In the edit bar: ⇥ switches field, ↵ saves, esc cancels. Durations accept
-//!   `1:15`, `75`, `1h 15m`, `1.25h`.
+//! * In the edit bar: ⇥ switches field, Space ticks Billable, ↵ saves all of
+//!   it at once, esc cancels. Durations accept
+//!   `1:15`, `75`, `1h 15m`, `1.25h`, `1.25`.
 //! * `M` merges the selected draft with the drafts directly before and after
 //!   it for the same task (same day): preview, then ↵ applies and esc cancels.
 //! * With AI on, `/` opens the chat bar for the selected entry's day: describe
@@ -34,12 +36,22 @@
 //!
 //! Actual time is never changed: the edit bar sets the billable override, and
 //! chat edits supersede entries (kept and restorable) with new ones.
+//!
+//! Every action also has a pointer path: the footer's keys are buttons, and
+//! its "More" menu lists the actions that have none or don't fit. They run the
+//! same action on the table as their key does.
+
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, ScrollStrategy,
-    Subscription, UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
+    Action, Anchor, Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, Div,
+    Entity, FocusHandle, Focusable, FontWeight, Hsla, Role, ScrollStrategy, SharedString, Stateful,
+    Subscription, TextRun, Toggled, UniformListScrollHandle, WeakEntity, Window, accesskit,
+    actions, div, prelude::*, px, uniform_list,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, IconName, Sizable as _};
 use quarter_ai::{AiError, Message, Request, Schema};
 use quarter_core::context::{ReviewSuggestion, SuggestionKind};
@@ -48,6 +60,7 @@ use quarter_core::{HOUR, Millis, TaskId, TimerState, format, now_ms};
 use quarter_platform::utc_offset_secs;
 use quarter_storage::{LOCAL_PROVIDER, SessionRecord, SubmitStatus};
 
+use crate::a11y::Spoken as _;
 use crate::date_popup::DatePopup;
 use crate::model::AppModel;
 use crate::review_ai::{day_start, next_week, prev_week, week_start};
@@ -72,6 +85,8 @@ actions!(
         SaveEdit,
         CancelEdit,
         NextField,
+        PrevField,
+        ToggleField,
         OpenChat,
         ChatSend,
         ChatApply,
@@ -85,6 +100,7 @@ actions!(
         MergeCancel,
         PrevWeek,
         NextWeek,
+        Export,
         AcceptSuggestion,
         DismissSuggestion,
         RejectSuggestion
@@ -94,11 +110,18 @@ actions!(
 pub(crate) const CONTEXT: &str = "Review";
 pub(crate) const TABLE_CONTEXT: &str = "ReviewTable";
 pub(crate) const EDIT_CONTEXT: &str = "ReviewEdit";
+/// The edit bar's Billable checkbox.
+pub(crate) const CHECK_CONTEXT: &str = "ReviewEditCheck";
 pub(crate) const CHAT_CONTEXT: &str = "ReviewChat";
 /// The table while a merge preview is shown.
 pub(crate) const MERGE_CONTEXT: &str = "ReviewMerge";
 const GAP: f32 = 12.;
 const PAD_X: f32 = 16.;
+/// Room for the traffic lights in the title bar.
+const TITLE_LEFT: f32 = 84.;
+const TITLE_GAP: f32 = 16.;
+/// An extra-small icon button.
+const WEEK_BUTTON: f32 = 20.;
 /// Narrowest the task column may get before lower-priority columns are hidden.
 const MIN_TASK: f32 = 160.;
 /// Two lines: task name and description.
@@ -181,11 +204,209 @@ fn table_row() -> gpui::Div {
     div().w_full().px(px(PAD_X)).flex().items_center().gap(px(GAP))
 }
 
+/// Text size of the title bar's summary and the footer's message.
+const BAR_TEXT: f32 = 12.;
+const HINT_TEXT: f32 = 11.;
+const HINT_PAD_X: f32 = 6.;
+const HINT_GAP: f32 = 8.;
+/// The button after the hints, with the actions that aren't shown.
+const MORE: &str = "More";
+/// Tallest the footer's message gets before it scrolls, so a provider's error
+/// page can't push out the table. Five and a half lines: the cut one shows
+/// that there is more.
+const MAX_MESSAGE: f32 = 107.;
+/// Most characters of a submitted description the footer quotes, so the keys
+/// after it stay in view.
+const MAX_QUOTE: usize = 80;
+
+/// Width of `text` on one line in the UI font.
+fn text_width(text: &str, text_size: f32, window: &Window) -> f32 {
+    // `shape_line` takes a single line.
+    let text = text.replace(['\n', '\r'], " ");
+    let run = TextRun {
+        len: text.len(),
+        font: crate::theme::ui_font(),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    f32::from(window.text_system().shape_line(text.into(), px(text_size), &[run], None).width)
+        .ceil()
+}
+
+/// Something the table can do now: a button in the footer or, when there is no
+/// room for it, a line in the "More" menu.
+struct Hint {
+    /// Glyphs; empty when the action is unbound.
+    key: String,
+    name: &'static str,
+    /// `None` for a hint that is only text.
+    action: Option<Box<dyn Action>>,
+    /// The highest rank goes first when the hints don't all fit. `None` is
+    /// never in the footer.
+    rank: Option<u8>,
+}
+
+impl Hint {
+    fn text(&self) -> String {
+        keyed(&self.key, self.name)
+    }
+}
+
+/// `S Submit`, or `Submit` when the action is unbound.
+fn keyed(key: &str, name: &str) -> String {
+    if key.is_empty() { name.to_string() } else { format!("{key} {name}") }
+}
+
+/// An action shown in the footer when there is room.
+fn hint(rank: u8, key: String, name: &'static str, action: impl Action) -> Hint {
+    Hint { key, name, action: Some(Box::new(action)), rank: Some(rank) }
+}
+
+/// An action that is only in the "More" menu, which finds its key itself.
+fn in_menu(name: &'static str, action: impl Action) -> Hint {
+    Hint { key: String::new(), name, action: Some(Box::new(action)), rank: None }
+}
+
+/// What ⌫ does to an entry (see `discard_or_restore`).
+fn discard_name(status: SubmitStatus, armed: bool) -> &'static str {
+    match status {
+        SubmitStatus::Discarded => "Restore",
+        SubmitStatus::MarkedDelete | SubmitStatus::Delete | SubmitStatus::DeleteFailed => "Keep",
+        _ if armed => "Delete",
+        _ => "Discard",
+    }
+}
+
+/// What changing whether an entry is billable did. A local task remembers it
+/// (see `Store::set_billable`).
+fn billable_notice(billable: bool, local: bool) -> &'static str {
+    match (billable, local) {
+        (true, true) => "Billable, like new entries on this task from now on",
+        (false, true) => "Non-billable, like new entries on this task from now on",
+        (true, false) => "Billable",
+        (false, false) => "Non-billable",
+    }
+}
+
+/// What U does to an entry (see `unqueue`), if anything.
+fn unqueue_name(status: SubmitStatus) -> Option<&'static str> {
+    match status {
+        SubmitStatus::Queued | SubmitStatus::Resync | SubmitStatus::Delete => Some("Unqueue"),
+        SubmitStatus::Edited
+        | SubmitStatus::UpdateFailed
+        | SubmitStatus::MarkedDelete
+        | SubmitStatus::DeleteFailed => Some("Revert"),
+        _ => None,
+    }
+}
+
+/// A hint that is only text, sized like the buttons it sits between.
+fn key_text(text: String, theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .px(px(HINT_PAD_X))
+        .py(px(2.))
+        .text_size(px(HINT_TEXT))
+        .text_color(theme.muted)
+        .child(text)
+}
+
+/// A key hint that also does what the key does: it runs `action` where `on` is
+/// and leaves the focus there, as if the key had been pressed.
+fn key_button(
+    key: &str,
+    name: &'static str,
+    action: Box<dyn Action>,
+    on: &FocusHandle,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let theme = *theme;
+    let on = on.clone();
+    key_text(keyed(key, name), &theme)
+        .id(name)
+        .button(name, key)
+        .rounded(px(4.))
+        .bg(theme.kbd_bg)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.text.opacity(0.1)).text_color(theme.text))
+        .active(|s| s.bg(theme.text.opacity(0.16)).text_color(theme.text))
+        .on_click(move |event: &ClickEvent, window, cx| {
+            // The second click of a double-click would confirm the first.
+            if event.click_count() > 1 {
+                return;
+            }
+            on.focus(window, cx);
+            on.dispatch_action(action.as_ref(), window, cx);
+        })
+}
+
+/// Which hints, given as `(rank, width)`, fit in `room` with gaps between them.
+fn fit_hints(hints: &[(u8, f32)], room: f32) -> Vec<bool> {
+    let mut keep = vec![true; hints.len()];
+    loop {
+        let shown = || hints.iter().zip(&keep).enumerate().filter(|(_, (_, k))| **k);
+        let count = shown().count();
+        let needed: f32 = shown().map(|(_, ((_, w), _))| w).sum::<f32>()
+            + HINT_GAP * count.saturating_sub(1) as f32;
+        if needed <= room {
+            return keep;
+        }
+        let Some(drop) = shown().max_by_key(|(_, ((rank, _), _))| *rank).map(|(ix, _)| ix) else {
+            return keep;
+        };
+        keep[drop] = false;
+    }
+}
+
+/// The week and the summary in the title bar, from fullest to shortest. What
+/// needs submitting is in every one; the day headers repeat the rest.
+fn title_texts(
+    week: &str,
+    count: usize,
+    actual: &str,
+    billable: &str,
+    drafts: usize,
+    outbox: i64,
+) -> Vec<(String, String)> {
+    // "This week · Mon 30 Nov – Sun 6 Dec" is "This week" when short.
+    let short_week = week.split(" · ").next().unwrap_or(week);
+    let sessions = format!("{count} sessions");
+    let actual = format!("actual {actual}");
+    let billable = format!("billable {billable}");
+    let submit = (drafts > 0).then(|| format!("{drafts} to submit"));
+    let queued = (outbox > 0).then(|| format!("{outbox} queued"));
+    let line = |week: &str, parts: &[Option<&String>]| {
+        let parts: Vec<&str> = parts.iter().flatten().map(|s| s.as_str()).collect();
+        (week.to_string(), parts.join(" · "))
+    };
+    let (submit, queued) = (submit.as_ref(), queued.as_ref());
+    vec![
+        line(week, &[Some(&sessions), Some(&actual), Some(&billable), submit, queued]),
+        line(week, &[Some(&actual), Some(&billable), submit, queued]),
+        line(week, &[Some(&billable), submit, queued]),
+        line(short_week, &[Some(&billable), submit, queued]),
+        line(short_week, &[submit, queued]),
+        line(short_week, &[submit]),
+    ]
+}
+
 struct EditState {
     session: i64,
     duration: Entity<TextInput>,
     note: Entity<TextInput>,
+    /// The choice made in the Billable checkbox; `None` = not touched.
+    billable: Option<bool>,
+    billable_focus: FocusHandle,
     error: Option<String>,
+}
+
+impl EditState {
+    /// The fields in ⇥ order.
+    fn handles(&self, cx: &App) -> [FocusHandle; 3] {
+        [self.duration.focus_handle(cx), self.billable_focus.clone(), self.note.focus_handle(cx)]
+    }
 }
 
 /// The AI chat bar and its current proposal.
@@ -238,6 +459,13 @@ pub struct HistoryView {
     close_warned: bool,
     _subscriptions: Vec<Subscription>,
 }
+
+/// One pulse of "Thinking…", there and back.
+const PULSE: Duration = Duration::from_millis(1400);
+/// Enough for a slow fade.
+const PULSE_FPS: f32 = 20.;
+
+const CAN_EXPORT: bool = !cfg!(target_family = "wasm");
 
 /// How long the first ⌫ on a sent entry stays armed.
 const CONFIRM_DELETE_MS: Millis = 4_000;
@@ -420,9 +648,7 @@ impl HistoryView {
         let Some(s) = self.selected_session(cx) else {
             return;
         };
-        if s.provider == LOCAL_PROVIDER {
-            self.notice = Some("This entry is saved locally.".into());
-        } else if !s.status.editable() {
+        if !s.status.editable() {
             self.notice = Some(match s.status {
                 SubmitStatus::Sending => "Being submitted right now".into(),
                 SubmitStatus::Updating => "Being updated right now".into(),
@@ -430,7 +656,7 @@ impl HistoryView {
                 _ => "Restore it first (⌫)".into(),
             });
         } else if self.model.update(cx, |m, cx| m.set_billable(s.id, !s.billable, cx)) {
-            self.notice = Some(if s.billable { "Non-billable".into() } else { "Billable".into() });
+            self.notice = Some(billable_notice(!s.billable, s.provider == LOCAL_PROVIDER).into());
         } else {
             self.notice = Some("This entry can't be changed right now".into());
         }
@@ -453,26 +679,64 @@ impl HistoryView {
         }
         let colors = input_colors(&self.theme);
         let duration = cx.new(|cx| {
-            let mut input = TextInput::new("1:15, 75m, 1.5h", colors, cx);
+            let mut input = TextInput::new("1:15, 75m, 1.25", colors, cx).labelled("Time");
             input.set_text(&format::hm(s.billable_ms), cx);
             input
         });
         let note = cx.new(|cx| {
-            let mut input = TextInput::new("What did you work on?", colors, cx);
+            let mut input =
+                TextInput::new("What did you work on?", colors, cx).labelled("Description");
             input.set_text(&s.note, cx);
             input
         });
         if focus_note { note.focus_handle(cx) } else { duration.focus_handle(cx) }
             .focus(window, cx);
-        self.editing = Some(EditState { session: s.id, duration, note, error: None });
+        self.editing = Some(EditState {
+            session: s.id,
+            duration,
+            note,
+            billable: None,
+            billable_focus: cx.focus_handle(),
+            error: None,
+        });
         self.notice = None;
         cx.notify();
     }
 
     fn next_field(&mut self, _: &NextField, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_field(1, window, cx);
+    }
+
+    fn prev_field(&mut self, _: &PrevField, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_field(-1, window, cx);
+    }
+
+    fn move_field(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(edit) = &self.editing else { return };
-        let (d, n) = (edit.duration.focus_handle(cx), edit.note.focus_handle(cx));
-        if d.is_focused(window) { n.focus(window, cx) } else { d.focus(window, cx) }
+        let fields = edit.handles(cx);
+        let ix = fields
+            .iter()
+            .position(|f| f.is_focused(window))
+            .map_or(0, |ix| (ix as isize + delta).rem_euclid(fields.len() as isize) as usize);
+        fields[ix].focus(window, cx);
+        cx.notify();
+    }
+
+    /// Whether the edit bar's Billable checkbox is on.
+    fn edit_billable(&self, edit: &EditState, cx: &App) -> bool {
+        edit.billable.unwrap_or_else(|| {
+            self.sessions(cx).iter().find(|s| s.id == edit.session).is_none_or(|s| s.billable)
+        })
+    }
+
+    /// Switches the edit bar's Billable checkbox. Saved with the other fields.
+    fn toggle_field(&mut self, _: &ToggleField, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(on) = self.editing.as_ref().map(|e| self.edit_billable(e, cx)) else { return };
+        if let Some(edit) = &mut self.editing {
+            edit.billable = Some(!on);
+            edit.billable_focus.focus(window, cx);
+        }
+        cx.notify();
     }
 
     fn cancel_edit(&mut self, _: &CancelEdit, window: &mut Window, cx: &mut Context<Self>) {
@@ -487,13 +751,17 @@ impl HistoryView {
         };
         let raw = edit.duration.read(cx).text().to_string();
         let Some(ms) = format::parse_duration(&raw) else {
-            edit.error = Some(format!("“{}” is not a duration. Try 1:15, 75m or 1.5h", raw.trim()));
+            edit.error = Some(format!("“{}” is not a duration. Try 1:15, 75m or 1.25", raw.trim()));
             cx.notify();
             return;
         };
         let note = edit.note.read(cx).text().trim().to_string();
-        let id = edit.session;
-        let remote = self.sessions(cx).iter().any(|s| s.id == id && s.status.remote());
+        let (id, billable) = (edit.session, edit.billable);
+        let session = self.sessions(cx).iter().find(|s| s.id == id);
+        let local = session.is_some_and(|s| s.provider == LOCAL_PROVIDER);
+        let remote = session.is_some_and(|s| s.status.remote());
+        // Only a change: otherwise the entry keeps following its task's default.
+        let billable = billable.filter(|on| session.is_none_or(|s| s.billable != *on));
         if remote && ms < 30_000 {
             if let Some(edit) = &mut self.editing {
                 edit.error = Some("Already submitted. To remove it, discard it (⌫) instead".into());
@@ -501,9 +769,12 @@ impl HistoryView {
             cx.notify();
             return;
         }
-        let ok = self.model.update(cx, |m, cx| m.edit_session(id, ms, &note, cx));
+        let ok = self.model.update(cx, |m, cx| m.edit_session(id, ms, &note, billable, cx));
         if ok {
             self.editing = None;
+            if let Some(on) = billable {
+                self.notice = Some(billable_notice(on, local).into());
+            }
             self.focus.focus(window, cx);
         } else if let Some(edit) = &mut self.editing {
             edit.error = Some("This entry can't be edited right now".into());
@@ -511,7 +782,15 @@ impl HistoryView {
         cx.notify();
     }
 
-    fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the export bar, or goes back to it. Browsers can't save the file.
+    fn open_export(&mut self, _: &Export, window: &mut Window, cx: &mut Context<Self>) {
+        if !CAN_EXPORT {
+            return;
+        }
+        if let Some(dates) = &self.export_dates {
+            dates.focus_handle(cx).focus(window, cx);
+            return;
+        }
         self.editing = None;
         let (start, end) = self.model.read(cx).history_week();
         let [first, last] =
@@ -598,6 +877,7 @@ impl HistoryView {
             }))
             // The dates are the only field.
             .on_action(|_: &NextField, _, cx| cx.stop_propagation())
+            .on_action(|_: &PrevField, _, cx| cx.stop_propagation())
             .flex()
             .flex_wrap()
             .items_center()
@@ -810,6 +1090,7 @@ impl HistoryView {
         let colors = input_colors(&self.theme);
         let input = cx.new(|cx| {
             TextInput::new("Describe a change, e.g. “I took lunch from 12 to 12:45”", colors, cx)
+                .labelled("Ask AI to change this day")
         });
         Chat {
             input,
@@ -1178,9 +1459,11 @@ impl HistoryView {
         let apply = crate::keymap::label("review.accept_suggestion", cx);
         let dismiss = crate::keymap::label("review.dismiss_suggestion", cx);
         let reject = crate::keymap::label("review.reject_suggestion", cx);
-        let button = |id: &'static str, label: String| {
+        let button = |id: &'static str, name: &str, key: &str| {
+            let label = if key.is_empty() { name.to_string() } else { format!("{name}  {key}") };
             div()
                 .id(id)
+                .button(&format!("{name} suggestion"), key)
                 .flex_none()
                 .h(px(22.))
                 .px_2()
@@ -1194,9 +1477,6 @@ impl HistoryView {
                 .cursor_pointer()
                 .child(label)
         };
-        let with_key = |text: &str, key: &str| {
-            if key.is_empty() { text.to_string() } else { format!("{text}  {key}") }
-        };
         div()
             .flex_none()
             .px(px(PAD_X))
@@ -1209,23 +1489,19 @@ impl HistoryView {
             .bg(theme.surface)
             .text_size(px(12.))
             .child(div().flex_none().text_color(theme.accent).child("◆"))
-            .child(div().flex_1().min_w_0().child(text))
+            .child(div().id("suggestion").says(text.clone()).flex_1().min_w_0().child(text))
             .when(more > 0, |d| {
                 d.child(div().flex_none().text_color(theme.faint).child(format!("+{more} more")))
             })
             .when(can_apply, |d| {
-                d.child(button("accept-suggestion", with_key("Apply", &apply)).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.accept_suggestion(&AcceptSuggestion, window, cx)
-                    }),
-                ))
+                d.child(button("accept-suggestion", "Apply", &apply).on_click(cx.listener(
+                    |this, _, window, cx| this.accept_suggestion(&AcceptSuggestion, window, cx),
+                )))
             })
-            .child(button("dismiss-suggestion", with_key("Dismiss", &dismiss)).on_click(
-                cx.listener(|this, _, window, cx| {
-                    this.dismiss_suggestion(&DismissSuggestion, window, cx)
-                }),
-            ))
-            .child(button("reject-suggestion", with_key("Reject", &reject)).on_click(cx.listener(
+            .child(button("dismiss-suggestion", "Dismiss", &dismiss).on_click(cx.listener(
+                |this, _, window, cx| this.dismiss_suggestion(&DismissSuggestion, window, cx),
+            )))
+            .child(button("reject-suggestion", "Reject", &reject).on_click(cx.listener(
                 |this, _, window, cx| this.reject_suggestion(&RejectSuggestion, window, cx),
             )))
             .into_any_element()
@@ -1273,6 +1549,8 @@ impl HistoryView {
         let mut list = div().id("preview").flex_1().min_h_0().overflow_y_scroll().flex().flex_col();
         let header = |text: String, color: Hsla| {
             div()
+                .id(SharedString::from(text.clone()))
+                .says(text.clone())
                 .px(px(PAD_X))
                 .py_2()
                 .text_size(px(12.))
@@ -1307,7 +1585,7 @@ impl HistoryView {
                 list = list
                     .child(header(format!("{when}, in {web}: {}", parts.join(" · ")), theme.muted));
             }
-            for r in &plan.preview {
+            for (ix, r) in plan.preview.iter().enumerate() {
                 let (name, project) = model.task_label(r.task_id);
                 let dur = r.ended_at - r.started_at;
                 let billable = r.billable_ms.unwrap_or_else(|| rounding.apply(dur));
@@ -1323,8 +1601,28 @@ impl HistoryView {
                     Some(RemoteEffect::Delete) => ("deletes", theme.danger),
                     None => ("", theme.muted),
                 };
+                let times = format!(
+                    "{}–{}",
+                    format::time_of_day(r.started_at - day, twelve_hour),
+                    format::time_of_day(r.ended_at - day, twelve_hour)
+                );
+                let spoken = spoken_list(&[
+                    match r.change {
+                        RowChange::New => "New",
+                        RowChange::Removed => "Removed",
+                        RowChange::Unchanged => "Unchanged",
+                    },
+                    &times,
+                    &name,
+                    &project,
+                    &r.note,
+                    &format!("billable {}", format::human(billable)),
+                    effect,
+                ]);
                 list = list.child(
                     table_row()
+                        .id(("change", ix))
+                        .says(spoken)
                         .h(px(ROW_HEIGHT))
                         .flex_none()
                         .border_b_1()
@@ -1333,11 +1631,7 @@ impl HistoryView {
                         .when(r.change == RowChange::New, |d| d.bg(theme.row_selected))
                         .when(removed, |d| d.text_color(theme.faint).line_through())
                         .child(div().w(px(12.)).flex_none().text_color(color).child(mark))
-                        .child(div().w(px(range_width)).flex_none().child(format!(
-                            "{}–{}",
-                            format::time_of_day(r.started_at - day, twelve_hour),
-                            format::time_of_day(r.ended_at - day, twelve_hour)
-                        )))
+                        .child(div().w(px(range_width)).flex_none().child(times))
                         .child(
                             div()
                                 .flex_1()
@@ -1384,9 +1678,11 @@ impl HistoryView {
                 "The proposal couldn't be used. Rephrase or add detail:".into(),
                 theme.danger,
             ));
-            for p in problems {
+            for (ix, p) in problems.iter().enumerate() {
                 list = list.child(
                     div()
+                        .id(("problem", ix))
+                        .says(p.clone())
                         .px(px(PAD_X))
                         .py_1()
                         .text_size(px(12.))
@@ -1417,17 +1713,34 @@ impl HistoryView {
             )
         };
         let focused = chat.input.focus_handle(cx).is_focused(window);
-        let hint = if chat.plan.is_some() {
-            match crate::keymap::label("review.chat_apply", cx).as_str() {
-                "" => "esc Discard".to_string(),
-                k => format!("{k} Apply · esc Discard"),
-            }
+        let input = chat.input.focus_handle(cx);
+        let button = |key: &str, name, action| key_button(key, name, action, &input, theme);
+        let hints = if chat.plan.is_some() && !chat.busy {
+            let apply = crate::keymap::label("review.chat_apply", cx);
+            vec![
+                button(&apply, "Apply", Box::new(ChatApply) as Box<dyn Action>),
+                button("esc", "Discard", Box::new(ChatEscape)),
+            ]
         } else if chat.busy {
-            "esc Cancel".to_string()
+            vec![button("esc", "Cancel", Box::new(ChatEscape))]
         } else {
-            "↵ Send · esc Close".to_string()
+            vec![
+                button("↵", "Send", Box::new(ChatSend)),
+                button("esc", "Close", Box::new(ChatEscape)),
+            ]
         };
-        let manage = crate::keymap::hint("review.manage_usage", "Manage usage", cx);
+        let manage = (chat.usage_limit || plan_usage).then(|| {
+            let key = crate::keymap::label("review.manage_usage", cx);
+            button(&key, "Manage usage", Box::new(ManageUsage))
+        });
+        let using = if chat.usage_limit {
+            String::new()
+        } else if plan_usage {
+            "Using ChatGPT plan".to_string()
+        } else {
+            model.ai().map(|a| a.label()).unwrap_or_default().to_string()
+        };
+        let editing = format!("AI · editing {day_label}");
         div()
             .key_context(CHAT_CONTEXT)
             .flex_none()
@@ -1447,19 +1760,19 @@ impl HistoryView {
                     .gap_3()
                     .text_size(px(11.))
                     .text_color(theme.muted)
-                    .child(format!("AI · editing {day_label}"))
-                    .child(div().flex_none().child(if chat.usage_limit {
-                        manage.clone().unwrap_or_default()
-                    } else if plan_usage {
-                        match &manage {
-                            Some(m) => format!("Using ChatGPT plan · {m}"),
-                            None => "Using ChatGPT plan".to_string(),
-                        }
-                    } else {
-                        model.ai().map(|a| a.label()).unwrap_or_default()
-                    })),
+                    .items_center()
+                    .child(div().id("editing").says(editing.clone()).child(editing))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(using)
+                            .children(manage),
+                    ),
             )
-            .child(div().text_color(color).child(status))
+            .child(chat_status(status, chat.busy).text_color(color))
             .child(
                 div()
                     .flex()
@@ -1479,15 +1792,123 @@ impl HistoryView {
                             .bg(theme.bg)
                             .child(chat.input.clone()),
                     )
-                    .child(
-                        div().flex_none().text_size(px(11.)).text_color(theme.muted).child(hint),
-                    ),
+                    .child(div().flex_none().flex().gap(px(HINT_GAP)).children(hints)),
             )
             .into_any_element()
     }
 
-    fn render_edit_bar(&self, edit: &EditState) -> AnyElement {
+    /// The bottom line: the message, whole at any width, as many of the actions
+    /// as fit beside it, and "More" with the others. A message that needs the
+    /// line replaces them, and only one longer than that makes the footer
+    /// taller, so the table keeps its height while the selection moves.
+    fn render_footer(
+        &self,
+        message: String,
+        color: Hsla,
+        hints: Vec<Hint>,
+        width: f32,
+        window: &Window,
+    ) -> AnyElement {
         let theme = &self.theme;
+        let hint_width = |text: &str| text_width(text, HINT_TEXT, window) + 2. * HINT_PAD_X;
+        let more = hints.iter().any(|h| h.rank.is_none());
+        let mut room = width - 2. * PAD_X - GAP - text_width(&message, BAR_TEXT, window);
+        if more {
+            room -= hint_width(MORE) + HINT_GAP;
+        }
+        let sizes: Vec<(u8, f32)> =
+            hints.iter().filter_map(|h| Some((h.rank?, hint_width(&h.text())))).collect();
+        let mut fits = fit_hints(&sizes, room).into_iter();
+        let (shown, hidden): (Vec<Hint>, Vec<Hint>) =
+            hints.into_iter().partition(|h| h.rank.is_some() && fits.next().unwrap_or(false));
+        let hidden: Vec<(&'static str, Box<dyn Action>)> =
+            hidden.into_iter().filter_map(|h| Some((h.name, h.action?))).collect();
+        let table = self.focus.clone();
+        div()
+            .min_h(px(32.))
+            .flex_none()
+            .px(px(PAD_X))
+            .py(px(5.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(GAP))
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.surface)
+            .text_size(px(BAR_TEXT))
+            .child(
+                div()
+                    // Its own id per message, so each starts scrolled to the top.
+                    .id(SharedString::from(message.clone()))
+                    .announces(message.clone())
+                    .min_w_0()
+                    .max_h(px(MAX_MESSAGE))
+                    .overflow_y_scroll()
+                    .text_color(color)
+                    .child(message),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(HINT_GAP))
+                    .children(shown.into_iter().map(|hint| {
+                        match hint.action {
+                            Some(action) => {
+                                key_button(&hint.key, hint.name, action, &self.focus, theme)
+                                    .into_any_element()
+                            }
+                            None => key_text(hint.text(), theme).into_any_element(),
+                        }
+                    }))
+                    .when(more, |d| {
+                        d.child(
+                            Button::new("more")
+                                .ghost()
+                                .h(px(22.))
+                                .px(px(HINT_PAD_X))
+                                .rounded(px(4.))
+                                .bg(theme.kbd_bg)
+                                // A label would be in the button's own size.
+                                .child(
+                                    div()
+                                        .text_size(px(HINT_TEXT))
+                                        .text_color(theme.muted)
+                                        .child(MORE),
+                                )
+                                .accessibility_label("More actions")
+                                .on_click(crate::a11y::press)
+                                .dropdown_menu_with_anchor(
+                                    Anchor::BottomRight,
+                                    move |menu, _, _| {
+                                        // The menu shows their keys, and gives
+                                        // the table the focus to run them.
+                                        let menu = menu.action_context(table.clone());
+                                        hidden.iter().fold(menu, |menu, (name, action)| {
+                                            menu.item(
+                                                PopupMenuItem::new(*name)
+                                                    .action(action.boxed_clone()),
+                                            )
+                                        })
+                                    },
+                                ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_edit_bar(
+        &self,
+        edit: &EditState,
+        view: &WeakEntity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = &self.theme;
+        let on = edit.duration.focus_handle(cx);
         let field = |label: &'static str, input: &Entity<TextInput>, width: Option<f32>| {
             div()
                 .flex()
@@ -1511,6 +1932,47 @@ impl HistoryView {
                         .child(input.clone()),
                 )
         };
+        let billable = self.edit_billable(edit, cx);
+        let focused = edit.billable_focus.is_focused(window);
+        // This has the keyboard focus, so it is the checkbox VoiceOver reads.
+        // Pressing it clicks the one drawn inside.
+        let check = div()
+            .id("edit-billable")
+            .role(Role::CheckBox)
+            .aria_label("Billable")
+            .aria_toggled(if billable { Toggled::True } else { Toggled::False })
+            .on_a11y_action(accesskit::Action::Click, {
+                let view = view.clone();
+                move |_, window, cx| {
+                    view.update(cx, |this, cx| this.toggle_field(&ToggleField, window, cx)).ok();
+                }
+            })
+            .key_context(CHECK_CONTEXT)
+            .track_focus(&edit.billable_focus)
+            .flex_none()
+            .px(px(5.))
+            .py(px(3.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(if focused { theme.accent } else { gpui::transparent_black() })
+            .child(
+                div().id("drawn").unspoken().child(
+                    Checkbox::new("billable")
+                        .small()
+                        .tab_stop(false)
+                        .checked(billable)
+                        .label("Billable")
+                        .on_change({
+                            let view = view.clone();
+                            move |_: &bool, window, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.toggle_field(&ToggleField, window, cx);
+                                })
+                                .ok();
+                            }
+                        }),
+                ),
+            );
         div()
             .key_context(EDIT_CONTEXT)
             .flex_none()
@@ -1528,18 +1990,28 @@ impl HistoryView {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(field("BILLABLE", &edit.duration, Some(150.)))
+                    .child(field("TIME", &edit.duration, Some(120.)))
+                    .child(check)
                     .child(field("DESCRIPTION", &edit.note, None)),
             )
             .child(
                 div()
-                    .text_size(px(11.))
-                    .text_color(if edit.error.is_some() { theme.danger } else { theme.muted })
-                    .child(
-                        edit.error
-                            .clone()
-                            .unwrap_or_else(|| "↵ Save · ⇥ Next field · esc Cancel".to_string()),
-                    ),
+                    .flex()
+                    .items_center()
+                    .gap(px(HINT_GAP))
+                    .child(key_button("↵", "Save", Box::new(SaveEdit), &on, theme))
+                    .child(key_button("esc", "Cancel", Box::new(CancelEdit), &on, theme))
+                    .child(match &edit.error {
+                        Some(error) => div()
+                            .id("edit-error")
+                            .announces(error.clone())
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(theme.danger)
+                            .child(error.clone())
+                            .into_any_element(),
+                        None => key_text("⇥ Next field".into(), theme).into_any_element(),
+                    }),
             )
             .into_any_element()
     }
@@ -1604,11 +2076,16 @@ fn week_label(start: Millis, end: Millis, current: Millis) -> String {
 }
 
 /// A clickable ‹ / › in the title bar; dimmed when there is nowhere to go.
-fn week_button(id: &'static str, icon: IconName, enabled: bool) -> Button {
-    Button::new(id).ghost().xsmall().icon(icon).disabled(!enabled)
+fn week_button(id: &'static str, name: &str, icon: IconName, enabled: bool) -> Button {
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .icon(icon)
+        .accessibility_label(name.to_string())
+        .disabled(!enabled)
 }
 
-fn day_header(h: &DayHeader, today: Millis, merge_key: &str, theme: &Theme) -> gpui::Div {
+fn day_header(h: &DayHeader, today: Millis, merge_key: &str, theme: &Theme) -> Stateful<Div> {
     let mut label = format::local_day_label(h.day + 12 * HOUR, utc_offset_secs(h.day + 12 * HOUR));
     if h.day == today {
         label.push_str(" · Today");
@@ -1631,6 +2108,8 @@ fn day_header(h: &DayHeader, today: Millis, merge_key: &str, theme: &Theme) -> g
         }
     }
     table_row()
+        .id(("day", h.day as u64))
+        .says(format!("{label}, {summary}"))
         .h(px(ROW_HEIGHT))
         .items_end()
         .justify_between()
@@ -1660,10 +2139,59 @@ struct Row {
     local: bool,
 }
 
+impl Row {
+    /// The whole row for VoiceOver, including what only its colours say.
+    fn spoken(&self, status: &str) -> String {
+        let billable = match (self.non_billable, self.edited) {
+            (true, _) => format!("non-billable {}", self.billable),
+            (false, true) => format!("billable {}, set by hand", self.billable),
+            (false, false) => format!("billable {}", self.billable),
+        };
+        spoken_list(&[
+            &self.task,
+            &self.project,
+            &format!("start {}", self.start),
+            &format!("actual {}", self.actual),
+            &billable,
+            status,
+            &self.note,
+        ])
+    }
+}
+
+/// The chat bar's status line, whose text pulses while a request runs.
+///
+/// A frame of the pulse draws the whole window: it can't be had for less, as
+/// GPUI renders every view around the one that changed. Hence the frame cap.
+fn chat_status(status: String, busy: bool) -> Stateful<Div> {
+    // The pulse is inside what is announced, so that stays the same element
+    // and is read out once.
+    let line = div().id("reply").announces(status.clone());
+    if !busy {
+        return line.child(status);
+    }
+    let pulse = Animation::new(PULSE).repeat().with_max_fps(PULSE_FPS).with_easing(pulse_opacity);
+    line.child(
+        div().child(status).with_animation("pulse", pulse, |text, opacity| text.opacity(opacity)),
+    )
+}
+
+/// 1 to 0.5 and back, easing in and out of each half.
+fn pulse_opacity(progress: f32) -> f32 {
+    1. - 0.5 * gpui::ease_in_out(1. - (2. * progress - 1.).abs())
+}
+
+/// The parts that aren't empty, with a pause between them.
+fn spoken_list(parts: &[&str]) -> String {
+    let parts: Vec<&str> = parts.iter().copied().filter(|p| !p.is_empty()).collect();
+    parts.join(", ")
+}
+
 impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let cols = visible_columns(f32::from(window.viewport_size().width));
+        let weak = cx.weak_entity();
         let selected_ix = self.selected_index(cx);
         let suggestions = self.model.read(cx).review_items();
         let suggestion_strip =
@@ -1683,8 +2211,18 @@ impl Render for HistoryView {
                 let task = model.task(active.task_id);
                 let name = task.map_or("Unknown task".to_string(), |t| t.name.clone());
                 let project = task.map_or(String::new(), |t| t.project.clone());
+                let started = when(active.started_at);
+                let elapsed = format::human(now - active.started_at);
                 Some(
                     table_row()
+                        .id("running")
+                        .says(spoken_list(&[
+                            "Running",
+                            &name,
+                            &project,
+                            &format!("start {started}"),
+                            &format!("actual {elapsed}"),
+                        ]))
                         .h(px(34.))
                         .flex_none()
                         .border_b_1()
@@ -1694,8 +2232,8 @@ impl Render for HistoryView {
                         .children(cols.iter().map(|&c| match c {
                             Col::Task => cell(c).child(name.clone()),
                             Col::Project => cell(c).text_color(theme.muted).child(project.clone()),
-                            Col::Start => cell(c).child(when(active.started_at)),
-                            Col::Actual => cell(c).child(format::human(now - active.started_at)),
+                            Col::Start => cell(c).child(started.clone()),
+                            Col::Actual => cell(c).child(elapsed.clone()),
                             Col::Billable => cell(c).text_color(theme.faint).child("–"),
                             Col::Status => cell(c).text_color(theme.tracking).child("Running"),
                         }))
@@ -1748,7 +2286,10 @@ impl Render for HistoryView {
         let quit_held =
             model.quit_warned_at.is_some_and(|t| now_ms() - t < crate::model::QUIT_AGAIN_MS)
                 && model.unsubmitted > 0;
-        let (footer_text, footer_color): (String, Hsla) = if quit_held && self.notice.is_none() {
+        let (footer_text, footer_color): (String, Hsla) = if self.merge.is_some() {
+            // The line is for Apply and Cancel; a message could push them out.
+            (String::new(), theme.muted)
+        } else if quit_held && self.notice.is_none() {
             let n = model.unsubmitted;
             let what = if n == 1 { "change isn't" } else { "changes aren't" };
             let keys = crate::keymap::labels(&["review.submit", "review.submit_all"], cx);
@@ -1791,7 +2332,7 @@ impl Render for HistoryView {
             let note = if was.note.is_empty() {
                 "no description".to_string()
             } else {
-                format!("“{}”", was.note)
+                format!("“{}”", crate::model::truncate(&was.note, MAX_QUOTE))
             };
             let submit = crate::keymap::label("review.submit", cx);
             let unqueue = crate::keymap::label("review.unqueue", cx);
@@ -1846,33 +2387,38 @@ impl Render for HistoryView {
         let view = cx.entity().downgrade();
         let merge_key = crate::keymap::label("review.merge", cx);
         let describe_hint = crate::keymap::hint("review.describe", "to add a description", cx);
+        let table_focused = self.focus.is_focused(window);
         let body: AnyElement = if rows.is_empty() && live.is_none() {
+            let text = if this_week {
+                let tips: Vec<String> = [
+                    crate::keymap::hint("review.prev_week", "for earlier weeks", cx),
+                    crate::keymap::hint(crate::keymap::GLOBAL_PALETTE, "starts a timer", cx),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                if tips.is_empty() {
+                    "Nothing recorded this week.".to_string()
+                } else {
+                    format!("Nothing recorded this week: {}.", tips.join(", "))
+                }
+            } else {
+                "Nothing recorded this week.".to_string()
+            };
             div()
+                .id("empty")
+                .announces(text.clone())
                 .flex_1()
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_color(theme.muted)
-                .child(if this_week {
-                    let tips: Vec<String> = [
-                        crate::keymap::hint("review.prev_week", "for earlier weeks", cx),
-                        crate::keymap::hint(crate::keymap::GLOBAL_PALETTE, "starts a timer", cx),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                    if tips.is_empty() {
-                        "Nothing recorded this week.".to_string()
-                    } else {
-                        format!("Nothing recorded this week: {}.", tips.join(", "))
-                    }
-                } else {
-                    "Nothing recorded this week.".to_string()
-                })
+                .child(text)
                 .into_any_element()
         } else {
             let cols = cols.clone();
-            uniform_list("sessions", items.len(), move |range, _, _| {
+            uniform_list("sessions", items.len(), move |range, window, _| {
+                let spoken = window.is_a11y_active();
                 range
                     .map(|item_ix| {
                         let ix = match &items[item_ix] {
@@ -1895,6 +2441,12 @@ impl Render for HistoryView {
                         let view = view.clone();
                         table_row()
                             .id(ix)
+                            .role(Role::ListBoxOption)
+                            .when(spoken, |d| d.aria_label(r.spoken(status_label)))
+                            .aria_selected(is_selected)
+                            // The table has the keyboard; VoiceOver follows the
+                            // selection in it.
+                            .when(is_selected && table_focused, |d| d.aria_active_descendant())
                             .h(px(ROW_HEIGHT))
                             .border_b_1()
                             .border_color(theme.border)
@@ -1965,22 +2517,21 @@ impl Render for HistoryView {
             .into_any_element()
         };
 
+        // A proposal is shown in place of the table.
+        let previewing =
+            self.chat.as_ref().is_some_and(|c| c.plan.is_some() || !c.problems.is_empty());
         let body = match (&self.merge, &self.chat) {
             (Some(m), _) => self.render_preview(
                 Some(&m.plan),
                 &[],
-                format!("Merge {} entries · ↵ Apply · esc Cancel", m.count),
+                format!("Merge {} entries", m.count),
                 day_start(m.start),
                 cx,
             ),
-            (None, Some(chat)) if chat.plan.is_some() || !chat.problems.is_empty() => {
+            (None, Some(chat)) if previewing => {
                 let hint = chat.plan.as_ref().map_or_else(String::new, |plan| {
-                    let apply = match crate::keymap::label("review.chat_apply", cx).as_str() {
-                        "" => String::new(),
-                        k => format!("{k} Apply · "),
-                    };
                     format!(
-                        "Preview: {} replaced, {} new · {apply}esc Discard · or type a change",
+                        "Preview: {} replaced, {} new · apply it, or type a change",
                         plan.superseded.len(),
                         plan.created.len()
                     )
@@ -1989,35 +2540,100 @@ impl Render for HistoryView {
             }
             _ => body,
         };
-        let edit_bar = self.editing.as_ref().map(|e| self.render_edit_bar(e));
+        let edit_bar = self.editing.as_ref().map(|e| self.render_edit_bar(e, &weak, window, cx));
         let chat_bar = self.chat.as_ref().map(|c| self.render_chat_bar(c, window, cx));
-        let key = |id: &str, text: &str| crate::keymap::hint(id, text, cx);
-        let weeks = {
-            let prev = crate::keymap::label("review.prev_week", cx);
-            let next = crate::keymap::label("review.next_week", cx);
-            match (prev.is_empty(), next.is_empty()) {
-                (false, false) => Some(format!("{prev} {next} Week")),
-                (false, true) => Some(format!("{prev} Previous week")),
-                (true, false) => Some(format!("{next} Next week")),
-                (true, true) => None,
-            }
+        // While a field has the keyboard, or a preview hides the table, its keys
+        // do nothing, so neither may their buttons. Those bars have their own.
+        let typing = self.export_dates.is_some()
+            || self
+                .editing
+                .as_ref()
+                .is_some_and(|e| e.handles(cx).iter().any(|f| f.is_focused(window)))
+            || self.chat.as_ref().is_some_and(|c| c.input.focus_handle(cx).is_focused(window));
+        let key = |id: &str| crate::keymap::label(id, cx);
+        let hints: Vec<Hint> = if self.merge.is_some() {
+            vec![
+                hint(0, "↵".into(), "Apply", MergeApply),
+                hint(1, "esc".into(), "Cancel", MergeCancel),
+            ]
+        } else if typing || previewing {
+            Vec::new()
+        } else {
+            let any = selected.is_some();
+            let submits = selected.filter(|s| s.provider != LOCAL_PROVIDER);
+            // The title bar has buttons for the week.
+            let weeks = [key("review.prev_week"), key("review.next_week")];
+            let weeks = (!weeks.concat().is_empty()).then(|| Hint {
+                key: weeks.join(" ").trim().to_string(),
+                name: "Week",
+                action: None,
+                rank: Some(8),
+            });
+            let delete =
+                selected.map(|s| discard_name(s.status, armed == Some(s.id))).unwrap_or_default();
+            let billable = if selected.is_some_and(|s| s.billable) {
+                "Make non-billable"
+            } else {
+                "Make billable"
+            };
+            let unqueue = selected.and_then(|s| unqueue_name(s.status));
+            // Submitting now deletes the entry: that button must not take the
+            // place of the ⌫ just clicked, so Keep stays instead.
+            let deletes = selected.is_some_and(|s| s.status == SubmitStatus::MarkedDelete);
+            let (submit_rank, delete_rank) = if deletes { (3, 1) } else { (1, 3) };
+            [
+                weeks,
+                any.then(|| hint(0, "↵".into(), "Edit", Edit)),
+                any.then(|| hint(5, key("review.describe"), "Describe", Describe)),
+                any.then(|| hint(6, key("review.merge"), "Merge", Merge)),
+                submits.map(|_| hint(submit_rank, key("review.submit"), "Submit", Submit)),
+                (drafts > 0).then(|| Hint {
+                    rank: (!ai_on).then_some(2),
+                    ..hint(2, key("review.submit_all"), "Submit all", SubmitAll)
+                }),
+                any.then(|| hint(delete_rank, "⌫".into(), delete, DiscardOrRestore)),
+                ai_on.then(|| hint(4, key("review.chat"), "Ask AI", OpenChat)),
+                Some(hint(7, key("review.undo"), "Undo", UndoEdit)),
+                Some(in_menu("Redo", RedoEdit)),
+                any.then(|| in_menu(billable, ToggleBillable)),
+                unqueue.map(|name| in_menu(name, Unqueue)),
+                submits.map(|_| in_menu("Open task", OpenTask)),
+                CAN_EXPORT.then(|| in_menu("Export CSV", Export)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
         };
-        let hints: Vec<String> = [
-            weeks,
-            Some("↵ Edit".to_string()),
-            key("review.describe", "Describe"),
-            key("review.merge", "Merge"),
-            selected
-                .filter(|s| s.provider != LOCAL_PROVIDER)
-                .and_then(|_| key("review.submit", "Submit")),
-            (!ai_on && drafts > 0).then(|| key("review.submit_all", "Submit all")).flatten(),
-            Some("⌫ Discard".to_string()),
-            ai_on.then(|| key("review.chat", "Ask AI")).flatten(),
-            key("review.undo", "Undo"),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+
+        let width = f32::from(window.viewport_size().width);
+        let footer = self.render_footer(footer_text, footer_color, hints, width, window);
+
+        // What the title bar's fixed parts take: the traffic lights, "Review
+        // Time", the week buttons, Export and the gaps between them.
+        let taken = TITLE_LEFT
+            + PAD_X
+            + text_width("Review Time", 13., window) * 1.05 // semibold
+            + 2. * WEEK_BUTTON
+            + 3. * 8.
+            + TITLE_GAP
+            + if CAN_EXPORT { TITLE_GAP + text_width("Export", 12., window) + 16. } else { 0. };
+        let mut titles = title_texts(
+            &week_label,
+            count,
+            &format::human(total_actual),
+            &format::human(total_billable),
+            drafts,
+            outbox,
+        );
+        let fits = titles
+            .iter()
+            .position(|(week, summary)| {
+                let texts = text_width(week, 13., window) + text_width(summary, BAR_TEXT, window);
+                taken + texts <= width
+            })
+            .unwrap_or(titles.len() - 1);
+        let whole_summary = titles[0].1.clone();
+        let (week_label, summary) = titles.swap_remove(fits);
 
         div()
             .key_context(CONTEXT)
@@ -2025,6 +2641,8 @@ impl Render for HistoryView {
             .on_action(cx.listener(Self::save_edit))
             .on_action(cx.listener(Self::cancel_edit))
             .on_action(cx.listener(Self::next_field))
+            .on_action(cx.listener(Self::prev_field))
+            .on_action(cx.listener(Self::toggle_field))
             .on_action(cx.listener(Self::chat_send))
             .on_action(cx.listener(Self::chat_apply))
             .on_action(cx.listener(Self::chat_escape))
@@ -2040,67 +2658,81 @@ impl Render for HistoryView {
                 div()
                     .h(px(40.))
                     .flex_none()
-                    .pl(px(84.))
-                    .pr_4()
+                    .pl(px(TITLE_LEFT))
+                    .pr(px(PAD_X))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_4()
+                    .gap(px(TITLE_GAP))
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
                         div()
-                            .flex_none()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_2()
                             .text_size(px(13.))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Review Time"))
                             .child(
-                                week_button("prev-week", IconName::ChevronLeft, true).on_click(
-                                    cx.listener(|this, _, _, cx| this.page_week(false, cx)),
-                                ),
+                                div()
+                                    .flex_none()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Review Time"),
                             )
-                            .child(div().text_color(theme.muted).child(week_label))
                             .child(
-                                week_button("next-week", IconName::ChevronRight, !this_week)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.page_week(true, cx)),
-                                    ),
+                                week_button(
+                                    "prev-week",
+                                    "Previous week",
+                                    IconName::ChevronLeft,
+                                    true,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.page_week(false, cx))),
+                            )
+                            .child(
+                                div()
+                                    .id("week")
+                                    .says(week_label.clone())
+                                    .min_w_0()
+                                    .ellipsize()
+                                    .text_color(theme.muted)
+                                    .child(week_label),
+                            )
+                            .child(
+                                week_button(
+                                    "next-week",
+                                    "Next week",
+                                    IconName::ChevronRight,
+                                    !this_week,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.page_week(true, cx))),
                             ),
                     )
                     .child(
+                        // Never shrinks: it holds what is left to submit.
                         div()
-                            .min_w_0()
-                            .ellipsize()
-                            .text_size(px(12.))
+                            .id("summary")
+                            .says(whole_summary)
+                            .flex_none()
+                            .text_size(px(BAR_TEXT))
                             .text_color(theme.muted)
-                            .child(format!(
-                                "{count} sessions · actual {} · billable {}{}{}",
-                                format::human(total_actual),
-                                format::human(total_billable),
-                                if drafts > 0 {
-                                    format!(" · {drafts} to submit")
-                                } else {
-                                    String::new()
-                                },
-                                if outbox > 0 {
-                                    format!(" · {outbox} queued")
-                                } else {
-                                    String::new()
-                                },
-                            )),
+                            .child(summary),
                     )
-                    .when(!cfg!(target_family = "wasm"), |d| {
+                    .when(CAN_EXPORT, |d| {
                         d.child(
                             Button::new("export")
                                 .ghost()
                                 .small()
-                                .text_size(px(12.))
-                                .label("Export")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.open_export(window, cx)),
-                                ),
+                                // A label would be in the button's own size.
+                                .child(div().text_size(px(12.)).child("Export"))
+                                .accessibility_label(
+                                    match crate::keymap::label("review.export", cx) {
+                                        key if key.is_empty() => "Export".to_string(),
+                                        key => format!("Export, {key}"),
+                                    },
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_export(&Export, window, cx)
+                                })),
                         )
                     }),
             )
@@ -2109,6 +2741,14 @@ impl Render for HistoryView {
                 // The table owns keyboard focus; the edit bar sits outside it
                 // so letter shortcuts never fire while typing.
                 div()
+                    .id("table")
+                    // On macOS only a list box tells VoiceOver its rows and which
+                    // is selected; AccessKit's tables don't.
+                    .map(|d| match (&self.merge, previewing) {
+                        (Some(_), _) => d.role(Role::Group).aria_label("Merge preview"),
+                        (_, true) => d.role(Role::Group).aria_label("Preview of AI changes"),
+                        _ => d.role(Role::ListBox).aria_label("Time entries"),
+                    })
                     .key_context(if self.merge.is_some() { MERGE_CONTEXT } else { TABLE_CONTEXT })
                     .track_focus(&self.focus)
                     .on_action(cx.listener(Self::select_next))
@@ -2129,6 +2769,7 @@ impl Render for HistoryView {
                     .on_action(cx.listener(Self::merge_cancel))
                     .on_action(cx.listener(Self::prev_week))
                     .on_action(cx.listener(Self::next_week))
+                    .on_action(cx.listener(Self::open_export))
                     .on_action(cx.listener(Self::accept_suggestion))
                     .on_action(cx.listener(Self::dismiss_suggestion))
                     .on_action(cx.listener(Self::reject_suggestion))
@@ -2143,31 +2784,7 @@ impl Render for HistoryView {
             .children(edit_bar)
             .children(chat_bar)
             .children(self.export_dates.as_ref().map(|dates| self.render_export(dates, cx)))
-            .child(
-                div()
-                    .h(px(32.))
-                    .flex_none()
-                    .px(px(PAD_X))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .bg(theme.surface)
-                    .text_size(px(12.))
-                    .child(div().min_w_0().ellipsize().text_color(footer_color).child(footer_text))
-                    .child(div().flex_none().flex().gap_2().children(hints.iter().map(|h| {
-                        div()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(theme.kbd_bg)
-                            .text_size(px(11.))
-                            .text_color(theme.muted)
-                            .child(h.clone())
-                    }))),
-            )
+            .child(footer)
     }
 }
 
@@ -2215,6 +2832,79 @@ fn time_logs_csv(sessions: &[SessionRecord]) -> (String, usize) {
 }
 
 #[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn hints_yield_by_rank_and_keep_their_order() {
+        let hints = [(8, 50.), (0, 40.), (5, 60.), (1, 45.)];
+        assert_eq!(fit_hints(&hints, 219.), [true; 4]);
+        assert_eq!(fit_hints(&hints, 218.), [false, true, true, true]);
+        assert_eq!(fit_hints(&hints, 100.), [false, true, false, true]);
+        assert_eq!(fit_hints(&hints, 40.), [false, true, false, false]);
+        assert_eq!(fit_hints(&hints, -10.), [false; 4]);
+        assert!(fit_hints(&[], -10.).is_empty());
+    }
+
+    #[test]
+    fn hints_name_what_the_key_does_now() {
+        use SubmitStatus::*;
+        assert_eq!(keyed("S", "Submit"), "S Submit");
+        assert_eq!(keyed("", "Submit"), "Submit");
+        assert_eq!(discard_name(Draft, false), "Discard");
+        assert_eq!(discard_name(Sent, true), "Delete");
+        assert_eq!(discard_name(Discarded, false), "Restore");
+        assert_eq!(discard_name(MarkedDelete, false), "Keep");
+        assert_eq!(unqueue_name(Queued), Some("Unqueue"));
+        assert_eq!(unqueue_name(Edited), Some("Revert"));
+        assert_eq!(unqueue_name(Draft), None);
+    }
+
+    #[test]
+    fn rows_say_what_their_colours_do() {
+        let mut row = Row {
+            id: 1,
+            task: "Audit".into(),
+            note: "Kickoff".into(),
+            editable: true,
+            project: "Ops".into(),
+            start: "3:00 PM".into(),
+            actual: "40m".into(),
+            billable: "45m".into(),
+            non_billable: true,
+            edited: false,
+            status: SubmitStatus::Draft,
+            waiting: false,
+            local: false,
+        };
+        assert_eq!(
+            row.spoken("Draft"),
+            "Audit, Ops, start 3:00 PM, actual 40m, non-billable 45m, Draft, Kickoff"
+        );
+        (row.non_billable, row.edited) = (false, true);
+        row.note.clear();
+        row.project.clear();
+        assert_eq!(
+            row.spoken("Sent"),
+            "Audit, start 3:00 PM, actual 40m, billable 45m, set by hand, Sent"
+        );
+    }
+
+    #[test]
+    fn title_always_says_what_to_submit() {
+        let week = "This week · Mon 30 Nov – Sun 6 Dec";
+        let titles = title_texts(week, 20, "9h", "8h", 14, 2);
+        assert_eq!(titles[0].0, week);
+        assert_eq!(titles[0].1, "20 sessions · actual 9h · billable 8h · 14 to submit · 2 queued");
+        assert!(titles.iter().all(|(_, summary)| summary.contains("14 to submit")));
+        assert_eq!(titles.last().unwrap(), &("This week".into(), "14 to submit".into()));
+        // An older week has only its dates, and there may be nothing to submit.
+        let titles = title_texts("Mon 2 Nov – Sun 8 Nov", 20, "9h", "8h", 0, 0);
+        assert_eq!(titles.last().unwrap(), &("Mon 2 Nov – Sun 8 Nov".into(), String::new()));
+    }
+}
+
+#[cfg(test)]
 mod export_tests {
     use super::*;
     use quarter_core::{MINUTE, Tracker, TrackerConfig};
@@ -2244,5 +2934,104 @@ mod export_tests {
         );
         store.discard(&[id], false).unwrap();
         assert_eq!(time_logs_csv(&store.sessions_between(now, now + 1).unwrap()).1, 0);
+    }
+}
+
+#[cfg(test)]
+mod pulse_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    /// Stands in for Review Time, also the root of its window.
+    struct Host {
+        busy: bool,
+        renders: usize,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let status = if self.busy { "Thinking…" } else { "Done" };
+            div().child(chat_status(status.into(), self.busy))
+        }
+    }
+
+    fn open(cx: &mut TestAppContext) -> (Entity<Host>, &mut VisualTestContext) {
+        let (host, cx) = cx.add_window_view(|_, _| Host { busy: false, renders: 0 });
+        cx.run_until_parked();
+        (host, cx)
+    }
+
+    fn set_busy(host: &Entity<Host>, busy: bool, cx: &mut VisualTestContext) {
+        host.update(cx, |host, cx| {
+            host.busy = busy;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    /// How often the window is rendered in one second.
+    fn renders_in_a_second(host: &Entity<Host>, cx: &mut VisualTestContext) -> usize {
+        let before = host.read_with(cx, |host, _| host.renders);
+        for _ in 0..100 {
+            cx.executor().advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            // Nothing may ask for every frame of the display.
+            assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+        }
+        host.read_with(cx, |host, _| host.renders) - before
+    }
+
+    #[test]
+    fn the_pulse_goes_to_half_and_back() {
+        for (progress, opacity) in [(0., 1.), (0.25, 0.75), (0.5, 0.5), (0.75, 0.75), (1., 1.)] {
+            assert_eq!(pulse_opacity(progress), opacity);
+        }
+    }
+
+    #[gpui::test]
+    fn frames_are_drawn_only_while_busy_and_not_many(cx: &mut TestAppContext) {
+        let (host, cx) = open(cx);
+        assert_eq!(renders_in_a_second(&host, cx), 0);
+        set_busy(&host, true, cx);
+        let renders = renders_in_a_second(&host, cx);
+        assert!((15..=PULSE_FPS as usize).contains(&renders), "{renders} renders");
+        set_busy(&host, false, cx);
+        assert_eq!(renders_in_a_second(&host, cx), 0);
+    }
+
+    #[gpui::test]
+    fn reduced_motion_keeps_the_text_still(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (host, cx) = open(cx);
+        set_busy(&host, true, cx);
+        assert_eq!(renders_in_a_second(&host, cx), 0);
+    }
+
+    /// The announced element, by its id in the tree.
+    fn announced(cx: &mut VisualTestContext) -> (String, serde_json::Value) {
+        let json = cx.update(|window, _| window.debug_a11y_tree_json()).unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let nodes = tree["nodes"].as_object().unwrap();
+        let mut labels = nodes.iter().filter(|(_, node)| node["aria"]["role"] == "Label");
+        let (id, node) = labels.next().expect("the status is announced");
+        assert!(labels.next().is_none(), "{tree:#}");
+        (id.clone(), node["aria"].clone())
+    }
+
+    /// VoiceOver reads out an element that appears or whose value changes: a
+    /// pulse must do neither, and the answer must land in the same element.
+    #[gpui::test]
+    fn the_pulse_is_not_announced(cx: &mut TestAppContext) {
+        let (host, cx) = open(cx);
+        cx.simulate_accessibility_activation();
+        set_busy(&host, true, cx);
+        let thinking = announced(cx);
+        assert_eq!(thinking.1["value"], "Thinking…");
+        renders_in_a_second(&host, cx);
+        assert_eq!(announced(cx), thinking);
+        set_busy(&host, false, cx);
+        let done = announced(cx);
+        assert_eq!((done.0, &done.1["value"]), (thinking.0, &"Done".into()));
     }
 }

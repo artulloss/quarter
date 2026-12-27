@@ -10,9 +10,10 @@
 //
 // dist/ is static files: host it anywhere.
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { withSchema } from "./schema.mjs";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
 const repo = join(root, "..");
@@ -20,11 +21,25 @@ const dist = join(root, "dist");
 const target = "wasm32-unknown-unknown";
 const appDir = join(repo, "target/web/app");
 
+const wholeSite = process.argv[2] !== "app";
+let page;
+if (wholeSite) {
+  // Before the long app build, so a broken FAQ stops it early.
+  try {
+    page = withSchema(readFileSync(join(root, "src/index.html"), "utf8"));
+  } catch (e) {
+    fail(e.message);
+  }
+}
 buildApp();
-if (process.argv[2] !== "app") {
+if (wholeSite) {
   rmSync(dist, { recursive: true, force: true });
   cpSync(join(root, "src"), dist, { recursive: true });
+  writeFileSync(join(dist, "index.html"), page);
   cpSync(appDir, join(dist, "app"), { recursive: true });
+  for (const f of ["Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf", "Inter-LICENSE.txt"]) {
+    cpSync(join(repo, "assets/fonts", f), join(dist, "fonts", f));
+  }
   console.log(`built ${dist}`);
 }
 
@@ -82,7 +97,9 @@ function buildApp() {
       out, "-o", out,
     ]);
   }
-  console.log(`built ${appDir} (${(statSync(out).size / 1e6).toFixed(1)} MB wasm)`);
+  const { size } = statSync(out);
+  writeFileSync(join(appDir, "size.js"), `export default ${size};\n`); // for the download's progress
+  console.log(`built ${appDir} (${(size / 1e6).toFixed(1)} MB wasm)`);
 }
 
 function run(cmd, args, opts = {}) {

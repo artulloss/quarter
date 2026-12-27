@@ -70,7 +70,14 @@ def measure(pid: int, window: float) -> dict:
 
 
 def launch(app: Path, data_dir: Path, log: Path, extra_env: dict) -> subprocess.Popen:
-    env = {**os.environ, "QUARTER_DATA_DIR": str(data_dir), "QUARTER_BENCH_LOG": "1", **extra_env}
+    # Fresh data directories default to the local provider, which has no tasks.
+    env = {
+        **os.environ,
+        "QUARTER_DATA_DIR": str(data_dir),
+        "QUARTER_BENCH_LOG": "1",
+        "QUARTER_PROVIDER": "mock",
+        **extra_env,
+    }
     return subprocess.Popen([str(app)], env=env, stdout=subprocess.DEVNULL, stderr=open(log, "w"))
 
 

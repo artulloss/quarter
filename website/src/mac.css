@@ -1,0 +1,201 @@
+/* The demo's Mac: menu bar, menus, window frames and Dock, as in macOS 27.
+   Window and menu metrics were measured on macOS 27.2 (points = CSS px):
+   menu bar 30, menu rows 24, separators 11, window corners 16, window buttons
+   14 across, 9 apart, 12 from the window's top left. */
+
+/* SF is only on Apple's systems; elsewhere use the font Quarter itself uses
+   on the web. Browsers download these only when they are needed. */
+@font-face { font-family: "Quarter Inter"; font-weight: 400; src: url("fonts/Inter-Regular.ttf"); }
+@font-face { font-family: "Quarter Inter"; font-weight: 500; src: url("fonts/Inter-Medium.ttf"); }
+@font-face { font-family: "Quarter Inter"; font-weight: 600 700; src: url("fonts/Inter-SemiBold.ttf"); }
+
+.screen {
+  --menu-bg: #f6f6f8b8; --menu-fg: #000000d9; --menu-off: #00000042; --menu-line: #0000001a;
+  --menu-rim: #ffffff8c; --edge: #00000038;
+  --glass: #ffffff40; --select: #0a7aff; --wallpaper: #4b5f72;
+  position: relative; z-index: 2; overflow: hidden; cursor: default;
+  min-height: var(--desktop); /* page.css */
+  /* Quarter's own wallpaper (not one of Apple's). The picture of the Task
+     Picker (scripts/demo/still.mjs) shows it through its glass, so capture that again
+     when this changes. The windows are always light (demo.mjs), so the menus
+     are too. */
+  color-scheme: light;
+  background: var(--wallpaper) url("media/wallpaper.webp") center / cover;
+  font: 13px/16px -apple-system, BlinkMacSystemFont, "Quarter Inter", system-ui, sans-serif;
+  user-select: none; -webkit-user-select: none;
+}
+.screen button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: default; }
+/* Under the menu bar, and a layer of its own: windows never cover the Dock,
+   menus or menu bar. */
+#desktop { position: absolute; inset: 30px 0 0 0; overflow: hidden; z-index: 0; }
+
+/* ---- Menu bar ---- */
+.menubar { position: absolute; inset: 0 0 auto 0; height: 30px; padding: 0 9px; display: flex; align-items: center;
+           justify-content: space-between; gap: 12px; color: #fff; white-space: nowrap; z-index: 3;
+           text-shadow: 0 0 3px #0000002e; }
+.menubar > div { display: flex; align-items: center; height: 100%; }
+/* The margin and padding cancel out: room for the first and last highlights. */
+.menubar .apps { flex: 0 1 auto; min-width: 0; overflow: hidden; margin: 0 -4px; padding: 0 4px; }
+.menubar .status { flex: none; }
+.menubar button, .menubar .app { height: 24px; padding: 0 10px; border-radius: 12px; display: flex; align-items: center;
+                                 gap: 6px; flex: none; }
+/* As on a Mac, an open menu's highlight is wider than its item's share of the
+   bar, and reaches into its neighbors' padding. */
+.menubar button { position: relative; z-index: 0; }
+.menubar button::before { content: ""; position: absolute; inset: 0 -4px; border-radius: 12px; z-index: -1; pointer-events: none; }
+.menubar button[aria-expanded="true"]::before { background: #ffffff3d; }
+.menubar button:focus-visible { outline: none; }
+.menubar button:focus-visible::before { outline: 2px solid #ffffffb3; outline-offset: -2px; }
+.menubar button[hidden] { display: none; }
+.menubar .bold { font-weight: 700; }
+.menubar .status button, .menubar .status > span, .menubar .status time { padding: 0 12px; }
+.menubar .status > span { display: flex; align-items: center; height: 24px; }
+.menubar svg { display: block; flex: none; fill: currentColor; }
+.menubar time { font-variant-numeric: tabular-nums; white-space: pre; padding-right: 6px !important; }
+#tray-title { font-variant-numeric: tabular-nums; max-width: 300px; overflow: hidden; text-overflow: ellipsis; }
+#tray-title:empty { display: none; }
+@media (max-width: 860px) { .menubar .apps button:nth-child(n + 6), .menubar .extra { display: none !important; } }
+
+/* ---- Menus ---- */
+/* Labels in one column and shortcuts in another, as wide as AppKit makes them. */
+.mac-menu { position: absolute; z-index: 4; padding: 5px; display: grid; grid-template-columns: 1fr auto; border-radius: 13px; color: var(--menu-fg);
+            background: var(--menu-bg); -webkit-backdrop-filter: blur(30px) saturate(1.8);
+            backdrop-filter: blur(30px) saturate(1.8); white-space: nowrap;
+            box-shadow: 0 0 0 .5px var(--edge), inset 0 0 0 .5px var(--menu-rim), 0 10px 30px #00000040; }
+.mac-menu[hidden] { display: none; }
+/* The Dock's menu and labels, with a pointer: bubble() in mac.mjs draws their shape. */
+.mac-menu.bubble { background: none; -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: 0 10px 30px #00000040; }
+.bubble-glass, .bubble-edge { position: absolute; inset: 0 0 -12px; z-index: -1; pointer-events: none; }
+.bubble-glass { background: var(--menu-bg); -webkit-backdrop-filter: blur(30px) saturate(1.8); backdrop-filter: blur(30px) saturate(1.8); }
+.bubble-glass svg, .bubble-edge svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; fill: none; }
+.bubble-glass path { stroke: var(--menu-rim); stroke-width: 2px; }
+.bubble-edge path { stroke: var(--edge); stroke-width: .5px; }
+/* The green button's menu (tile-menu.mjs), measured like the others. */
+.mac-menu.tile-menu { display: block; width: 299px; padding: 0 0 5px; }
+.mac-menu.tile-menu[hidden] { display: none; }
+.tile-menu.below > .bubble-glass, .tile-menu.below > .bubble-edge { inset: -12px 0 0; transform: scaleY(-1); }
+.tile-menu h6 { margin: 0; padding: 11.5px 16px 0; font-size: 11px; line-height: 16px; font-weight: 600; color: #00000059; }
+.tile-menu hr + h6 { padding-top: 11px; }
+.tile-menu .tiles { display: grid; grid-template-columns: repeat(4, 1fr); margin: 6px 13px 9px 12px; }
+.mac-menu.tile-menu hr { margin: 0 16px; }
+.mac-menu .tile-to[role="menuitem"] { grid-column: auto; height: 36px; padding: 0; display: grid; grid-template-columns: none; place-items: center; }
+.mac-menu .tile-to[role="menuitem"].active { background: none; color: var(--select); }
+.tile-to svg { display: block; fill: currentColor; }
+.mac-menu .full-screen[role="menuitem"] { margin: 5.5px 5px 0; padding: 0 12px; grid-template-columns: 21px 1fr auto; }
+.full-screen > svg { display: block; }
+.mac-menu.closing { opacity: 0; transition: opacity .15s; }
+/* Fading the bubble itself would drop its glass's blur at once. */
+.mac-menu.bubble.closing { opacity: 1; box-shadow: none; transition: box-shadow .15s; }
+.mac-menu.bubble.closing > * { opacity: 0; transition: opacity .15s; }
+.mac-menu [role="menuitem"] { grid-column: 1 / -1; height: 24px; padding: 0 12px; border-radius: 8px; display: grid;
+                              grid-template-columns: subgrid; align-items: center; }
+.mac-menu [role="menuitem"].active { background: var(--select); color: #fff; }
+.mac-menu [role="menuitem"].blink { background: none; color: inherit; }
+.mac-menu [aria-disabled="true"] { color: var(--menu-off); }
+.mac-menu .key { color: var(--menu-off); justify-self: end; padding: 0 1px 0 19px; letter-spacing: 1.5px; }
+.mac-menu .key .word { letter-spacing: 0; }
+.mac-menu .key.sub { color: inherit; padding-right: 5px; }
+.mac-menu .key svg { display: block; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.mac-menu .active .key { color: #fff; }
+.mac-menu hr { grid-column: 1 / -1; border: 0; height: 1px; margin: 5px 12px; background: var(--menu-line); }
+
+/* ---- Windows (demo.mjs) ----
+   GPUI sizes and removes them. Nothing may leave a transform or filter on
+   them: each holds a position: fixed text area for keyboard input. */
+.frame { border-radius: 16px; box-shadow: 0 0 0 .5px var(--edge), 0 8px 24px #00000033; }
+.frame.focused { box-shadow: 0 0 0 .5px var(--edge), 0 22px 60px #00000073, 0 4px 14px #0000002e; }
+.frame > canvas { border-radius: inherit; }
+.frame[data-minimized], .frame[data-hidden] { visibility: hidden; pointer-events: none; }
+/* The WASM canvas supplies the same translucent tint as the Mac palette.
+   Only blur here: another fill would compound its opacity and hide the wallpaper. */
+.frame > .glass { position: absolute; inset: 0; z-index: -1; border-radius: inherit; pointer-events: none;
+                  -webkit-backdrop-filter: blur(30px) saturate(1.8); backdrop-filter: blur(30px) saturate(1.8); }
+.frame.titled > .glass { display: none; }
+
+.frame-controls { position: absolute; left: 12px; top: 12px; display: none; gap: 9px; }
+.frame.titled > .frame-controls { display: flex; }
+/* Colors sampled from macOS 27.2. Buttons are lit from above, lighter toward the
+   bottom (--low). The rim is dark at the sides and the button glows on the
+   window below it. Idle and disabled buttons look the same. Light mode only, as
+   the windows are always light (demo.mjs). */
+.frame-controls button {
+  --top: #f5f6f7; --mid: #efeff3; --low: #f7f8f9; --rim: #dcdce0; --side: #aaabaf; --glow: #0000;
+  width: 14px; height: 14px; border-radius: 50%; flex: none; display: block;
+  background: radial-gradient(16px 10px at 50% 100%, var(--low) 20%, transparent), linear-gradient(var(--top), var(--mid) 40%);
+  position: relative; box-shadow: 0 1px 2px var(--glow); }
+/* The rim, a ring that is --side at the left and right and --rim elsewhere. */
+.frame-controls button::after {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; padding: .5px;
+  background: conic-gradient(from 90deg, var(--side) 15deg, var(--rim) 55deg 125deg, var(--side) 165deg 195deg, var(--rim) 235deg 305deg, var(--side) 345deg);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0); }
+.frame-controls svg { display: block; width: 14px; height: 14px; opacity: 0; }
+.focused > .frame-controls button:not(:disabled), .frame-controls:hover button:not(:disabled) {
+  --top: var(--lit-top); --mid: var(--lit-mid); --low: var(--lit-low);
+  --rim: var(--lit-rim); --side: var(--lit-side); --glow: var(--lit-glow); }
+.frame-controls .close { --lit-top: #fd6d64; --lit-mid: #fc6e65; --lit-low: #f88f86; --glyph: #ac0000;
+                         --lit-rim: #e8625a; --lit-side: #c60000; --lit-glow: #ff30202e; }
+.frame-controls .minimize { --lit-top: #fcba30; --lit-mid: #fdbf2a; --lit-low: #fed44a; --glyph: #cf4300;
+                            --lit-rim: #e3a430; --lit-side: #a00000; --lit-glow: #ff90202e; }
+.frame-controls .zoom { --lit-top: #5fcf2a; --lit-mid: #6acf3d; --lit-low: #93d478; --glyph: #007e00;
+                        --lit-rim: #5ab530; --lit-side: #005500; --lit-glow: #30c0402e; }
+.frame-controls:hover button:not(:disabled) svg { opacity: 1; }
+.frame-controls button:active:not(:disabled) { filter: brightness(1.35); }
+/* A held button swells, except the green one, which opens a menu (tile-menu.mjs). */
+.frame-controls button:not(.zoom) { transition: transform .12s ease-out; }
+.frame-controls button:not(.zoom):active:hover:not(:disabled) { transform: scale(1.15); }
+@media (prefers-reduced-motion: reduce) { .frame-controls button:not(.zoom) { transition: none; } }
+.frame-controls path { stroke: var(--glyph); stroke-width: 2; stroke-linecap: round; fill: none; }
+.frame-controls .zoom path { fill: var(--glyph); stroke-width: .6; stroke-linejoin: round; }
+.frame-controls button:focus-visible { outline: 2px solid var(--select); outline-offset: 2px; }
+
+.frame-edge { position: absolute; display: none; touch-action: none; }
+.frame.titled[data-min-size] > .frame-edge { display: block; }
+.frame-edge[data-edge="n"] { inset: -5px 10px auto; height: 7px; cursor: ns-resize; }
+.frame-edge[data-edge="s"] { inset: auto 10px -5px; height: 8px; cursor: ns-resize; }
+.frame-edge[data-edge="w"] { inset: 10px auto 10px -5px; width: 8px; cursor: ew-resize; }
+.frame-edge[data-edge="e"] { inset: 10px -5px 10px auto; width: 8px; cursor: ew-resize; }
+.frame-edge[data-edge="nw"] { left: -5px; top: -5px; width: 15px; height: 12px; cursor: nwse-resize; }
+.frame-edge[data-edge="se"] { right: -5px; bottom: -5px; width: 15px; height: 15px; cursor: nwse-resize; }
+.frame-edge[data-edge="ne"] { right: -5px; top: -5px; width: 15px; height: 15px; cursor: nesw-resize; }
+.frame-edge[data-edge="sw"] { left: -5px; bottom: -5px; width: 15px; height: 15px; cursor: nesw-resize; }
+
+/* ---- Full screen ----
+   The menu bar and the Dock leave a sliver at their edge, which brings them back. */
+.full-screen-on #desktop { top: 0; }
+.frame.full, .frame.full.focused { border-radius: 0; box-shadow: none; }
+.frame.full.titled > .frame-edge { display: none; }
+.menubar, .dock { transition: transform .25s cubic-bezier(.4, 0, .2, 1), opacity .25s; }
+/* Down to the edge, or the Dock would leave the pointer that brought it back. */
+.full-screen-on .dock::before { content: ""; position: absolute; inset: 0 0 -6px; z-index: -1; }
+.full-screen-on .menubar { background: #2b2b2ed9; -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px); }
+.full-screen-on .menubar:not(:hover, :focus-within, :has([aria-expanded="true"])) { transform: translateY(-28px); opacity: 0; }
+.full-screen-on .dock:not(:hover, :focus-within, :has([aria-expanded="true"])) { transform: translateY(calc(100% + 4px)); opacity: 0; }
+@media (prefers-reduced-motion: reduce) { .menubar, .dock { transition: none; } }
+
+/* ---- Dock ---- */
+.dock { position: absolute; left: 0; right: 0; bottom: 6px; width: max-content; margin: 0 auto; padding: 6px 7px 9px;
+        display: flex; align-items: center; gap: 6px; border-radius: 24px; background: var(--glass); z-index: 2;
+        -webkit-backdrop-filter: blur(24px) saturate(1.7); backdrop-filter: blur(24px) saturate(1.7);
+        box-shadow: 0 0 0 .5px #0000002e, inset 0 0 0 .5px #ffffff73, 0 6px 22px #00000033; }
+.dock button { position: relative; width: 50px; height: 50px; display: grid; place-items: center; }
+.dock button:focus-visible { outline: 2px solid #ffffffb3; border-radius: 14px; }
+.dock button:active > :first-child, .dock button[aria-expanded="true"] > :first-child { filter: brightness(.5); }
+.dock button { -webkit-touch-callout: none; }
+.dock .tile { width: 44px; height: 44px; border-radius: 11px; display: grid; place-items: center;
+              background: linear-gradient(#ffffff, #e4e4ea);
+              box-shadow: 0 1px 3px #0000004d, inset 0 0 0 .5px #ffffffcc; }
+.dock .tile img { width: 34px; height: 34px; display: block; }
+.dock .running::after { content: ""; position: absolute; left: 50%; bottom: -5px; width: 4px; height: 4px; margin-left: -2px;
+                        border-radius: 50%; background: #000000d9; }
+.dock-label { position: absolute; z-index: 4; padding: 4px 13px; color: var(--menu-fg); white-space: nowrap;
+              pointer-events: none; visibility: hidden; }
+.dock-label.shown { visibility: visible; }
+.dock .divider { width: 1px; height: 40px; background: #ffffff59; margin: 0 2px; }
+.dock .divider:last-child { display: none; }
+.dock .thumb { max-width: 46px; max-height: 40px; border-radius: 4px; display: block; box-shadow: 0 1px 4px #0006; }
+.dock .badge { position: absolute; right: 0; bottom: 1px; width: 18px; height: 18px; border-radius: 5px; padding: 2px;
+               background: linear-gradient(#ffffff, #e4e4ea); box-shadow: 0 1px 2px #0005; }
+.dock .bounce { animation: bounce .65s cubic-bezier(.3, 0, .7, 1) infinite alternate; }
+@keyframes bounce { from { transform: none; } to { transform: translateY(-20px); } }
+@media (prefers-reduced-motion: reduce) { .dock .bounce { animation: none; } }

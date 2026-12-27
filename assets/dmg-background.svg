@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 420" width="660" height="420" fill="none">
+  <!-- The DMG window's background: assets/quarter.svg repeated in a spiral, clear
+       in the middle and stronger toward the edges. After a change, run
+       scripts/generate-dmg-background.sh, which places the Qs in #spiral. -->
+  <defs>
+    <radialGradient id="glow" cx="330" cy="200" r="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8E95C4"/>
+      <stop offset=".55" stop-color="#747BAE"/>
+      <stop offset="1" stop-color="#5B6194"/>
+    </radialGradient>
+    <radialGradient id="fade" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+      gradientTransform="translate(330 200) scale(400 270)">
+      <stop offset=".45" stop-color="#fff" stop-opacity="0"/>
+      <stop offset=".8" stop-color="#fff" stop-opacity=".5"/>
+      <stop offset="1.0" stop-color="#fff"/>
+    </radialGradient>
+    <mask id="edges" maskUnits="userSpaceOnUse" x="0" y="0" width="660" height="420">
+      <rect width="660" height="420" fill="url(#fade)"/>
+    </mask>
+    <g id="q" stroke="#C7CFFF">
+      <path d="M82 50 A32 32 0 1 0 50 82" stroke-width="13"/>
+      <path d="M52 52 L82 82" stroke-width="11"/>
+    </g>
+  </defs>
+  <rect width="660" height="420" fill="url(#glow)"/>
+  <g mask="url(#edges)"><g id="spiral" opacity=".34"/></g>
+  <path d="M302 190 H356 M340 173 L357 190 L340 207" stroke="#fff" stroke-opacity=".8"
+    stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

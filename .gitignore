@@ -5,6 +5,15 @@ target/
 .wrangler/
 /quarter.db*
 /quarter.lock
+/updates/
+/.claude/worktrees/
 
 # Provisioning profile for scripts/bundle.sh
 /signing/
+
+# Graphify local state, cache, and human-only visuals
+# Graphify
+/graphify-out/*
+!/graphify-out/graph.json
+!/graphify-out/.graphify_build.json
+!/graphify-out/GRAPH_REPORT.md

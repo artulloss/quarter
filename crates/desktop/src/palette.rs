@@ -35,7 +35,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, PathBuilder,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, PathBuilder, Role,
     ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, actions, canvas,
     div, point, prelude::*, px, uniform_list,
 };
@@ -47,11 +47,12 @@ use quarter_platform::PlatformEvent;
 
 use quarter_storage::LocalItem;
 
+use crate::a11y::Spoken as _;
 use crate::context::PickerContext;
 use crate::model::{AppModel, DescribeRequest, SyncState};
 use crate::reminder::{Backdate, PickerRequest};
 use crate::text_input::{self, InputChanged, InputColors, TextInput};
-use crate::theme::{Ellipsize, Theme};
+use crate::theme::{Ellipsize, GLASS, Theme};
 
 actions!(
     palette,
@@ -297,8 +298,9 @@ impl PaletteView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let theme = Theme::for_appearance(window.appearance());
-        let input = cx.new(|cx| TextInput::new(ROOT_PLACEHOLDER, input_colors(&theme), cx));
+        let theme = Theme::for_glass(window.appearance());
+        let input =
+            cx.new(|cx| TextInput::new(ROOT_PLACEHOLDER, input_colors(&theme), cx).search());
         input.focus_handle(cx).focus(window, cx);
         let catalog = model.read(cx).catalog.clone();
         let (scope, backdate, picker) = match request {
@@ -337,6 +339,7 @@ impl PaletteView {
                         // front; give the focus back.
                         model.update(cx, |m, cx| m.hide_if_no_windows(cx));
                     }
+                    model.update(cx, |m, cx| m.palette_closed(cx));
                 }
             }),
             // Dismiss when focus moves elsewhere (click outside, ⌘-Tab, …).
@@ -353,7 +356,7 @@ impl PaletteView {
                 }
             }),
             cx.observe_window_appearance(window, |this, window, cx| {
-                this.theme = Theme::for_appearance(window.appearance());
+                this.theme = Theme::for_glass(window.appearance());
                 let colors = input_colors(&this.theme);
                 this.input.update(cx, |input, cx| {
                     input.colors = colors;
@@ -617,23 +620,31 @@ impl PaletteView {
         }
     }
 
+    /// Selects a row and has VoiceOver go to it, until the next edit.
+    fn select_by_key(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.select(ix, cx);
+        if !self.rows.is_empty() && self.describing.is_none() && self.local_form.is_none() {
+            self.input.update(cx, |input, cx| input.lend_focus(cx));
+        }
+    }
+
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
         let next = if self.selected + 1 >= self.rows.len() { 0 } else { self.selected + 1 };
-        self.select(next, cx);
+        self.select_by_key(next, cx);
     }
 
     fn select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
         let prev =
             if self.selected == 0 { self.rows.len().saturating_sub(1) } else { self.selected - 1 };
-        self.select(prev, cx);
+        self.select_by_key(prev, cx);
     }
 
     fn page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.select(self.selected + PAGE, cx);
+        self.select_by_key(self.selected + PAGE, cx);
     }
 
     fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.select(self.selected.saturating_sub(PAGE), cx);
+        self.select_by_key(self.selected.saturating_sub(PAGE), cx);
     }
 
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
@@ -1099,6 +1110,7 @@ impl PaletteView {
     ) -> impl IntoElement {
         div()
             .id(label)
+            .button(label, "")
             .px_2()
             .py(px(2.))
             .rounded_md()
@@ -1114,10 +1126,12 @@ impl PaletteView {
             .child(label)
     }
 
-    fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// `spoken`: VoiceOver is on, so the row's label is worth building.
+    fn render_row(&self, ix: usize, spoken: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = &self.theme;
         let selected = ix == self.selected;
         let model = self.model.read(cx);
+        let tracked = model.state().running().map(|a| a.task_id);
 
         let (badge, badge_fg, badge_bg, title, subtitle, trailing): (
             String,
@@ -1240,7 +1254,24 @@ impl PaletteView {
             }
         };
 
-        let hint = self.row_reason(self.rows[ix]).map(|r| format!("◆ {}", r.label()));
+        let reason = self.row_reason(self.rows[ix]);
+        let browsing = self.input.read(cx).focus_lent();
+        let label = spoken.then(|| {
+            let running = matches!(self.rows[ix], Row::Task(i)
+                if tracked == Some(self.catalog.tasks[i as usize].id));
+            let mut label = title.clone();
+            if !subtitle.is_empty() {
+                label.push_str(&format!(", {subtitle}"));
+            }
+            if let Some(r) = reason {
+                label.push_str(&format!(", suggested: {}", r.label()));
+            }
+            if running {
+                label.push_str(", running");
+            }
+            label
+        });
+        let hint = reason.map(|r| format!("◆ {}", r.label()));
         let subtitle_line = (!subtitle.is_empty() || hint.is_some()).then(|| {
             div()
                 .flex()
@@ -1252,11 +1283,20 @@ impl PaletteView {
                     d.child(div().min_w_0().text_color(theme.muted).ellipsize().child(subtitle))
                 })
                 .when_some(hint, |d, h| {
-                    d.child(div().flex_none().text_color(theme.accent).opacity(0.8).child(h))
+                    d.child(div().flex_none().text_color(theme.accent).child(h))
                 })
         });
         div()
             .id(ix)
+            .role(Role::ListBoxOption)
+            // The keyboard stays in the search field. While typing, the
+            // selection is read out (its value is); the arrow keys take
+            // VoiceOver to it.
+            .when_some(label, |d, label| {
+                if selected && !browsing { d.aria_value(label).live() } else { d.aria_label(label) }
+            })
+            .when(selected && browsing, |d| d.aria_active_descendant())
+            .aria_selected(selected)
             .h(px(ROW_HEIGHT))
             .px_2()
             .child(
@@ -1382,27 +1422,31 @@ impl Render for PaletteView {
         let theme = self.theme;
         let model = self.model.read(cx);
         let backdate = self.backdate.filter(|b| b.applies(model.state()));
-        let status: Option<AnyElement> = match model.state() {
+        let status: Option<(String, AnyElement)> = match model.state() {
             _ if backdate.is_some() => backdate.map(|b| {
                 let verb = if b.from.is_some() { "Switches" } else { "Starts" };
                 let text = format!("{verb} from {}", model.settings.time(b.since));
-                pill(text, theme.tracking, theme.tracking_bg).into_any_element()
+                (text.clone(), pill(text, theme.tracking, theme.tracking_bg).into_any_element())
             }),
             TimerState::Running(active) => {
                 let name = model.task(active.task_id).map_or("Tracking", |t| t.name.as_str());
                 let elapsed = format::hm(quarter_core::now_ms() - active.started_at);
-                Some(
+                Some((
+                    format!("Tracking {name}, {elapsed}"),
                     pill(format!("● {name} · {elapsed}"), theme.tracking, theme.tracking_bg)
                         .into_any_element(),
-                )
+                ))
             }
             TimerState::Suspended { .. } => {
-                Some(pill("Paused".into(), theme.muted, theme.kbd_bg).into_any_element())
+                let pill = pill("Paused".into(), theme.muted, theme.kbd_bg);
+                Some(("Timer paused".into(), pill.into_any_element()))
             }
             TimerState::Idle => None,
         };
         let crumb: Option<AnyElement> = self.scope.and_then(|p| self.catalog.project(p)).map(|p| {
             div()
+                .id("project")
+                .says(format!("In project {}", p.name))
                 .flex_none()
                 .max_w(px(200.))
                 .flex()
@@ -1487,25 +1531,30 @@ impl Render for PaletteView {
         let list: AnyElement = if let Some(req) = &self.describing {
             describe_panel(req, &theme)
         } else if let Some(form) = self.local_form {
+            let text = match form {
+                LocalForm::NewProject => "Create a local project",
+                LocalForm::Rename(_) => "Rename local item",
+                LocalForm::Archive(_) => {
+                    "Archive this item? Its time logs will stay in Review Time."
+                }
+                LocalForm::ClearActivity => {
+                    "Delete all recorded activity? Time entries stay. This can't be undone."
+                }
+            };
             div()
+                .id("form")
+                .announces(text)
                 .flex_1()
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_color(theme.muted)
-                .child(match form {
-                    LocalForm::NewProject => "Create a local project",
-                    LocalForm::Rename(_) => "Rename local item",
-                    LocalForm::Archive(_) => {
-                        "Archive this item? Its time logs will stay in Review Time."
-                    }
-                    LocalForm::ClearActivity => {
-                        "Delete all recorded activity? Time entries stay. This can't be undone."
-                    }
-                })
+                .child(text)
                 .into_any_element()
         } else if let Some(message) = empty {
             div()
+                .id("empty")
+                .announces(message.clone())
                 .flex_1()
                 .flex()
                 .items_center()
@@ -1516,20 +1565,35 @@ impl Render for PaletteView {
                 .child(message)
                 .into_any_element()
         } else {
-            uniform_list(
+            let rows = uniform_list(
                 "rows",
                 self.rows.len(),
-                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                    range.map(|ix| this.render_row(ix, cx)).collect::<Vec<_>>()
+                cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                    let spoken = window.is_a11y_active();
+                    range.map(|ix| this.render_row(ix, spoken, cx)).collect::<Vec<_>>()
                 }),
             )
             .track_scroll(&self.scroll)
             .flex_1()
-            .py_1()
-            .into_any_element()
+            .py_1();
+            div()
+                .id("results")
+                .role(Role::ListBox)
+                .aria_label("Results")
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(rows)
+                .into_any_element()
         };
 
+        let browsing = self.input.read(cx).focus_lent();
         div()
+            .id("picker")
+            .passes_focus()
+            // See `TextInput::lend_focus`.
+            .when(browsing, |d| d.track_focus(&self.input.focus_handle(cx)))
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_prev))
@@ -1580,7 +1644,9 @@ impl Render for PaletteView {
                             .overflow_hidden()
                             .child(self.input.clone()),
                     )
-                    .children(status)
+                    .children(status.map(|(spoken, pill)| {
+                        div().id("timer").says(spoken).flex_none().child(pill)
+                    }))
                     .when(
                         self.describing.is_none()
                             && self.local_form.is_none()
@@ -1635,7 +1701,22 @@ impl Render for PaletteView {
                     .bg(glass(theme.surface))
                     .text_size(px(12.))
                     .text_color(theme.muted)
-                    .child(div().min_w_0().ellipsize().child(footer_status))
+                    .child(
+                        div()
+                            .id("status")
+                            // Counts change with every letter; only notices are
+                            // read out by themselves.
+                            .map(|d| {
+                                if self.local_notice.is_some() || self.context_notice.is_some() {
+                                    d.announces(footer_status.clone())
+                                } else {
+                                    d.says(footer_status.clone())
+                                }
+                            })
+                            .min_w_0()
+                            .ellipsize()
+                            .child(footer_status),
+                    )
                     .child(
                         div()
                             .flex_none()
@@ -1655,6 +1736,8 @@ fn describe_panel(req: &DescribeRequest, theme: &Theme) -> AnyElement {
         format!("{} · {}", req.project, format::human(req.actual_ms))
     };
     div()
+        .id("finished")
+        .announces(format!("Just finished {}, {detail}", req.task_name))
         .flex_1()
         .px_4()
         .py_4()
@@ -1686,13 +1769,13 @@ fn join(project: &str, client: &str) -> String {
     }
 }
 
-/// The palette's fills on macOS, where the window blurs what is behind it
+/// The palette's fills on macOS and in the web demo, where the window blurs what is behind it
 /// (Spotlight's look): translucent, so the blur shows through. gpui strips
-/// the vibrancy material's own tint, so this alpha is the whole tint and has
-/// to stay high enough to keep text legible over busy wallpapers. Elsewhere
+/// the vibrancy material's own tint, so this alpha is the whole tint; with
+/// [`Theme::for_glass`] it keeps text legible over any wallpaper. Elsewhere
 /// the window is opaque, so the fills are too.
 fn glass(fill: gpui::Hsla) -> gpui::Hsla {
-    if cfg!(target_os = "macos") { fill.opacity(0.72) } else { fill }
+    if cfg!(any(target_os = "macos", target_family = "wasm")) { fill.opacity(GLASS) } else { fill }
 }
 
 fn input_colors(theme: &Theme) -> InputColors {

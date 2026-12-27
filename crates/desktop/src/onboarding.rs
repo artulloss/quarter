@@ -5,21 +5,27 @@
 //! The settings and their rows are those of Settings (`settings_form.rs`).
 //! Next saves the fields of its own step, Skip puts them back as they were
 //! saved. Closing the window midway keeps what was saved and leaves
-//! [`COMPLETED`] unset.
+//! [`COMPLETED`] unset. On the last step, opening the picker finishes setup.
 //!
 //! Keyboard: as in Settings (its key context is on the root too), where ↵ and
 //! ⌘S are Next; ⌘[ goes back.
 
+use std::time::Duration;
+
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Subscription, Window,
-    actions, div, prelude::*, px,
+    AnyElement, App, Context, ElementId, Entity, FocusHandle, Focusable, FontWeight, Hsla,
+    Modifiers, ModifiersChangedEvent, Subscription, Window, actions, div, prelude::*, px,
 };
-use gpui_kit::base::Disableable as _;
+use gpui_kit::base::{
+    Disableable as _, Easing, Interpolate as _, Presence, Stagger, StaggerOrigin, Transition,
+    transition,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use quarter_core::Provider as _;
 
-use crate::keymap::{self, Keymap};
+use crate::keymap::{self, Keycap, Keymap};
 use crate::model::AppModel;
+use crate::motion;
 use crate::settings::{self, AiKind, ProviderKind, Settings};
 use crate::settings_form::{
     Field, SettingsForm, ai_fields, context_choice_fields, provider_fields, rounding_fields,
@@ -37,6 +43,31 @@ pub(crate) const CONTEXT: &str = "Onboarding";
 
 /// Setting that is `"1"` once setup was finished or skipped.
 pub(crate) const COMPLETED: &str = "onboarding_completed";
+
+/// How long the pressed shortcut stays lit before setup closes.
+const LIT: Duration = Duration::from_millis(400);
+
+/// How long a step takes to arrive, in milliseconds.
+const ARRIVE: u64 = 280;
+
+/// How far a step slides, in pixels: less than the padding around it.
+const ARRIVE_FROM: f32 = 16.;
+
+/// How long a key takes to go dark once released, and to light once the
+/// shortcut has worked, in milliseconds.
+const KEY_FADE: u64 = 300;
+const KEY_LIGHT: u64 = 120;
+
+/// Once the shortcut has worked its keys hop one after another, held or not:
+/// how long each takes, in milliseconds, and how high it goes, in pixels.
+const KEY_HOP: u64 = 260;
+const KEY_HEIGHT: f32 = 10.;
+const KEY_STAGGER: Stagger = Stagger::new(Duration::from_millis(50), StaggerOrigin::First);
+
+/// How long `count` keys take to hop. The picker opens over them, so it waits.
+fn hopping(count: usize) -> Duration {
+    KEY_STAGGER.delay(count.saturating_sub(1), count) + Duration::from_millis(KEY_HOP)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -75,7 +106,11 @@ impl Step {
     fn fields(self, d: &Settings) -> Vec<Field> {
         match self {
             Step::Provider => provider_fields(d),
-            Step::Time => rounding_fields(d),
+            Step::Time => {
+                let mut f = vec![Field::Clock];
+                f.extend(rounding_fields(d));
+                f
+            }
             Step::Ai => ai_fields(d),
             Step::Context => context_choice_fields(d),
             Step::Welcome | Step::Done => Vec::new(),
@@ -93,6 +128,7 @@ impl Step {
                 }
             }
             Step::Time => {
+                to.twelve_hour = from.twelve_hour;
                 to.rounding = from.rounding;
                 to.consolidate_short = from.consolidate_short;
                 to.align_minutes = from.align_minutes;
@@ -125,6 +161,10 @@ impl Step {
 /// another step abandons the check: its late answer is ignored.
 struct Flow {
     step: Step,
+    /// How many times the step has changed, and whether it last went forward:
+    /// each arrival is a new animation, coming from the side it leads to.
+    turns: usize,
+    forward: bool,
     /// The id of the latest check, and whether it is still wanted.
     check: u64,
     checking: bool,
@@ -132,11 +172,16 @@ struct Flow {
 
 impl Flow {
     fn new() -> Self {
-        Self { step: Step::Welcome, check: 0, checking: false }
+        Self { step: Step::Welcome, turns: 0, forward: true, check: 0, checking: false }
     }
 
     fn go(&mut self, index: usize) {
-        self.step = Step::ALL[index.min(Step::ALL.len() - 1)];
+        let step = Step::ALL[index.min(Step::ALL.len() - 1)];
+        if step != self.step {
+            self.turns += 1;
+            self.forward = step.index() > self.step.index();
+            self.step = step;
+        }
         self.checking = false;
     }
 
@@ -168,6 +213,29 @@ impl Flow {
     }
 }
 
+/// Fades and slides `area`, the content of the current step, into place. The
+/// step the window opens on is simply there.
+///
+/// The whole area moves, by a relative offset, so nothing in it or around it is
+/// laid out anew. Its padding is wider than the slide, so nothing is cut off.
+fn arrive<E: Styled>(area: E, flow: &Flow, window: &mut Window, cx: &mut App) -> E {
+    if flow.turns == 0 {
+        return area;
+    }
+    let shown = Presence::new(ElementId::from(("arrive", flow.turns)), true)
+        .transition(motion::transition(ARRIVE))
+        .sample(window, cx)
+        .progress;
+    let from = if flow.forward { ARRIVE_FROM } else { -ARRIVE_FROM };
+    area.relative().left(px(from * (1. - shown))).opacity(shown)
+}
+
+/// A progress dot's colour, `lit` of the way from `idle` to `accent`. The idle
+/// one is a grey, whose own hue would lead through unrelated colours.
+fn dot_color(idle: Hsla, accent: Hsla, lit: f32) -> Hsla {
+    if lit <= 0. { idle } else { Hsla { h: accent.h, ..idle }.interpolate(&accent, lit) }
+}
+
 /// Whether setup opens by itself at launch.
 pub(crate) fn should_open(completed: Option<&str>, scripted: bool) -> bool {
     !scripted && completed != Some("1")
@@ -181,8 +249,7 @@ fn offers_skip_setup(step: Step, used_before: bool, completed: bool) -> bool {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Shortcut {
-    /// Its glyphs.
-    Ready(String),
+    Ready(Vec<Keycap>),
     Unset,
     /// Why macOS refused it.
     Refused(String),
@@ -192,8 +259,118 @@ fn shortcut(hotkey: &str, error: Option<&str>) -> Shortcut {
     match (hotkey, error) {
         ("", _) => Shortcut::Unset,
         (_, Some(e)) => Shortcut::Refused(e.to_string()),
-        (key, None) => Shortcut::Ready(keymap::glyphs(key)),
+        (key, None) => Shortcut::Ready(setup_keycaps(key)),
     }
+}
+
+/// The shortcut's keys with ⌘ first, the way people say it ("Command Shift
+/// Space"). Labels elsewhere keep Apple's order, which puts ⌘ last.
+fn setup_keycaps(key: &str) -> Vec<Keycap> {
+    let mut caps = keymap::keycaps(key);
+    caps.sort_by_key(|cap| cap.modifier != Modifiers::command());
+    caps
+}
+
+/// The picker being opened from the last step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Try {
+    Shortcut,
+    MenuBar,
+}
+
+/// Whether a keycap is lit. macOS keeps the shortcut's last key from every
+/// window, so that one lights only once the whole shortcut has fired.
+fn lit(cap: &Keycap, held: Modifiers, trying: Option<Try>) -> bool {
+    trying == Some(Try::Shortcut)
+        || (cap.modifier != Modifiers::none() && cap.modifier.is_subset_of(&held))
+}
+
+/// The shortcut's keys.
+fn keycaps(caps: Vec<Keycap>, held: Modifiers, trying: Option<Try>, theme: Theme) -> Vec<Key> {
+    let count = caps.len();
+    let worked = trying == Some(Try::Shortcut);
+    let key = |(index, cap): (usize, Keycap)| {
+        let on = lit(&cap, held, trying);
+        let turn = KEY_STAGGER.delay(index, count);
+        let motion = if lit(&cap, held, None) {
+            // Pressing a key must show at once.
+            motion::transition(0)
+        } else if on {
+            motion::transition(KEY_LIGHT).delay(turn)
+        } else {
+            motion::transition(KEY_FADE)
+        };
+        let hop = if worked {
+            Transition::new(Duration::from_millis(KEY_HOP)).easing(Easing::Linear).delay(turn)
+        } else {
+            motion::transition(0)
+        };
+        Key { index, label: cap.label, on, motion, worked, hop, theme }
+    };
+    caps.into_iter().enumerate().map(key).collect()
+}
+
+/// One key of the shortcut, on its way to being lit or not.
+#[derive(IntoElement)]
+struct Key {
+    index: usize,
+    label: String,
+    on: bool,
+    motion: Transition,
+    worked: bool,
+    hop: Transition,
+    theme: Theme,
+}
+
+impl Key {
+    /// How far the key is lit, from 0 to 1.
+    fn lit(&self, window: &mut Window, cx: &mut App) -> f32 {
+        let target = if self.on { 1. } else { 0. };
+        transition(ElementId::from(("key", self.index)), target, self.motion.clone(), window, cx)
+    }
+
+    /// How far the key is off the ground, in pixels: up and down once.
+    fn height(&self, window: &mut Window, cx: &mut App) -> f32 {
+        let target = if self.worked { 1. } else { 0. };
+        let id = ElementId::from(("key-hop", self.index));
+        let along = transition(id, target, self.hop.clone(), window, cx);
+        // Exactly 0 at the end, which the sine is not.
+        if along >= 1. { 0. } else { KEY_HEIGHT * (along * std::f32::consts::PI).sin() }
+    }
+}
+
+impl RenderOnce for Key {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (fill, border, text) = key_colors(&self.theme, self.lit(window, cx));
+        let height = self.height(window, cx);
+        div()
+            .relative()
+            .top(px(-height))
+            .min_w(px(44.))
+            .px_3()
+            .py_2()
+            .flex()
+            .justify_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(border)
+            .bg(fill)
+            .text_color(text)
+            .text_size(px(20.))
+            .font_weight(FontWeight::MEDIUM)
+            .child(self.label)
+    }
+}
+
+/// The fill, border and text of a key that is `lit` of the way from 0 to 1.
+fn key_colors(theme: &Theme, lit: f32) -> (Hsla, Hsla, Hsla) {
+    let fill = theme.surface.blend(theme.accent_fill.opacity(lit));
+    // It is drawn over the fill, so a lit key's edge is all fill.
+    let border = theme.border.opacity(1. - lit);
+    // Fading dark text to white would lead through the fill's own brightness,
+    // where it cannot be read. It changes over where both are legible.
+    let text = if lit > 0.8 { gpui::white() } else { theme.text };
+    (fill, border, text)
 }
 
 pub struct OnboardingView {
@@ -203,6 +380,9 @@ pub struct OnboardingView {
     /// As of when the window opened: saving a step must not change them.
     used_before: bool,
     completed: bool,
+    /// The modifiers held down while this window has the keyboard.
+    held: Modifiers,
+    trying: Option<Try>,
     /// Tracked by the root element, so keys work on steps without fields.
     root_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -220,6 +400,11 @@ impl OnboardingView {
         let subscriptions = vec![
             // The form observes the model, so this covers both.
             cx.observe(&form, |_, _, cx| cx.notify()),
+            // Keys released in another window are never reported here.
+            cx.observe_window_activation(window, |this, _, cx| {
+                this.held = Modifiers::none();
+                cx.notify();
+            }),
             cx.on_release(move |_, cx| {
                 release_model.update(cx, |model, cx| model.onboarding_closed(cx));
             }),
@@ -230,6 +415,8 @@ impl OnboardingView {
             flow: Flow::new(),
             used_before,
             completed,
+            held: Modifiers::none(),
+            trying: None,
             root_focus,
             _subscriptions: subscriptions,
         }
@@ -261,6 +448,7 @@ impl OnboardingView {
     /// Moves with `go` and starts afresh on the step it leads to.
     fn turn(&mut self, go: fn(&mut Flow), window: &mut Window, cx: &mut Context<Self>) {
         go(&mut self.flow);
+        self.trying = None;
         self.form.update(cx, |f, _| {
             f.message = None;
             f.menu_open = false;
@@ -411,6 +599,63 @@ impl OnboardingView {
         }
     }
 
+    fn modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.held = event.modifiers;
+        cx.notify();
+    }
+
+    /// The picker is about to open. Returns how long it is to wait, so that the
+    /// keys are not covered while they hop.
+    pub(crate) fn trying(&mut self, by_shortcut: bool, cx: &mut Context<Self>) -> Duration {
+        if self.flow.step != Step::Done {
+            return Duration::ZERO;
+        }
+        let again = self.trying == Some(Try::Shortcut);
+        self.trying = Some(if by_shortcut { Try::Shortcut } else { Try::MenuBar });
+        cx.notify();
+        if !by_shortcut || again || cx.reduce_motion() {
+            return Duration::ZERO;
+        }
+        let km = cx.global::<Keymap>();
+        match shortcut(&km.hotkey, km.hotkey_error.as_deref()) {
+            Shortcut::Ready(keys) => hopping(keys.len()),
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// The picker opened, or failed to: once it has, setup is finished, and
+    /// its window closes after the lit keys were seen.
+    pub(crate) fn tried(&mut self, opened: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.trying.is_none() || self.flow.step != Step::Done {
+            return;
+        }
+        cx.notify();
+        if !opened {
+            self.trying = None;
+            return;
+        }
+        if let Err(e) = self.model.update(cx, |m, cx| m.finish_onboarding(cx)) {
+            self.trying = None;
+            self.fail(e, cx);
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(LIT).await;
+            let _ = this.update_in(cx, |this, window, _| {
+                // Unless they went back meanwhile.
+                if this.trying.is_some() {
+                    window.remove_window();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn close(&mut self, _: &Close, window: &mut Window, _: &mut Context<Self>) {
         window.remove_window();
     }
@@ -496,7 +741,11 @@ impl OnboardingView {
                 &theme,
             )],
             Step::Provider => form.provider_rows(window, cx),
-            Step::Time => form.rounding_rows(window, cx),
+            Step::Time => {
+                let mut rows = vec![form.clock_row(cx)];
+                rows.extend(form.rounding_rows(window, cx));
+                rows
+            }
             Step::Ai => {
                 let mut rows = vec![text(
                     "Fix your day in plain English, turn emails into tasks and tidy up comments. \
@@ -528,8 +777,8 @@ impl OnboardingView {
                 vec![match shortcut(&km.hotkey, km.hotkey_error.as_deref()) {
                     Shortcut::Ready(keys) => centered(
                         self.flow.step.title(),
-                        Some(keys),
-                        "Press it in any app to open Quarter. Try it now.".into(),
+                        Some(self.keycaps(keys, &theme)),
+                        "Press it in any app to open Quarter. Try it now to finish setup.".into(),
                         &theme,
                     ),
                     Shortcut::Unset => centered(
@@ -549,16 +798,25 @@ impl OnboardingView {
         }
     }
 
-    fn dots(&self, theme: &Theme) -> AnyElement {
+    fn keycaps(&self, caps: Vec<Keycap>, theme: &Theme) -> AnyElement {
+        let keys = keycaps(caps, self.held, self.trying, *theme);
+        div().flex().gap_2().children(keys).into_any_element()
+    }
+
+    fn dots(&self, theme: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+        let idle = theme.text.opacity(0.2);
         div()
             .flex()
             .gap(px(6.))
             .children(Step::ALL.into_iter().map(|step| {
-                div().size(px(6.)).rounded_full().bg(if step == self.flow.step {
-                    theme.accent
-                } else {
-                    theme.faint
-                })
+                let lit = transition(
+                    ElementId::from(("dot", step.index())),
+                    if step == self.flow.step { 1. } else { 0. },
+                    motion::transition(ARRIVE),
+                    window,
+                    cx,
+                );
+                div().size(px(6.)).rounded_full().bg(dot_color(idle, theme.accent, lit))
             }))
             .into_any_element()
     }
@@ -635,7 +893,12 @@ impl OnboardingView {
 }
 
 /// The body of the steps without settings: a heading, keys and a line.
-fn centered(title: &'static str, keys: Option<String>, text: String, theme: &Theme) -> AnyElement {
+fn centered(
+    title: &'static str,
+    keys: Option<AnyElement>,
+    text: String,
+    theme: &Theme,
+) -> AnyElement {
     div()
         .flex_1()
         .flex()
@@ -644,20 +907,7 @@ fn centered(title: &'static str, keys: Option<String>, text: String, theme: &The
         .justify_center()
         .gap_4()
         .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(title))
-        .when_some(keys, |d, keys| {
-            d.child(
-                div()
-                    .px_4()
-                    .py_2()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.surface)
-                    .text_size(px(20.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(keys),
-            )
-        })
+        .children(keys)
         .child(div().max_w(px(440.)).text_center().text_color(theme.muted).child(text))
         .into_any_element()
 }
@@ -674,6 +924,7 @@ impl Render for OnboardingView {
         let form = self.form.read(cx);
         let (theme, menu_open) = (form.theme, form.menu_open);
         let notice_focus = form.notice_focus.clone();
+        let reveal = form.reveal.clone();
         if welcome && !notice_focus.is_focused(window) {
             notice_focus.focus(window, cx);
         } else if !welcome
@@ -687,10 +938,21 @@ impl Render for OnboardingView {
         }
         let step = self.flow.step;
         let plain = matches!(step, Step::Welcome | Step::Done);
+        let content = div()
+            .id(("step", step.index()))
+            .flex_1()
+            .min_h_0()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .children(self.rows(window, cx));
+        let content = arrive(content, &self.flow, window, cx);
 
         div()
             .key_context("Settings Onboarding")
             .track_focus(&self.root_focus)
+            .on_modifiers_changed(cx.listener(Self::modifiers_changed))
             .on_action(cx.listener(Self::next))
             .on_action(cx.listener(Self::back))
             .on_action(cx.listener(Self::close))
@@ -727,30 +989,163 @@ impl Render for OnboardingView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .when(!plain, |d| d.child(step.title())),
                     )
-                    .child(self.dots(&theme)),
+                    .child(self.dots(&theme, window, cx)),
             )
-            .child(
-                div()
-                    // By step, so each starts scrolled to the top.
-                    .id(("step", step.index()))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .children(self.rows(window, cx)),
-            )
+            .child(reveal.area(content, step.index(), window))
             .child(self.footer(cx))
-            .when(welcome, |d| d.child(self.form.read(cx).plan_notice(cx)))
+            .child(self.form.read(cx).plan_notice(welcome))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reveal::Reveal;
     use crate::settings::{AiKind, ProviderKind, Settings};
+    use gpui::{TestAppContext, VisualTestContext};
+
+    /// A step's scrolling area between a header and a footer, with a focused
+    /// control far down in it.
+    struct Host {
+        flow: Flow,
+        reveal: Reveal,
+        focus: FocusHandle,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let step = self.flow.step.index();
+            let area = div()
+                .id(("step", step))
+                .debug_selector(|| "area".into())
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(div().h(px(2000.)).flex_none())
+                .child(
+                    div()
+                        .debug_selector(|| "control".into())
+                        .h(px(40.))
+                        .flex_none()
+                        .track_focus(&self.focus)
+                        .child(self.reveal.marker(&self.focus, 0)),
+                );
+            let area = arrive(area, &self.flow, window, cx);
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(self.reveal.area(area, step, window))
+                .child(div().debug_selector(|| "footer".into()).h(px(44.)).flex_none())
+        }
+    }
+
+    fn open(cx: &mut TestAppContext) -> (Entity<Host>, &mut VisualTestContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            Host { flow: Flow::new(), reveal: Reveal::default(), focus }
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn turn(view: &Entity<Host>, go: fn(&mut Flow), cx: &mut VisualTestContext) {
+        view.update(cx, |v, cx| {
+            go(&mut v.flow);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    /// Draws the frame `ms` later; false when none was asked for.
+    fn frame(ms: u64, cx: &mut VisualTestContext) -> bool {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        let asked = cx.update(|window, cx| window.simulate_next_frame(cx)) > 0;
+        cx.run_until_parked();
+        asked
+    }
+
+    fn left(cx: &mut VisualTestContext) -> f32 {
+        cx.debug_bounds("area").unwrap().left().into()
+    }
+
+    #[gpui::test]
+    fn a_step_arrives_from_the_side_it_leads_to(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        assert_eq!(left(cx), 0.);
+        assert!(!frame(16, cx), "the first screen does not move");
+        let footer = cx.debug_bounds("footer");
+
+        turn(&view, Flow::back, cx);
+        assert_eq!(left(cx), 0., "there is nothing before Welcome");
+
+        turn(&view, Flow::next, cx);
+        assert_eq!(left(cx), ARRIVE_FROM);
+        assert!(frame(50, cx));
+        assert!(left(cx) > 0. && left(cx) < ARRIVE_FROM, "{}", left(cx));
+        assert_eq!(cx.debug_bounds("footer"), footer);
+        frame(ARRIVE - 50, cx);
+        assert_eq!(left(cx), 0.);
+        frame(16, cx);
+        assert!(!frame(16, cx), "it comes to rest");
+
+        turn(&view, Flow::back, cx);
+        assert_eq!(left(cx), -ARRIVE_FROM);
+        frame(ARRIVE, cx);
+        assert_eq!(left(cx), 0.);
+    }
+
+    #[gpui::test]
+    fn turning_back_midway_starts_from_the_other_side(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        turn(&view, Flow::next, cx);
+        frame(50, cx);
+        turn(&view, Flow::next, cx);
+        assert_eq!(left(cx), ARRIVE_FROM);
+        frame(50, cx);
+        turn(&view, Flow::back, cx);
+        assert_eq!(left(cx), -ARRIVE_FROM);
+        // Two turns in one frame end on the same step.
+        view.update(cx, |v, _| v.flow.next());
+        turn(&view, Flow::back, cx);
+        assert_eq!(left(cx), -ARRIVE_FROM);
+        frame(ARRIVE, cx);
+        assert_eq!(left(cx), 0.);
+    }
+
+    #[gpui::test]
+    fn the_focused_control_is_in_view_as_its_step_arrives(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        turn(&view, Flow::next, cx);
+        let area = cx.debug_bounds("area").unwrap();
+        let control = cx.debug_bounds("control").unwrap();
+        assert!(control.top() >= area.top() && control.bottom() <= area.bottom());
+        assert_eq!(control.left(), area.left(), "it only scrolls down");
+        assert!(view.update_in(cx, |v, window, _| v.focus.is_focused(window)));
+        frame(ARRIVE, cx);
+        assert_eq!(cx.debug_bounds("control").unwrap().top(), control.top());
+    }
+
+    #[gpui::test]
+    fn reduced_motion_shows_a_step_at_once(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        turn(&view, Flow::next, cx);
+        assert_eq!(left(cx), 0.);
+    }
+
+    #[test]
+    fn a_dot_turns_blue_without_other_colours() {
+        for appearance in [gpui::WindowAppearance::Light, gpui::WindowAppearance::Dark] {
+            let theme = Theme::for_appearance(appearance);
+            let idle = theme.text.opacity(0.2);
+            assert_eq!(dot_color(idle, theme.accent, 0.), idle);
+            assert_eq!(dot_color(idle, theme.accent, 0.5).h, theme.accent.h);
+            assert_eq!(dot_color(idle, theme.accent, 1.), theme.accent);
+        }
+    }
 
     #[test]
     fn steps_stop_at_both_ends() {
@@ -805,9 +1200,167 @@ mod tests {
 
     #[test]
     fn completion_never_shows_a_dead_shortcut() {
-        assert_eq!(shortcut("cmd-shift-space", None), Shortcut::Ready("⇧⌘Space".into()));
+        assert_eq!(
+            shortcut("cmd-shift-space", None),
+            Shortcut::Ready(setup_keycaps("cmd-shift-space"))
+        );
         assert_eq!(shortcut("", None), Shortcut::Unset);
         assert_eq!(shortcut("cmd-k", Some("taken")), Shortcut::Refused("taken".into()));
+    }
+
+    #[test]
+    fn each_key_lights_as_it_goes_down() {
+        let caps = setup_keycaps("cmd-shift-space");
+        let labels: Vec<_> = caps.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, ["⌘", "⇧", "Space"]);
+        let on = |held, trying| caps.iter().map(|c| lit(c, held, trying)).collect::<Vec<_>>();
+        assert_eq!(on(Modifiers::none(), None), [false, false, false]);
+        assert_eq!(on(Modifiers::command(), None), [true, false, false]);
+        assert_eq!(on(Modifiers::command_shift(), None), [true, true, false]);
+        assert_eq!(on(Modifiers::none(), Some(Try::Shortcut)), [true, true, true]);
+        // Opened from the menu bar: no key was pressed.
+        assert_eq!(on(Modifiers::none(), Some(Try::MenuBar)), [false, false, false]);
+    }
+
+    /// The shortcut's keys, and how far each was lit in the last frame.
+    #[derive(Default)]
+    struct Keys {
+        held: Modifiers,
+        trying: Option<Try>,
+        lit: Vec<f32>,
+        heights: Vec<f32>,
+    }
+
+    impl Render for Keys {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let caps = setup_keycaps("cmd-shift-space");
+            let theme = Theme::for_appearance(gpui::WindowAppearance::Light);
+            let keys = keycaps(caps, self.held, self.trying, theme);
+            self.lit = keys.iter().map(|k| k.lit(window, cx)).collect();
+            self.heights = keys.iter().map(|k| k.height(window, cx)).collect();
+            div().children(keys)
+        }
+    }
+
+    /// Draws the keys after `change`, without time passing.
+    fn press(view: &Entity<Keys>, change: fn(&mut Keys), cx: &mut VisualTestContext) -> Vec<f32> {
+        view.update(cx, |v, cx| {
+            change(v);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.update(cx, |v, _| v.lit.clone())
+    }
+
+    fn keys_after(ms: u64, view: &Entity<Keys>, cx: &mut VisualTestContext) -> Vec<f32> {
+        frame(ms, cx);
+        view.update(cx, |v, _| v.lit.clone())
+    }
+
+    fn between(lit: f32) -> bool {
+        lit > 0. && lit < 1.
+    }
+
+    #[gpui::test]
+    fn a_key_lights_at_once_and_fades_when_released(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| Keys::default());
+        cx.run_until_parked();
+        assert_eq!(view.update(cx, |v, _| v.lit.clone()), [0., 0., 0.]);
+        assert!(!frame(16, cx), "nothing moves at first");
+
+        assert_eq!(press(&view, |v| v.held = Modifiers::command(), cx), [1., 0., 0.]);
+        assert!(!frame(500, cx), "a held key rests");
+        assert_eq!(press(&view, |v| v.held = Modifiers::none(), cx), [1., 0., 0.]);
+        let fading = keys_after(30, &view, cx)[0];
+        assert!(between(fading), "{fading}");
+
+        // Pressed again midway, then released: a whole fade.
+        assert_eq!(press(&view, |v| v.held = Modifiers::command(), cx), [1., 0., 0.]);
+        assert_eq!(press(&view, |v| v.held = Modifiers::none(), cx), [1., 0., 0.]);
+        assert_eq!(keys_after(30, &view, cx)[0], fading);
+        assert_eq!(keys_after(KEY_FADE - 30, &view, cx), [0., 0., 0.]);
+        frame(16, cx);
+        assert!(!frame(16, cx), "it comes to rest");
+    }
+
+    #[gpui::test]
+    fn the_last_key_lights_when_the_shortcut_fires(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| Keys::default());
+        press(&view, |v| v.held = Modifiers::command_shift(), cx);
+        // The picker takes the keyboard before the next frame.
+        let fire = |v: &mut Keys| {
+            v.held = Modifiers::none();
+            v.trying = Some(Try::Shortcut);
+        };
+        assert_eq!(press(&view, fire, cx), [1., 1., 0.]);
+        // The last one lights as its turn to hop comes.
+        assert_eq!(keys_after(100, &view, cx), [1., 1., 0.]);
+        assert!(between(keys_after(30, &view, cx)[2]));
+        assert_eq!(keys_after(90, &view, cx), [1., 1., 1.]);
+    }
+
+    #[gpui::test]
+    fn keys_light_in_turn_when_none_was_seen_held(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| Keys::default());
+        cx.run_until_parked();
+        let fire = |v: &mut Keys| v.trying = Some(Try::Shortcut);
+        assert_eq!(press(&view, fire, cx), [0., 0., 0.]);
+        let lit = keys_after(70, &view, cx);
+        assert!(lit[0] > lit[1] && between(lit[1]) && lit[2] == 0., "{lit:?}");
+
+        // The picker failed to open: they go back from where they are.
+        assert_eq!(press(&view, |v| v.trying = None, cx), lit);
+        assert_eq!(keys_after(KEY_FADE, &view, cx), [0., 0., 0.]);
+    }
+
+    #[gpui::test]
+    fn every_key_hops_in_turn_even_when_held(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| Keys::default());
+        let heights = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.heights.clone());
+        press(&view, |v| v.held = Modifiers::command_shift(), cx);
+        frame(100, cx);
+        assert_eq!(heights(cx), [0., 0., 0.], "only the whole shortcut makes them hop");
+
+        let fire = |v: &mut Keys| {
+            v.held = Modifiers::none();
+            v.trying = Some(Try::Shortcut);
+        };
+        press(&view, fire, cx);
+        frame(80, cx);
+        let up = heights(cx);
+        assert!(up[0] > up[1] && up[1] > 0. && up[2] == 0., "{up:?}");
+        frame(50, cx);
+        assert!(heights(cx)[0] > KEY_HEIGHT * 0.95, "the first is at the top halfway");
+        let left = hopping(3) - Duration::from_millis(130);
+        frame(left.as_millis() as u64, cx);
+        assert_eq!(heights(cx), [0., 0., 0.], "all are down when the picker opens");
+        frame(16, cx);
+        assert!(!frame(16, cx), "they hop once");
+        assert!(hopping(5) < Duration::from_millis(500), "with every modifier too");
+    }
+
+    #[gpui::test]
+    fn reduced_motion_lights_and_darkens_keys_at_once(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| Keys::default());
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        assert_eq!(press(&view, |v| v.trying = Some(Try::Shortcut), cx), [1., 1., 1.]);
+        assert_eq!(view.update(cx, |v, _| v.heights.clone()), [0., 0., 0.]);
+        assert_eq!(press(&view, |v| v.trying = None, cx), [0., 0., 0.]);
+    }
+
+    #[test]
+    fn a_key_is_legible_while_it_fades() {
+        for appearance in [gpui::WindowAppearance::Light, gpui::WindowAppearance::Dark] {
+            let theme = Theme::for_appearance(appearance);
+            assert_eq!(key_colors(&theme, 0.), (theme.surface, theme.border, theme.text));
+            let (fill, border, text) = key_colors(&theme, 1.);
+            assert_eq!((fill, border.a, text), (theme.accent_fill, 0., gpui::white()));
+            for step in 0..=100 {
+                let (fill, _, text) = key_colors(&theme, step as f32 / 100.);
+                let ratio = crate::theme::contrast(text, fill);
+                assert!(ratio >= 3.5, "{appearance:?} {step}%: {ratio:.2}:1");
+            }
+        }
     }
 
     /// A site whose check failed is still in its hidden field when another
@@ -827,6 +1380,7 @@ mod tests {
             provider: ProviderKind::Teamwork,
             teamwork_site: "acme".into(),
             align_minutes: 15,
+            twelve_hour: false,
             ai: AiKind::ApiKey,
             context_enabled: true,
             ..Settings::default()
@@ -842,7 +1396,7 @@ mod tests {
             after(Step::Provider),
             Settings { provider: ProviderKind::Teamwork, teamwork_site: "acme".into(), ..d() }
         );
-        assert_eq!(after(Step::Time), Settings { align_minutes: 15, ..d() });
+        assert_eq!(after(Step::Time), Settings { align_minutes: 15, twelve_hour: false, ..d() });
         assert_eq!(after(Step::Ai), Settings { ai: AiKind::ApiKey, ..d() });
         assert_eq!(after(Step::Context), Settings { context_enabled: true, ..d() });
         assert_eq!(after(Step::Done), d());

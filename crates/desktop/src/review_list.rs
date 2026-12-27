@@ -2,7 +2,7 @@
 //! and the run of consecutive same-task drafts that `M` merges.
 
 use quarter_core::{MergeCandidate, MergeRule, Millis};
-use quarter_storage::{SessionRecord, SubmitStatus};
+use quarter_storage::{LOCAL_PROVIDER, SessionRecord, SubmitStatus};
 
 /// Summary shown in a day's header.
 #[derive(Clone, Debug, PartialEq)]
@@ -11,7 +11,7 @@ pub struct DayHeader {
     pub day: Millis,
     pub actual_ms: Millis,
     pub billable_ms: Millis,
-    /// Unsubmitted entries with billable time.
+    /// Unsubmitted entries with billable time. Local ones are never submitted.
     pub drafts: usize,
     /// Entries that belong to a mergeable run (two or more).
     pub mergeable: usize,
@@ -44,7 +44,12 @@ pub fn group_by_day(
             day,
             actual_ms: counted.clone().map(|s| s.actual_ms).sum(),
             billable_ms: counted.filter(|s| s.billable).map(|s| s.billable_ms).sum(),
-            drafts: group.iter().filter(|s| s.status.to_submit() && s.billable_ms > 0).count(),
+            drafts: group
+                .iter()
+                .filter(|s| {
+                    s.provider != LOCAL_PROVIDER && s.status.to_submit() && s.billable_ms > 0
+                })
+                .count(),
             mergeable: runs(group, rule)
                 .into_iter()
                 .filter(|r| r.len() >= 2)
@@ -208,6 +213,15 @@ mod tests {
         assert_eq!(h.actual_ms, 3 * MIN);
         assert_eq!(h.billable_ms, 30 * MIN);
         assert_eq!(h.drafts, 1);
+    }
+
+    #[test]
+    fn local_entries_are_not_to_submit() {
+        let mut local = s(2, 2, D0 + 20 * MIN, Draft);
+        local.provider = LOCAL_PROVIDER.into();
+        let v = newest_first(vec![s(1, 1, D0 + 10 * MIN, Draft), local]);
+        let Item::Header(h) = &group_by_day(&v, day_of, &RULE)[0] else { panic!("no header") };
+        assert_eq!((h.drafts, h.billable_ms), (1, 30 * MIN));
     }
 
     #[test]

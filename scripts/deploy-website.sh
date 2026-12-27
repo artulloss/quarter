@@ -55,6 +55,13 @@ if [[ -n "$(git status --porcelain)" ]]; then
   commit_args+=(--commit-dirty=true)
 fi
 
+if (( ! preview )); then
+  # The page's Download links; releases before the disk image have only a zip.
+  dmg_url="https://github.com/artulloss/quarter/releases/latest/download/Quarter.dmg"
+  curl -fsSIL --retry 5 --retry-all-errors -o /dev/null "$dmg_url" \
+    || die "the latest release has no Quarter.dmg, so the Download links would be broken. Run scripts/release.sh first, or deploy with --preview"
+fi
+
 echo "==> deploying website to Cloudflare Pages ($pages_project, branch $pages_branch)"
 npx --yes wrangler@4 pages deploy website/dist \
   --project-name "$pages_project" --branch "$pages_branch" "${commit_args[@]}"

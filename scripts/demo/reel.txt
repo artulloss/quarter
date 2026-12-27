@@ -1,6 +1,6 @@
 # Quarter's demo reel: the README/website GIF. Run scripts/demo/record.sh.
-# Steps: wait <ms> · pace <ms> · hotkey <keys> · open <window> · key <keys>… · type <text>
-# (see crates/desktop/src/reel.rs). The demo database is seeded fresh each run.
+# Steps: wait <ms> · pace <ms> · hotkey <key> · key <key>… · type <text>
+# (see scripts/demo/script.mjs). Each run starts with fresh sample data.
 
 wait 700
 

@@ -7,15 +7,19 @@
 //! `QUARTER_DATA_DIR` and a `QUARTER_OPEN_*` variable.
 //!
 //! `QUARTER_SNAPSHOT_KEYS` is a space-separated script run against each window
-//! first: a keystroke (`cmd-2`, `tab`, `down`), `click:X,Y` (window points), or
-//! `snap:NAME` (write `<dir>/NAME-<title>.png` now). After every step the
+//! first: a keystroke (`cmd-2`, `tab`, `down`), `click:X,Y` (window points),
+//! `hold:shift-cmd` (the modifiers now held down; `hold:` releases them),
+//! `event:toggle` (what the global shortcut or the menu bar sends, by the names
+//! of `demo::command`), `wait:MS` or `snap:NAME` (write
+//! `<dir>/NAME-<title>.png` now). After every step the
 //! Settings or setup window's state is printed as `[snapshot] <step> -> <state>`.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    App, AsyncApp, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point, px,
+    App, AsyncApp, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseUpEvent,
+    PlatformInput, point, px,
 };
 
 pub fn start(cx: &mut App) {
@@ -27,6 +31,10 @@ pub fn start(cx: &mut App) {
         cx.background_executor().timer(Duration::from_millis(1500)).await;
         let keys = std::env::var("QUARTER_SNAPSHOT_KEYS").unwrap_or_default();
         for step in keys.split_whitespace() {
+            if let Some(ms) = step.strip_prefix("wait:").and_then(|ms| ms.parse().ok()) {
+                cx.background_executor().timer(Duration::from_millis(ms)).await;
+                continue;
+            }
             if let Err(e) = cx.update(|cx| run_step(step, &dir, cx)) {
                 eprintln!("[snapshot] step {step:?} failed: {e:#}");
                 std::process::exit(1);
@@ -77,7 +85,24 @@ fn run_step(step: &str, dir: &std::path::Path, cx: &mut App) -> anyhow::Result<(
         save_named(dir, name, cx)?;
         return Ok(());
     }
-    let input: Vec<PlatformInput> = if let Some(at) = step.strip_prefix("click:") {
+    if let Some(name) = step.strip_prefix("event:") {
+        let event = crate::demo::command(name).ok_or_else(|| anyhow::anyhow!("unknown event"))?;
+        crate::model::model(cx).update(cx, |m, cx| m.handle_event(event, cx));
+        return Ok(());
+    }
+    let input: Vec<PlatformInput> = if let Some(held) = step.strip_prefix("hold:") {
+        let on = |name| held.split('-').any(|m| m == name);
+        vec![PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+            modifiers: Modifiers {
+                control: on("ctrl"),
+                alt: on("alt"),
+                shift: on("shift"),
+                platform: on("cmd"),
+                function: false,
+            },
+            capslock: Default::default(),
+        })]
+    } else if let Some(at) = step.strip_prefix("click:") {
         let (x, y) = at.split_once(',').ok_or_else(|| anyhow::anyhow!("click:X,Y"))?;
         let position = point(px(x.parse()?), px(y.parse()?));
         let modifiers = Modifiers::default();

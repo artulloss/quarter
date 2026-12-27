@@ -316,6 +316,9 @@ overlap other entries.
 starts at the earliest start and lasts their total time). Gaps between them are not \
 added. Only for work fragmented by stopping and restarting the timer: no other entry \
 in between, and at most half the rounding interval between their tracked or rounded times.
+- set_times {entry, start, end}: change when an entry started and ended (\"the \
+meeting was 8:30 to 9:00\"). Always use this to move, extend or shorten an entry, \
+never remove + add; must not overlap other entries.
 - set_note {entry, note}: replace a description (\"\" clears it).
 - set_billable {entry, minutes}: override billable minutes (rounding otherwise \
 applies automatically; do not set it just to round).

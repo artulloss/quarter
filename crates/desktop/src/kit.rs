@@ -51,10 +51,14 @@ impl AssetSource for Icons {
 /// not pay for it. The kit binds keys for all its components; `keymap::apply`
 /// drops those and keeps the ones in [`bind_keys`].
 pub fn ensure_init(cx: &mut App) {
-    if !cx.has_global::<KitTheme>() {
+    if !is_ready(cx) {
         gpui_kit::init(cx);
         crate::keymap::apply(cx);
     }
+}
+
+pub fn is_ready(cx: &App) -> bool {
+    cx.has_global::<KitTheme>()
 }
 
 /// The keys of an open dropdown menu or calendar. `keymap::apply` clears every
@@ -105,13 +109,16 @@ pub fn sync_theme(appearance: WindowAppearance, cx: &mut App) {
         k.muted_foreground = t.muted;
         k.popover = t.surface;
         k.popover_foreground = t.text;
-        // `accent` is the highlighted menu item, not the brand colour.
-        k.accent = t.accent;
-        k.accent_foreground = gpui::white();
+        // `accent` is not the brand colour here: it is the highlighted menu
+        // item, and also the hover of ghost buttons (at half strength in dark
+        // mode). A neutral tint suits both, like the palette's rows.
+        k.accent = t.text.opacity(if dark { 0.14 } else { 0.08 });
+        k.accent_foreground = t.text;
 
-        k.primary = t.accent;
-        k.primary_hover = t.accent.opacity(0.9);
-        k.primary_active = t.accent.opacity(0.8);
+        // Behind white text, and the bare fill of switches and checkboxes.
+        k.primary = t.accent_fill;
+        k.primary_hover = t.accent_fill_hover;
+        k.primary_active = t.accent_fill_active;
         k.primary_foreground = gpui::white();
         k.button_primary = k.primary;
         k.button_primary_hover = k.primary_hover;
@@ -120,7 +127,8 @@ pub fn sync_theme(appearance: WindowAppearance, cx: &mut App) {
 
         k.button = t.bg;
         k.button_hover = over(t.row_hover);
-        k.button_active = over(t.row_selected);
+        // Also a pressed ghost button, so stronger than `accent`.
+        k.button_active = over(t.text.opacity(0.14));
         k.button_foreground = t.text;
         k.secondary = over(t.kbd_bg);
         k.secondary_hover = over(t.row_hover);
@@ -129,6 +137,9 @@ pub fn sync_theme(appearance: WindowAppearance, cx: &mut App) {
 
         k.switch_thumb = gpui::white();
         k.danger = t.danger;
+        // The outline button uses these at 20% and 40%, under `danger` text.
+        k.danger_hover = t.danger.opacity(0.6);
+        k.danger_active = t.danger.opacity(0.35);
         k.tab_foreground = t.muted;
         k.tab_active_foreground = t.text;
         k.tab_bar = t.bg;
@@ -143,4 +154,49 @@ pub fn sync_theme(appearance: WindowAppearance, cx: &mut App) {
             k.mono_font_family = family;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::tests::check_text;
+
+    #[gpui::test]
+    fn control_text_is_legible_in_every_state(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+                sync_theme(appearance, cx);
+                let dark = appearance == WindowAppearance::Dark;
+                // What the kit draws with: its tokens, which follow the colours.
+                let k = cx.global::<KitTheme>();
+                let ghost_hover = k.tokens.accent.color.opacity(if dark { 0.5 } else { 1. });
+                let highlight = k.popover.blend(k.tokens.accent.color);
+                for base in [k.background, k.popover] {
+                    let on = |top: Hsla| base.blend(top);
+                    for (what, fg, bg) in [
+                        ("ghost", k.secondary_foreground, base),
+                        ("ghost hover", k.accent_foreground, on(ghost_hover)),
+                        ("ghost active", k.secondary_foreground, on(k.button_active)),
+                        ("ghost selected", k.secondary_foreground, on(k.secondary_active)),
+                        ("default", k.button_foreground, on(k.button)),
+                        ("default hover", k.button_foreground, on(k.button_hover)),
+                        ("primary", k.button_primary_foreground, on(k.button_primary)),
+                        ("primary hover", k.button_primary_foreground, on(k.button_primary_hover)),
+                        (
+                            "primary active",
+                            k.button_primary_foreground,
+                            on(k.button_primary_active),
+                        ),
+                        ("danger outline", k.danger, on(k.danger.opacity(0.1))),
+                        ("danger outline hover", k.danger, on(k.danger_hover.opacity(0.2))),
+                        ("danger outline active", k.danger, on(k.danger_active.opacity(0.4))),
+                        ("menu highlight", k.accent_foreground, highlight),
+                    ] {
+                        check_text(&format!("{appearance:?} {what}"), fg, bg);
+                    }
+                }
+            }
+        });
+    }
 }

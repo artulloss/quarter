@@ -1190,6 +1190,58 @@ fn with_auto_submit_a_time_edit_goes_out_at_once() {
 }
 
 #[test]
+fn with_auto_submit_moving_a_sent_entry_is_one_update() {
+    use quarter_core::timeedit::{self, Entry, Op, TaskRef};
+    let set_times = |id| vec![Op::SetTimes { entry: id, start: T0 + 30 * MINUTE, end: T0 + HOUR }];
+    let remove_and_add = |id, task| {
+        let (start, end) = (T0 + 30 * MINUTE, T0 + HOUR);
+        let add = Op::Add { start, end, task: TaskRef::Id(task), note: String::new() };
+        vec![Op::Remove { entry: id }, add]
+    };
+    for again in [false, true] {
+        let (mut store, t1, _) = seeded();
+        let r = sent_span(&mut store, t1, 40, 30, "r1");
+        let s = record_of(&store, r);
+        let entries = [Entry {
+            id: r,
+            task_id: t1,
+            started_at: s.started_at,
+            ended_at: s.ended_at,
+            billable_ms: s.billable_ms,
+            edited: false,
+            note: String::new(),
+            locked: false,
+            remote: true,
+        }];
+        let ctx = timeedit::Context {
+            entries: &entries,
+            day_start: T0,
+            running: None,
+            twelve_hour: false,
+            merge: quarter_core::MergeRule {
+                rounding: quarter_core::RoundingPolicy::default(),
+                align_ms: 0,
+                utc_offset_ms: &|_| 0,
+            },
+            resolve: &|_| Some(t1),
+        };
+        let ops = if again { remove_and_add(r, t1) } else { set_times(r) };
+        let plan = timeedit::plan(&ctx, &ops).unwrap();
+        let input = EditInput {
+            release: true,
+            expect_remote: Some(&plan.remote),
+            ..edit_input(&plan.superseded, &plan.created)
+        };
+        store.apply_edit(&input).unwrap().unwrap();
+
+        let sub = store.next_submission("mock", T0).unwrap().unwrap();
+        assert_eq!(sub.action, SubmitAction::Update("r1".into()));
+        assert_eq!((sub.entry.started_at, sub.entry.minutes), (T0 + 30 * MINUTE, 30));
+        assert_eq!(store.outbox_len("mock").unwrap(), 1, "nothing logged or deleted besides");
+    }
+}
+
+#[test]
 fn a_moved_entry_reverts_by_undo_not_u() {
     let (mut store, t1, _) = seeded();
     let r = sent_span(&mut store, t1, 0, 60, "r1");
@@ -1338,6 +1390,85 @@ fn changing_billable_on_a_sent_entry_is_an_update() {
     store.set_billable(id, true, false).unwrap();
     assert!(store.revert(id).unwrap());
     assert!(!record_of(&store, id).billable, "revert restores what the provider has");
+}
+
+#[test]
+fn local_entries_can_be_non_billable() {
+    let mut store = Store::open_in_memory().unwrap();
+    let project = store.create_local_project("Operations").unwrap();
+    let task = store.create_local_task(LOCAL_PROVIDER, project, "Standup").unwrap();
+    let id = record(&mut store, task, 30, AUTO);
+    assert!(record_of(&store, id).billable, "billable to start with");
+    assert!(store.set_billable(id, false, true).unwrap());
+    assert!(!record_of(&store, id).billable);
+    assert_eq!(status(&store, id), SubmitStatus::Draft, "nothing to send");
+    assert!(store.edit_entry(id, HOUR, "daily", Some(true), true).unwrap());
+    let entry = record_of(&store, id);
+    assert_eq!((entry.billable, entry.billable_ms, entry.note.as_str()), (true, HOUR, "daily"));
+    assert_eq!(entry.status, SubmitStatus::Draft);
+}
+
+#[test]
+fn a_local_task_remembers_whether_it_is_billable() {
+    let mut store = Store::open_in_memory().unwrap();
+    let project = store.create_local_project("Operations").unwrap();
+    let task = store.create_local_task(LOCAL_PROVIDER, project, "Standup").unwrap();
+    let other = store.create_local_task(LOCAL_PROVIDER, project, "Support").unwrap();
+    let old = record(&mut store, task, 30, DRAFTS);
+    let id = record(&mut store, task, 30, DRAFTS);
+
+    assert!(store.set_billable(id, false, false).unwrap());
+    let new = record(&mut store, task, 30, DRAFTS);
+    assert!(!record_of(&store, new).billable, "new entries start as the last choice");
+    assert!(record_of(&store, old).billable, "earlier entries stay as they were");
+    let elsewhere = record(&mut store, other, 30, DRAFTS);
+    assert!(record_of(&store, elsewhere).billable, "other tasks are not affected");
+
+    // From the edit bar too, and only when that is saved.
+    assert!(store.edit_entry(new, HOUR, "", Some(true), false).unwrap());
+    assert!(!record_of(&store, id).billable);
+    let newest = record(&mut store, task, 30, DRAFTS);
+    assert!(record_of(&store, newest).billable);
+    store.discard(&[newest], false).unwrap();
+    assert!(!store.set_billable(newest, false, false).unwrap(), "restore it first");
+    let last = record(&mut store, task, 30, DRAFTS);
+    assert!(record_of(&store, last).billable, "a refused change is not remembered");
+}
+
+#[test]
+fn a_provider_task_keeps_the_provider_default() {
+    let (mut store, t1, _) = seeded();
+    let id = record(&mut store, t1, 30, DRAFTS);
+    assert!(store.set_billable(id, false, false).unwrap());
+    let new = record(&mut store, t1, 30, DRAFTS);
+    assert!(record_of(&store, new).billable);
+}
+
+#[test]
+fn an_edit_saves_time_note_and_billable_together() {
+    let (mut store, t1, _) = seeded();
+    let id = sent(&mut store, t1, 30);
+    // Too short for a submitted entry: none of it is saved.
+    assert!(!store.edit_entry(id, 0, "x", Some(false), true).unwrap());
+    let entry = record_of(&store, id);
+    assert!(entry.billable && entry.note.is_empty());
+    assert_eq!(entry.status, SubmitStatus::Sent);
+
+    assert!(store.edit_entry(id, HOUR, "x", Some(false), false).unwrap());
+    assert_eq!(status(&store, id), SubmitStatus::Edited);
+    assert!(store.edit_entry(id, 30 * MINUTE, "", Some(true), false).unwrap());
+    assert_eq!(status(&store, id), SubmitStatus::Sent, "back in sync");
+}
+
+#[test]
+fn an_edit_that_leaves_billable_alone_keeps_following_the_task() {
+    let (mut store, t1, _) = seeded();
+    let id = record(&mut store, t1, 30, DRAFTS);
+    assert!(store.edit_entry(id, HOUR, "x", None, false).unwrap());
+    let mut task = rt("t1", "p1", "Design hero", true);
+    task.billable = Some(false);
+    store.sync_my_tasks("mock", &[task]).unwrap();
+    assert!(!record_of(&store, id).billable);
 }
 
 #[test]

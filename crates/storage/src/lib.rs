@@ -235,7 +235,7 @@ WHERE status = 'sent' AND sent_ms IS NOT NULL;
 "#;
 
 /// v10: billable or not. `tasks.billable` is the provider's default for time
-/// on the task (NULL = unknown); `sessions.billable` the choice made in
+/// on the task (NULL = unknown), for a local task the last choice made; `sessions.billable` the choice made in
 /// review (NULL = the task's default, see [`BILLABLE`]); `sent_billable` what
 /// the provider has. Everything sent so far went out billable.
 const MIGRATE_V10: &str = r#"
@@ -1538,62 +1538,39 @@ impl Store {
         note: &str,
         release: bool,
     ) -> Result<bool> {
-        let n = self.conn.execute(
-            &format!(
-                "UPDATE sessions
-             SET status = CASE
-                     WHEN status = 'failed' THEN 'draft'
-                     WHEN status NOT IN ('sent', 'edited', 'resync', 'update_failed') THEN status
-                     -- In sync with the provider: known remote values match, or
-                     -- (unknown) a sent entry keeps its current values.
-                     WHEN {}
-                       OR (sent_ms IS NULL AND status = 'sent'
-                           AND (COALESCE(billable_ms, rounded_ms) + 30000) / 60000
-                                   = (?2 + 30000) / 60000
-                           AND note = ?3) THEN 'sent'
-                     WHEN status = 'resync' OR ?4 THEN 'resync'
-                     ELSE 'edited' END,
-                 next_attempt_at = CASE WHEN status IN ('sent', 'edited', 'resync', 'update_failed')
-                                        THEN NULL ELSE next_attempt_at END,
-                 billable_ms = CASE WHEN ?2 = rounded_ms THEN NULL ELSE ?2 END,
-                 note = ?3,
-                 error = NULL
-             WHERE id = ?1
-               AND (status IN ('draft', 'queued', 'failed')
-                    OR (status IN ('sent', 'edited', 'resync', 'update_failed') AND ?2 >= 30000))",
-                in_sync("?2", "?3", BILLABLE)
-            ),
-            params![id, billable_ms.max(0), note.trim(), release],
-        )?;
-        Ok(n == 1)
+        update_time_and_note(&self.conn, id, billable_ms, note, release)
+    }
+
+    /// [`Store::edit_session`] and, with `billable`, [`Store::set_billable`]:
+    /// all of it is saved, or none.
+    pub fn edit_entry(
+        &mut self,
+        id: i64,
+        billable_ms: Millis,
+        note: &str,
+        billable: Option<bool>,
+        release: bool,
+    ) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let ok = match billable {
+            Some(billable) => update_billable(&tx, id, billable, release)?,
+            None => true,
+        } && update_time_and_note(&tx, id, billable_ms, note, release)?;
+        if ok {
+            tx.commit()?;
+        }
+        Ok(ok)
     }
 
     /// Logs the session as billable or not. Same status rules as
     /// [`Store::edit_session`]: a sent session is staged (`edited`), or
-    /// `resync` with `release`, unless this puts it back in sync.
+    /// `resync` with `release`, unless this puts it back in sync. A local task
+    /// remembers the choice for its next entries.
     pub fn set_billable(&mut self, id: i64, billable: bool, release: bool) -> Result<bool> {
-        let n = self.conn.execute(
-            &format!(
-                "UPDATE sessions
-             SET status = CASE
-                     WHEN status = 'failed' THEN 'draft'
-                     WHEN status NOT IN ('sent', 'edited', 'resync', 'update_failed') THEN status
-                     WHEN {}
-                       OR (sent_ms IS NULL AND status = 'sent' AND {BILLABLE} = ?2) THEN 'sent'
-                     WHEN status = 'resync' OR ?3 THEN 'resync'
-                     ELSE 'edited' END,
-                 next_attempt_at = CASE WHEN status IN ('sent', 'edited', 'resync', 'update_failed')
-                                        THEN NULL ELSE next_attempt_at END,
-                 billable = ?2,
-                 error = NULL
-             WHERE id = ?1
-               AND status IN ('draft', 'queued', 'failed', 'sent', 'edited', 'resync',
-                              'update_failed')",
-                in_sync("COALESCE(billable_ms, rounded_ms)", "note", "?2")
-            ),
-            params![id, billable, release],
-        )?;
-        Ok(n == 1)
+        let tx = self.conn.transaction()?;
+        let ok = update_billable(&tx, id, billable, release)?;
+        tx.commit()?;
+        Ok(ok)
     }
 
     /// Sets only the description. Same editability rules as
@@ -2367,6 +2344,96 @@ fn upsert_tasks(tx: &Transaction<'_>, provider: &str, tasks: &[RemoteTask]) -> R
             stmt.execute(params![provider, t.id, project, t.name, t.mine, t.billable])?;
         }
     }
+    Ok(())
+}
+
+/// See [`Store::edit_session`].
+fn update_time_and_note(
+    conn: &Connection,
+    id: i64,
+    billable_ms: Millis,
+    note: &str,
+    release: bool,
+) -> Result<bool> {
+    let n = conn.execute(
+        &format!(
+            "UPDATE sessions
+         SET status = CASE
+                 WHEN status = 'failed' THEN 'draft'
+                 WHEN status NOT IN ('sent', 'edited', 'resync', 'update_failed') THEN status
+                 -- In sync with the provider: known remote values match, or
+                 -- (unknown) a sent entry keeps its current values.
+                 WHEN {}
+                   OR (sent_ms IS NULL AND status = 'sent'
+                       AND (COALESCE(billable_ms, rounded_ms) + 30000) / 60000
+                               = (?2 + 30000) / 60000
+                       AND note = ?3) THEN 'sent'
+                 WHEN status = 'resync' OR ?4 THEN 'resync'
+                 ELSE 'edited' END,
+             next_attempt_at = CASE WHEN status IN ('sent', 'edited', 'resync', 'update_failed')
+                                    THEN NULL ELSE next_attempt_at END,
+             billable_ms = CASE WHEN ?2 = rounded_ms THEN NULL ELSE ?2 END,
+             note = ?3,
+             error = NULL
+         WHERE id = ?1
+           AND (status IN ('draft', 'queued', 'failed')
+                OR (status IN ('sent', 'edited', 'resync', 'update_failed') AND ?2 >= 30000))",
+            in_sync("?2", "?3", BILLABLE)
+        ),
+        params![id, billable_ms.max(0), note.trim(), release],
+    )?;
+    Ok(n == 1)
+}
+
+/// See [`Store::set_billable`].
+fn update_billable(conn: &Connection, id: i64, billable: bool, release: bool) -> Result<bool> {
+    let n = conn.execute(
+        &format!(
+            "UPDATE sessions
+         SET status = CASE
+                 WHEN status = 'failed' THEN 'draft'
+                 WHEN status NOT IN ('sent', 'edited', 'resync', 'update_failed') THEN status
+                 WHEN {}
+                   OR (sent_ms IS NULL AND status = 'sent' AND {BILLABLE} = ?2) THEN 'sent'
+                 WHEN status = 'resync' OR ?3 THEN 'resync'
+                 ELSE 'edited' END,
+             next_attempt_at = CASE WHEN status IN ('sent', 'edited', 'resync', 'update_failed')
+                                    THEN NULL ELSE next_attempt_at END,
+             billable = ?2,
+             error = NULL
+         WHERE id = ?1
+           AND status IN ('draft', 'queued', 'failed', 'sent', 'edited', 'resync',
+                          'update_failed')",
+            in_sync("COALESCE(billable_ms, rounded_ms)", "note", "?2")
+        ),
+        params![id, billable, release],
+    )?;
+    if n == 1 {
+        remember_billable(conn, id, billable)?;
+    }
+    Ok(n == 1)
+}
+
+/// Makes the choice for local session `id` its task's default, for entries to
+/// come: the task's other entries keep what they are now. Other providers'
+/// tasks have the provider's default, which a sync would put back.
+fn remember_billable(conn: &Connection, id: i64, billable: bool) -> Result<()> {
+    let task: Option<u32> = conn
+        .query_row(
+            "SELECT t.id FROM sessions s JOIN tasks t ON t.id = s.task_id
+             WHERE s.id = ?1 AND t.provider = ?2 AND t.billable IS NOT ?3",
+            params![id, LOCAL_PROVIDER, billable],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(task) = task else { return Ok(()) };
+    conn.execute(
+        &format!(
+            "UPDATE sessions SET billable = {BILLABLE} WHERE task_id = ?1 AND billable IS NULL"
+        ),
+        [task],
+    )?;
+    conn.execute("UPDATE tasks SET billable = ?2 WHERE id = ?1", params![task, billable])?;
     Ok(())
 }
 

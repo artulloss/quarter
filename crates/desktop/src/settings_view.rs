@@ -3,12 +3,17 @@
 //! auto-submit, week start), AI, Email (the AI draft for tasks from
 //! emails), Context (context awareness, Smart ordering, privacy controls,
 //! learned associations and exclusions) and Shortcuts (view, record, revert and restore key bindings;
-//! changes apply at once, not with Save & Sync). With `QUARTER_DEBUG` set there
+//! changes apply at once, not with Save & Sync, so it only shows Save for
+//! edits left on other tabs). With `QUARTER_DEBUG` set there
 //! is also Debug (`debug_view.rs`). One draft covers the other
 //! tabs; Save & Sync saves them all.
 //!
 //! On Context, the choices are saved like any setting; the lists below them
 //! (pin, forget, exclusions, clear history) apply at once.
+//!
+//! Closing with unsaved changes, by any route, first asks in the footer
+//! whether to save them. So do quitting, restarting to update and running
+//! setup again, through [`SettingsView::hold`].
 //!
 //! The settings and their rows live in `settings_form.rs`, which first-launch
 //! setup shares; this window adds the tabs, Shortcuts, Debug and the footer.
@@ -19,17 +24,21 @@
 //! Keyboard: ⌘1–⌘6 pick a tab, ⌃⇥/⌃⇧⇥ cycle tabs, ⇥/⇧⇥ move between the
 //! current tab's fields, ←/→/space change a choice, ↵ or ⌘S
 //! saves and syncs, ⌘U checks for updates, ⌘L signs in to / out of ChatGPT,
-//! ⌘T tests AI, esc closes. On Shortcuts, ↑/↓ pick a row, ↵ records a new
+//! ⌘T tests AI, esc closes. In the unsaved changes prompt, ⇥/←/→ move between
+//! its buttons, ↵ presses one and esc keeps editing. On Shortcuts, ↑/↓ pick a row, ↵ records a new
 //! key for it, ⌫ reverts it. API keys go to the Keychain only; their fields
 //! are always empty when the window opens.
 
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Keystroke, SharedString,
-    Subscription, Task, Window, actions, div, prelude::*, px,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Keystroke, Role,
+    SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tab::{Tab as KitTab, TabBar};
 
+use quarter_platform::PlatformEvent;
+
+use crate::a11y::Spoken as _;
 use crate::keymap::{self, GLOBAL_DEFAULT, GLOBAL_NAME, GLOBAL_PALETTE, Group, Keymap};
 use crate::model::{AppModel, SyncState};
 use crate::settings::{AiKind, ProviderKind, Settings};
@@ -37,7 +46,7 @@ use crate::settings_form::{
     Field, SettingsForm, ai_fields, context_choice_fields, other_time_fields, provider_fields,
     rounding_fields,
 };
-use crate::theme::{Ellipsize, Theme};
+use crate::theme::Theme;
 
 actions!(
     settings_view,
@@ -53,6 +62,10 @@ actions!(
         TestAi,
         DismissNotice,
         ManageUsage,
+        KeepEditing,
+        NextAnswer,
+        PrevAnswer,
+        PressAnswer,
         ShowGeneral,
         ShowTime,
         ShowAi,
@@ -68,8 +81,58 @@ actions!(
 
 pub(crate) const CONTEXT: &str = "Settings";
 pub(crate) const CHOICE_CONTEXT: &str = "Choice";
+pub(crate) const TABS_CONTEXT: &str = "SettingsTabs";
 pub(crate) const ROW_CONTEXT: &str = "ShortcutRow";
 pub(crate) const NOTICE_CONTEXT: &str = "PlanNotice";
+pub(crate) const UNSAVED_CONTEXT: &str = "UnsavedChanges";
+
+/// What was asked of the window, and goes on once unsaved changes are dealt
+/// with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Leave {
+    Close,
+    Quit,
+    Update,
+    Setup,
+}
+
+impl Leave {
+    fn question(self) -> &'static str {
+        match self {
+            Leave::Close => "You have unsaved changes",
+            Leave::Quit => "Save your changes before quitting?",
+            Leave::Update => "Save your changes before updating?",
+            Leave::Setup => "Save your changes before running setup?",
+        }
+    }
+}
+
+/// The buttons of the unsaved changes prompt, from left to right.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Answer {
+    Discard,
+    KeepEditing,
+    Save,
+}
+
+impl Answer {
+    const ALL: [Answer; 3] = [Answer::Discard, Answer::KeepEditing, Answer::Save];
+
+    fn label(self) -> &'static str {
+        match self {
+            Answer::Discard => "Discard",
+            Answer::KeepEditing => "Keep Editing",
+            Answer::Save => "Save",
+        }
+    }
+}
+
+/// The unsaved changes prompt while it is up.
+struct Prompt {
+    leave: Leave,
+    /// What had focus before, to go back to.
+    back: Option<FocusHandle>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
@@ -145,6 +208,8 @@ fn fields_for(tab: Tab, d: &Settings) -> Vec<Field> {
     }
 }
 
+const SHORTCUTS_NOTE: &str = "Shortcut changes apply immediately";
+
 /// Shortcuts tab rows as (group, id, name, slot): the global hotkey first,
 /// then every editable entry's slots by group, in table order.
 fn shortcut_rows() -> Vec<(Group, &'static str, &'static str, usize)> {
@@ -195,6 +260,10 @@ pub struct SettingsView {
     /// Tracked by the root element, so Settings keys keep working when the
     /// current tab has no fields or the focused field was just hidden.
     root_focus: FocusHandle,
+    /// The tab bar, where ← → switch tabs.
+    tabs_focus: FocusHandle,
+    /// The tab just switched to, for VoiceOver.
+    tab_said: SharedString,
     /// One handle per `shortcut_rows()` entry.
     row_focus: Vec<FocusHandle>,
     /// The Shortcuts row waiting for its new key, and the app-wide key
@@ -203,6 +272,10 @@ pub struct SettingsView {
     record_sub: Option<Subscription>,
     /// Restore defaults was clicked once and waits for a second click.
     confirm_restore: bool,
+    prompt: Option<Prompt>,
+    /// The prompt itself, and its buttons in the order of `Answer::ALL`.
+    prompt_focus: FocusHandle,
+    answer_focus: [FocusHandle; 3],
     _subscriptions: Vec<Subscription>,
 }
 
@@ -210,6 +283,11 @@ impl SettingsView {
     pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let form = cx.new(|cx| SettingsForm::new(model.clone(), false, window, cx));
         form.read(cx).handle(Field::Provider, cx).focus(window, cx);
+        // The red close button; the Close action asks for itself.
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |this, cx| !this.hold(Leave::Close, window, cx)).unwrap_or(true)
+        });
         let release_model = model.clone();
         let subscriptions = vec![
             // The form observes the model, so this covers both.
@@ -224,10 +302,15 @@ impl SettingsView {
             tab: Tab::General,
             refresh: None,
             root_focus: cx.focus_handle(),
+            tabs_focus: cx.focus_handle(),
+            tab_said: SharedString::default(),
             row_focus: shortcut_rows().iter().map(|_| cx.focus_handle()).collect(),
             recording: None,
             record_sub: None,
             confirm_restore: false,
+            prompt: None,
+            prompt_focus: cx.focus_handle(),
+            answer_focus: Answer::ALL.map(|_| cx.focus_handle()),
             _subscriptions: subscriptions,
         }
     }
@@ -263,10 +346,16 @@ impl SettingsView {
         self.row_focus.iter().position(|h| h.contains_focused(window, cx))
     }
 
-    /// Whether a handle of the current tab holds focus: a field, or on
-    /// Shortcuts a row.
+    /// The bar itself, or a tab in it: VoiceOver focuses the one it is at.
+    fn on_tab_bar(&self, window: &Window, cx: &App) -> bool {
+        self.tabs_focus.contains_focused(window, cx)
+    }
+
+    /// Whether something in the Tab order holds focus: the tab bar, a field of
+    /// the current tab, or on Shortcuts a row.
     fn has_focus_target(&self, window: &Window, cx: &App) -> bool {
         match self.tab {
+            _ if self.on_tab_bar(window, cx) => true,
             Tab::Shortcuts => self.focused_row(window, cx).is_some(),
             _ => self.focused_field(window, cx).is_some(),
         }
@@ -281,19 +370,21 @@ impl SettingsView {
         }
     }
 
+    /// Moves focus through the tab bar and the tab's fields or rows, around at
+    /// the ends.
     fn move_focus(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let mut stops = vec![self.tabs_focus.clone()];
         if self.tab == Tab::Shortcuts {
-            let n = self.row_focus.len() as isize;
-            let next = match self.focused_row(window, cx) {
-                Some(i) => (i as isize + delta).rem_euclid(n) as usize,
-                None => 0,
-            };
-            self.row_focus[next].focus(window, cx);
-            cx.notify();
-            return;
+            stops.extend(self.row_focus.iter().cloned());
+        } else {
+            let form = self.form.read(cx);
+            stops.extend(self.fields(cx).into_iter().map(|f| form.handle(f, cx)));
         }
-        let fields = self.fields(cx);
-        self.form.update(cx, |f, cx| f.move_focus(&fields, delta, window, cx));
+        let next = match stops.iter().position(|h| h.contains_focused(window, cx)) {
+            Some(i) => (i as isize + delta).rem_euclid(stops.len() as isize) as usize,
+            None => 1.min(stops.len() - 1),
+        };
+        stops[next].focus(window, cx);
         cx.notify();
     }
 
@@ -307,6 +398,7 @@ impl SettingsView {
             self.set_message(None, cx);
         }
         self.tab = tab;
+        self.tab_said = format!("{} tab", tab.label()).into();
         if tab == Tab::Debug {
             self.model.update(cx, |m, _| m.measure_accuracy());
         }
@@ -460,12 +552,22 @@ impl SettingsView {
         self.set_tab(Tab::Email, window, cx);
     }
 
+    fn step_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let on_bar = self.on_tab_bar(window, cx);
+        self.set_tab(self.tab.step(delta), window, cx);
+        if on_bar {
+            // VoiceOver reads the tab itself there.
+            self.tab_said = SharedString::default();
+            self.tabs_focus.focus(window, cx);
+        }
+    }
+
     fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_tab(self.tab.step(1), window, cx);
+        self.step_tab(1, window, cx);
     }
 
     fn prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_tab(self.tab.step(-1), window, cx);
+        self.step_tab(-1, window, cx);
     }
 
     fn next_field(&mut self, _: &NextField, window: &mut Window, cx: &mut Context<Self>) {
@@ -488,7 +590,10 @@ impl SettingsView {
         }
     }
 
-    fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
+    fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt.is_some() {
+            return self.answer(Answer::Save, window, cx);
+        }
         self.form.update(cx, |f, cx| f.save_with_login(cx));
     }
 
@@ -523,11 +628,99 @@ impl SettingsView {
         let _ = crate::ai::open_url(quarter_ai::MANAGE_USAGE_URL);
     }
 
-    fn close(&mut self, _: &Close, window: &mut Window, _: &mut Context<Self>) {
-        window.remove_window();
+    fn close(&mut self, _: &Close, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.hold(Leave::Close, window, cx) {
+            window.remove_window();
+        }
     }
 
-    fn tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Whether the window must stay open for unsaved changes; if so, asks
+    /// about them. Asking to quit or update again while that question is up
+    /// goes through, so this never stops either for good.
+    ///
+    /// Does not touch the model, which may be calling this.
+    pub(crate) fn hold(
+        &mut self,
+        leave: Leave,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let asked = self.prompt.as_ref().map(|p| p.leave);
+        if !self.form.read(cx).has_unsaved(cx) || (asked == Some(leave) && leave != Leave::Close) {
+            return false;
+        }
+        let back = match self.prompt.take() {
+            Some(p) => p.back,
+            None => window.focused(cx),
+        };
+        if self.form.read(cx).menu_open {
+            // Goes to the menu, which has focus until it moves to Save.
+            window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
+        }
+        self.prompt = Some(Prompt { leave, back });
+        self.stop_recording();
+        self.answer_focus[Answer::ALL.len() - 1].focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    /// Takes the prompt down and goes back to what had focus.
+    fn keep_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(back) = self.prompt.take().and_then(|p| p.back) {
+            back.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn answer(&mut self, answer: Answer, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(leave) = self.prompt.as_ref().map(|p| p.leave) else { return };
+        let go = match answer {
+            Answer::KeepEditing => false,
+            Answer::Discard => true,
+            Answer::Save => {
+                let connection = self.form.read(cx).connection_edited(cx);
+                let saved = self.form.update(cx, |f, cx| f.save_with_login(cx));
+                match &self.model.read(cx).sync_state {
+                    // Saved, but the provider can't be used as entered.
+                    SyncState::NeedsSetup(why) if saved && connection => {
+                        let why = crate::keymap::resolve(why, cx);
+                        self.set_message(Some((why, true)), cx);
+                        false
+                    }
+                    _ => saved,
+                }
+            }
+        };
+        if !go {
+            return self.keep_editing(window, cx);
+        }
+        window.remove_window();
+        let model = self.model.clone();
+        // Once this window is gone, so that it is not asked again.
+        cx.defer(move |cx| {
+            model.update(cx, |m, cx| match leave {
+                Leave::Close => {}
+                Leave::Quit => m.handle_event(PlatformEvent::Quit, cx),
+                Leave::Update => m.handle_event(PlatformEvent::UpdateMenu, cx),
+                Leave::Setup => m.open_onboarding(cx),
+            })
+        });
+    }
+
+    fn move_answer(&self, delta: isize, window: &mut Window, cx: &mut App) {
+        let n = self.answer_focus.len() as isize;
+        // Focus is on the prompt's text after a click there.
+        let at = self.answer_focus.iter().position(|h| h.is_focused(window));
+        let next = at.map_or(n - 1, |i| (i as isize + delta).rem_euclid(n));
+        self.answer_focus[next as usize].focus(window, cx);
+    }
+
+    fn press_answer(&mut self, _: &PressAnswer, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.answer_focus.iter().position(|h| h.is_focused(window));
+        self.answer(at.map_or(Answer::Save, |i| Answer::ALL[i]), window, cx);
+    }
+
+    fn tab_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.form.read(cx).theme;
         let tabs = Tab::visible(crate::debug::enabled());
         let keys = [
@@ -538,23 +731,42 @@ impl SettingsView {
             "settings.tab_context",
             "settings.tab_shortcuts",
         ];
+        let on_bar = self.on_tab_bar(window, cx);
+        let bar_focused = self.tabs_focus.is_focused(window);
         div()
+            .id("tab-bar")
+            .passes_focus()
+            .key_context(TABS_CONTEXT)
+            .track_focus(&self.tabs_focus)
             .flex_none()
+            .child(div().id("tab-said").announces(self.tab_said.clone()))
             .child(
                 TabBar::new("tabs")
                     .underline()
                     .px_4()
                     .selected_index(self.tab.index())
                     .children(tabs.iter().enumerate().map(|(i, tab)| {
-                        KitTab::new().label(tab.label()).when_some(keys.get(i), |t, id| {
-                            t.suffix(
+                        let current = *tab == self.tab;
+                        KitTab::new()
+                            .aria_label(tab.label())
+                            .child(
+                                // Shows the bar has the keyboard; the kit's
+                                // tab clips a ring.
                                 div()
-                                    .pl_1()
-                                    .text_size(px(11.))
-                                    .text_color(theme.faint)
-                                    .child(crate::keymap::label(id, cx)),
+                                    .rounded(px(3.))
+                                    .when(current && on_bar, |d| d.bg(theme.accent.opacity(0.2)))
+                                    .child(tab.label()),
                             )
-                        })
+                            .when(current && bar_focused, |t| t.aria_active_descendant())
+                            .when_some(keys.get(i), |t, id| {
+                                t.suffix(
+                                    div()
+                                        .pl_1()
+                                        .text_size(px(11.))
+                                        .text_color(theme.faint)
+                                        .child(crate::keymap::label(id, cx)),
+                                )
+                            })
                     }))
                     .on_click(cx.listener(move |this, ix: &usize, window, cx| {
                         this.set_tab(tabs[*ix], window, cx)
@@ -567,10 +779,12 @@ impl SettingsView {
         let theme = self.form.read(cx).theme;
         let mut col = div().flex().flex_col().gap_1().child(
             div()
+                .id("shortcuts-note")
+                .says(SHORTCUTS_NOTE)
                 .pb_2()
                 .text_size(px(12.))
                 .text_color(theme.muted)
-                .child("Changes apply immediately"),
+                .child(SHORTCUTS_NOTE),
         );
         let mut last = None;
         for (i, (group, _, name, _)) in shortcut_rows().into_iter().enumerate() {
@@ -578,6 +792,9 @@ impl SettingsView {
                 last = Some(group);
                 col = col.child(
                     div()
+                        .id(group.label())
+                        .role(Role::Heading)
+                        .aria_label(group.label())
                         .pt_3()
                         .pb_1()
                         .px_2()
@@ -626,10 +843,14 @@ impl SettingsView {
                 .child(keymap::glyphs(&state.key))
         };
         let tip: SharedString = format!("Revert to {}", keymap::glyphs(state.default)).into();
+        let keys = match () {
+            _ if recording => "press the new keys".to_string(),
+            _ if state.key.is_empty() => "no shortcut".to_string(),
+            _ => keymap::glyphs(&state.key),
+        };
         div()
-            .id(("shortcut", i))
             .key_context(ROW_CONTEXT)
-            .track_focus(&self.row_focus[i])
+            .child(self.form.read(cx).reveal.marker(&self.row_focus[i], 0))
             .h(px(30.))
             .px_2()
             .flex()
@@ -638,30 +859,51 @@ impl SettingsView {
             .rounded(px(6.))
             .border_1()
             .border_color(if focused { theme.accent } else { gpui::transparent_black() })
-            .child(div().w(px(220.)).flex_none().text_color(theme.muted).child(name))
             .child(
+                // One button for VoiceOver: it has the keyboard focus, and
+                // pressing it is the same as clicking the key.
                 div()
-                    .id(("shortcut-key", i))
-                    .min_w(px(120.))
-                    .h(px(24.))
-                    .px_2()
+                    .id(("shortcut", i))
+                    .button(name, "")
+                    .aria_value(keys)
+                    .when(recording, |d| d.live())
+                    .aria_description("Return records a new shortcut, Delete reverts it")
+                    .on_a11y_action(gpui::accesskit::Action::Click, {
+                        let this = cx.weak_entity();
+                        move |_, window, cx| {
+                            this.update(cx, |this, cx| this.start_recording(i, window, cx)).ok();
+                        }
+                    })
+                    .track_focus(&self.row_focus[i])
                     .flex()
                     .items_center()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(if recording { theme.accent } else { theme.border })
-                    .bg(theme.bg)
-                    .font_weight(FontWeight::MEDIUM)
-                    .cursor_pointer()
-                    .child(cell)
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.start_recording(i, window, cx)),
+                    .gap_3()
+                    .child(div().w(px(220.)).flex_none().text_color(theme.muted).child(name))
+                    .child(
+                        div()
+                            .id(("shortcut-key", i))
+                            .min_w(px(120.))
+                            .h(px(24.))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(if recording { theme.accent } else { theme.border })
+                            .bg(theme.bg)
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .child(cell)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_recording(i, window, cx)
+                            })),
                     ),
             )
             .when(state.overridden, |d| {
                 d.child(
                     div()
                         .id(("shortcut-revert", i))
+                        .button(&format!("{name}: {tip}"), "")
                         .px_2()
                         .rounded(px(6.))
                         .text_color(theme.muted)
@@ -686,6 +928,13 @@ impl SettingsView {
         if let Some(m) = &model.ai_state.message {
             return (crate::keymap::resolve(&m.0, cx), m.1);
         }
+        if self.form.read(cx).has_unsaved(cx) {
+            let text = match self.tab {
+                Tab::Shortcuts => "Unsaved changes in other tabs",
+                _ => "Unsaved changes",
+            };
+            return (text.into(), false);
+        }
         if let Some(e) = &cx.global::<crate::keymap::Keymap>().hotkey_error {
             return (e.clone(), true);
         }
@@ -700,6 +949,95 @@ impl SettingsView {
             SyncState::Offline(m) => (crate::keymap::resolve(m, cx), false),
             SyncState::NeedsSetup(m) | SyncState::Error(m) => (crate::keymap::resolve(m, cx), true),
         }
+    }
+}
+
+impl SettingsView {
+    /// The status and Save, or the question about unsaved changes. Grows
+    /// with its text, so that errors can be read in full.
+    fn footer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let form = self.form.read(cx);
+        let theme = form.theme;
+        let local = form.draft.provider == ProviderKind::Local;
+        // Shortcuts apply at once: Save there is for edits on other tabs.
+        let show_save = self.tab != Tab::Shortcuts || form.has_unsaved(cx);
+        let bar = div()
+            .min_h(px(44.))
+            .flex_none()
+            .px_4()
+            .py_2()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.surface);
+        if let Some(prompt) = &self.prompt {
+            let question = prompt.leave.question();
+            return bar
+                .id("unsaved-changes")
+                .key_context(UNSAVED_CONTEXT)
+                .track_focus(&self.prompt_focus)
+                .role(Role::AlertDialog)
+                .aria_label(question)
+                .on_action(
+                    cx.listener(|this, _: &KeepEditing, window, cx| this.keep_editing(window, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &NextAnswer, window, cx| this.move_answer(1, window, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &PrevAnswer, window, cx| {
+                        this.move_answer(-1, window, cx)
+                    }),
+                )
+                .on_action(cx.listener(Self::press_answer))
+                .child(div().flex_1().min_w_0().child(question))
+                .child(div().flex().flex_none().gap_2().children(
+                    Answer::ALL.into_iter().zip(&self.answer_focus).map(|(answer, focus)| {
+                        Button::new(answer.label())
+                            .track_focus(focus)
+                            .when(answer == Answer::Save, |b| b.primary())
+                            .h(px(28.))
+                            .label(answer.label())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.answer(answer, window, cx)
+                            }))
+                    }),
+                ))
+                .into_any_element();
+        }
+        let (status, is_error) = self.status_line(self.model.read(cx), cx);
+        bar.child(
+            div()
+                .id("settings-status")
+                .announces(status.clone())
+                .flex_1()
+                .min_w_0()
+                .max_h(px(120.))
+                .overflow_y_scroll()
+                .text_size(px(12.))
+                .text_color(if is_error { theme.danger } else { theme.muted })
+                .child(status),
+        )
+        .when(show_save, |d| {
+            d.child(
+                Button::new("save")
+                    .primary()
+                    .flex_none()
+                    .h(px(28.))
+                    .label(match (local, self.tab) {
+                        // ↵ records a shortcut there.
+                        (true, Tab::Shortcuts) => "Save",
+                        (false, Tab::Shortcuts) => "Save & Sync",
+                        (true, _) => "Save  ↵",
+                        (false, _) => "Save & Sync  ↵",
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.save(&Save, window, cx))),
+            )
+        })
+        .into_any_element()
     }
 }
 
@@ -730,11 +1068,7 @@ impl Render for SettingsView {
             }
             Tab::Ai => form.ai_rows(window, cx),
             Tab::Email => form.email_rows(window, cx),
-            Tab::Context => {
-                let mut rows = form.context_choice_rows(window, cx);
-                rows.extend(form.context_manage_rows(window, cx));
-                rows
-            }
+            Tab::Context => form.context_choice_rows(window, cx),
             Tab::Shortcuts => vec![self.shortcut_tab(window, cx)],
             Tab::Debug => crate::debug_view::rows(&self.model, &theme, cx),
         };
@@ -745,14 +1079,24 @@ impl Render for SettingsView {
             self.stop_recording();
         }
 
-        let (status, is_error) = self.status_line(self.model.read(cx), cx);
-        let welcome = self.model.read(cx).ai_state.welcome;
+        if self.prompt.is_some()
+            && !self.prompt_focus.is_focused(window)
+            && !self.answer_focus.iter().any(|h| h.is_focused(window))
+        {
+            // A click elsewhere, or a key for another tab: back to editing.
+            self.prompt = None;
+        }
+        let asking = self.prompt.is_some();
+        // The notice waits for the prompt.
+        let welcome = self.model.read(cx).ai_state.welcome && !asking;
         let form = self.form.read(cx);
-        let (menu_open, local) = (form.menu_open, form.draft.provider == ProviderKind::Local);
+        let menu_open = form.menu_open;
         let notice_focus = form.notice_focus.clone();
+        let reveal = form.reveal.clone();
         if welcome && !notice_focus.is_focused(window) {
             notice_focus.focus(window, cx);
         } else if !welcome
+            && !asking
             && !self.root_focus.is_focused(window)
             && !self.has_focus_target(window, cx)
             && !menu_open
@@ -807,50 +1151,24 @@ impl Render for SettingsView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Settings"),
             )
-            .child(self.tab_bar(cx))
+            .child(self.tab_bar(window, cx))
             .child(
-                div()
-                    .id("rows")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .children(rows),
+                reveal.area(
+                    div()
+                        .id(("rows", self.tab.index()))
+                        .flex_1()
+                        .min_h_0()
+                        .p_5()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .children(rows),
+                    self.tab.index(),
+                    window,
+                ),
             )
-            .child(
-                div()
-                    .h(px(44.))
-                    .flex_none()
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .bg(theme.surface)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .ellipsize()
-                            .text_size(px(12.))
-                            .text_color(if is_error { theme.danger } else { theme.muted })
-                            .child(status),
-                    )
-                    .child(
-                        Button::new("save")
-                            .primary()
-                            .h(px(28.))
-                            .label(if local { "Save  ↵" } else { "Save & Sync  ↵" })
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.save(&Save, window, cx)),
-                            ),
-                    ),
-            )
-            .when(welcome, |d| d.child(self.form.read(cx).plan_notice(cx)))
+            .child(self.footer(cx))
+            .child(self.form.read(cx).plan_notice(welcome))
     }
 }
 
@@ -1015,7 +1333,7 @@ mod tests {
 
     #[test]
     fn shortcut_rows_start_with_global() {
-        assert_eq!(shortcut_rows()[0], (Group::Global, GLOBAL_PALETTE, "Open palette", 0));
+        assert_eq!(shortcut_rows()[0], (Group::Global, GLOBAL_PALETTE, "Open Task Picker", 0));
     }
 
     #[test]

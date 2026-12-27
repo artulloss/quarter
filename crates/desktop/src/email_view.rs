@@ -21,7 +21,7 @@ use std::path::PathBuf;
 
 use gpui::{
     AnyElement, App, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight,
-    PathPromptOptions, Subscription, Window, actions, div, prelude::*, px,
+    PathPromptOptions, Role, Subscription, Window, actions, div, prelude::*, px,
 };
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
@@ -32,9 +32,11 @@ use quarter_core::{Attachment, FuzzyIndex, MINUTE, NewTask, ProjectId, TaskList,
 use quarter_platform::utc_offset_secs;
 use serde_json::{Value, json};
 
+use crate::a11y::Spoken as _;
 use crate::date_popup::{DatePopup, Picked};
 use crate::email::{self, Email};
 use crate::model::AppModel;
+use crate::reveal::Reveal;
 use crate::sync::off_thread;
 use crate::task_view::{input_colors, kbd};
 use crate::text_input::{InputChanged, TextInput};
@@ -102,6 +104,7 @@ pub struct EmailView {
     list_focus: FocusHandle,
     files_focus: FocusHandle,
     empty_focus: FocusHandle,
+    reveal: Reveal,
     project: Option<ProjectId>,
     /// Learned projects for this sender, best first.
     suggested: Vec<(ProjectId, Option<String>)>,
@@ -126,11 +129,13 @@ impl EmailView {
         crate::kit::sync_theme(window.appearance(), cx);
         let theme = Theme::for_appearance(window.appearance());
         let colors = input_colors(&theme);
-        let project_query = cx.new(|cx| TextInput::new("Search projects…", colors, cx));
+        let project_query = cx
+            .new(|cx| TextInput::new("Search projects…", colors, cx).search().labelled("Project"));
         let name = cx.new(|cx| TextInput::new("Task name", colors, cx));
         let description = cx.new(|cx| TextInput::new("Description", colors, cx).multiline());
-        let due = cx.new(|cx| TextInput::new("e.g. fri, +3d", colors, cx));
-        let estimate = cx.new(|cx| TextInput::new("e.g. 90m, 1h30", colors, cx));
+        let due = cx.new(|cx| TextInput::new("e.g. fri, +3d", colors, cx).labelled("Due date"));
+        let estimate =
+            cx.new(|cx| TextInput::new("e.g. 90m, 1h30", colors, cx).labelled("Estimate"));
         let due_calendar = {
             let model = model.clone();
             cx.new(|cx| DatePopup::day(model, window, cx))
@@ -151,6 +156,9 @@ impl EmailView {
             }),
             cx.subscribe(&due_calendar, |this, _, &Picked(day), cx| {
                 this.due.update(cx, |i, cx| i.replace_all(&format::iso_date(day), cx));
+            }),
+            cx.on_blur(&project_query.focus_handle(cx), window, |this, _, cx| {
+                this.project_query.update(cx, |i, cx| i.reclaim_focus(cx));
             }),
             cx.subscribe(&estimate, |_, _, _: &InputChanged, cx| cx.notify()),
             cx.observe_window_appearance(window, |this, window, cx| {
@@ -182,6 +190,7 @@ impl EmailView {
             list_focus: cx.focus_handle(),
             files_focus: cx.focus_handle(),
             empty_focus,
+            reveal: Reveal::default(),
             project: None,
             suggested: Vec::new(),
             matches: Vec::new(),
@@ -286,6 +295,7 @@ impl EmailView {
                 .collect()
         };
         self.highlighted = 0;
+        self.project_query.update(cx, |i, cx| i.reclaim_focus(cx));
         cx.notify();
     }
 
@@ -352,6 +362,7 @@ impl EmailView {
         } else if !self.matches.is_empty() {
             let n = self.matches.len() as isize;
             self.highlighted = (self.highlighted as isize + delta).clamp(0, n - 1) as usize;
+            self.project_query.update(cx, |i, cx| i.lend_focus(cx));
         }
         cx.notify();
     }
@@ -735,6 +746,11 @@ impl EmailView {
             .into_any_element()
     }
 
+    /// Goes in the field's box, to scroll to it.
+    fn marker(&self, field: Field, cx: &App) -> impl IntoElement + use<> {
+        self.reveal.marker(&self.handle(field, cx), 0)
+    }
+
     fn boxed(&self, focused: bool) -> gpui::Div {
         let theme = &self.theme;
         div()
@@ -765,44 +781,43 @@ impl EmailView {
             }
             None => "No project yet, type to search".into(),
         };
-        let matches: Vec<(usize, String)> = if project_focused {
-            self.matches.iter().map(|p| self.project_label(*p, cx)).enumerate().collect()
+        let matches: Vec<String> = if project_focused {
+            self.matches.iter().map(|p| self.project_label(*p, cx)).collect()
         } else {
             Vec::new()
         };
-        let project = div().flex().gap_3().child(self.label("Project")).child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .key_context(PROJECT_CONTEXT)
-                        .on_action(cx.listener(Self::up))
-                        .on_action(cx.listener(Self::down))
-                        .on_action(cx.listener(Self::pick))
-                        .child(self.boxed(project_focused).child(self.project_query.clone())),
-                )
-                .child(
-                    div()
-                        .ellipsize()
-                        .text_size(px(12.))
-                        .text_color(if self.project.is_some() { theme.text } else { theme.faint })
-                        .child(chosen),
-                )
-                .children(matches.into_iter().map(|(i, label)| {
-                    div()
-                        .px_2()
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .ellipsize()
-                        .text_size(px(12.))
-                        .when(i == self.highlighted, |d| d.bg(theme.row_selected))
-                        .child(label)
-                })),
-        );
+        let field = div()
+            .key_context(PROJECT_CONTEXT)
+            .on_action(cx.listener(Self::up))
+            .on_action(cx.listener(Self::down))
+            .on_action(cx.listener(Self::pick))
+            .child(
+                self.boxed(project_focused)
+                    .child(self.project_query.clone())
+                    // Else the highlighted project has it.
+                    .when(!self.project_query.read(cx).focus_lent(), |d| {
+                        d.child(self.marker(Field::Project, cx))
+                    }),
+            );
+        let chosen = div()
+            .id("chosen-project")
+            // Picking a project says which.
+            .says(chosen.clone())
+            .when(self.project.is_some(), |d| d.live())
+            .ellipsize()
+            .text_size(px(12.))
+            .text_color(if self.project.is_some() { theme.text } else { theme.faint })
+            .child(chosen);
+        let project = div().flex().gap_3().child(self.label("Project")).child(project_picker(
+            &self.project_query,
+            field,
+            chosen,
+            matches,
+            self.highlighted,
+            self.reveal.clone(),
+            theme,
+            cx,
+        ));
 
         let list = (!self.lists.is_empty()).then(|| {
             let name =
@@ -814,12 +829,17 @@ impl EmailView {
                     .key_context(LIST_CONTEXT)
                     .on_action(cx.listener(Self::list_next))
                     .on_action(cx.listener(Self::list_prev))
+                    .child(self.marker(Field::List, cx))
                     .child(
                         Button::new("list")
                             .track_focus(&self.list_focus)
                             .h(px(28.))
+                            .role(Role::ComboBox)
+                            .accessibility_label("List")
+                            .accessibility_value(name.clone())
                             .label(name)
                             .dropdown_caret(true)
+                            .on_click(crate::a11y::press)
                             .dropdown_menu(move |menu, _, _| {
                                 let menu = menu.min_w(px(160.)).max_h(px(320.)).scrollable(true);
                                 names.iter().enumerate().fold(menu, |menu, (i, name)| {
@@ -878,7 +898,8 @@ impl EmailView {
                     .flex()
                     .items_center()
                     .child(self.due.clone())
-                    .child(div().flex_none().child(self.due_calendar.clone())),
+                    .child(div().flex_none().child(self.due_calendar.clone()))
+                    .child(self.marker(Field::Due, cx)),
             )
             .child(hint(due_hint))
             .child(
@@ -891,71 +912,67 @@ impl EmailView {
             )
             .child(
                 self.boxed(self.estimate.focus_handle(cx).is_focused(window))
-                    .child(self.estimate.clone()),
+                    .child(self.estimate.clone())
+                    .child(self.marker(Field::Estimate, cx)),
             )
             .child(hint(est_hint));
         let files = (!loaded.email.files.is_empty()).then(|| {
-            div().flex().gap_3().child(self.label("Files")).child(
-                self.boxed(files_focused)
-                    .key_context(FILES_CONTEXT)
-                    .track_focus(&self.files_focus)
-                    .on_action(cx.listener(Self::up))
-                    .on_action(cx.listener(Self::down))
-                    .on_action(cx.listener(Self::toggle))
+            let rows = loaded.email.files.iter().enumerate().map(|(i, f)| {
+                let on = loaded.include[i];
+                let row = div()
+                    .text_size(px(12.))
                     .flex()
-                    .flex_col()
-                    .children(loaded.email.files.iter().enumerate().map(|(i, f)| {
-                        let on = loaded.include[i];
-                        let row = div()
-                            .text_size(px(12.))
-                            .flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .ellipsize()
-                                    .when(!on, |d| d.text_color(theme.faint))
-                                    .child(f.name.clone()),
-                            )
-                            .child(div().flex_none().text_color(theme.faint).child(format!(
-                                "{}{}",
-                                if f.inline { "inline · " } else { "" },
-                                human_size(f.bytes.len())
-                            )));
+                    .gap_2()
+                    .child(
                         div()
-                            .px_1()
-                            .py(px(2.))
-                            .rounded(px(4.))
-                            .when(files_focused && i == loaded.file_cursor, |d| {
-                                d.bg(theme.row_selected)
-                            })
-                            .child(
-                                Checkbox::new(("file", i))
-                                    .small()
-                                    .w_full()
-                                    .tab_stop(false)
-                                    .checked(on)
-                                    .accessibility_label(f.name.clone())
-                                    .child(row)
-                                    .on_change(cx.listener(move |this, on: &bool, window, cx| {
-                                        if let Some(l) = &mut this.loaded {
-                                            l.file_cursor = i;
-                                            l.include[i] = *on;
-                                        }
-                                        this.files_focus.focus(window, cx);
-                                        cx.notify();
-                                    })),
-                            )
-                    })),
-            )
+                            .flex_1()
+                            .min_w_0()
+                            .ellipsize()
+                            .when(!on, |d| d.text_color(theme.faint))
+                            .child(f.name.clone()),
+                    )
+                    .child(div().flex_none().text_color(theme.faint).child(format!(
+                        "{}{}",
+                        if f.inline { "inline · " } else { "" },
+                        human_size(f.bytes.len())
+                    )));
+                Checkbox::new(("file", i))
+                    .small()
+                    .w_full()
+                    .tab_stop(false)
+                    .checked(on)
+                    .accessibility_label(f.name.clone())
+                    .child(row)
+                    .on_change(cx.listener(move |this, on: &bool, window, cx| {
+                        if let Some(l) = &mut this.loaded {
+                            l.file_cursor = i;
+                            l.include[i] = *on;
+                        }
+                        this.files_focus.focus(window, cx);
+                        cx.notify();
+                    }))
+            });
+            let current = files_focused.then_some(loaded.file_cursor);
+            let boxed = self
+                .boxed(files_focused)
+                .key_context(FILES_CONTEXT)
+                .on_action(cx.listener(Self::up))
+                .on_action(cx.listener(Self::down))
+                .on_action(cx.listener(Self::toggle));
+            div().flex().gap_3().child(self.label("Files")).child(file_list(
+                boxed,
+                &self.files_focus,
+                rows.collect(),
+                current,
+                self.reveal.clone(),
+                theme,
+            ))
         });
 
-        div()
+        let form = div()
             .id("form")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
             .p_4()
             .flex()
             .flex_col()
@@ -968,23 +985,112 @@ impl EmailView {
             .child(project)
             .children(list)
             .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(self.label("Task"))
-                    .child(self.boxed(name_focused).child(self.name.clone())),
+                div().flex().gap_3().child(self.label("Task")).child(
+                    self.boxed(name_focused)
+                        .child(self.name.clone())
+                        .child(self.marker(Field::Name, cx)),
+                ),
             )
             .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(self.label("Description"))
-                    .child(self.boxed(desc_focused).child(self.description.clone())),
+                div().flex().gap_3().child(self.label("Description")).child(
+                    self.boxed(desc_focused)
+                        .child(self.description.clone())
+                        .child(self.marker(Field::Description, cx)),
+                ),
             )
             .child(schedule)
-            .children(files)
-            .into_any_element()
+            .children(files);
+        self.reveal.area(form, 0, window).into_any_element()
     }
+}
+
+/// The project search `field`, the `chosen` project and the `matches` to pick
+/// from with the arrow keys while the keyboard stays in `input`.
+#[allow(clippy::too_many_arguments)]
+fn project_picker(
+    input: &Entity<TextInput>,
+    field: impl IntoElement,
+    chosen: impl IntoElement,
+    matches: Vec<String>,
+    highlighted: usize,
+    reveal: Reveal,
+    theme: Theme,
+    cx: &App,
+) -> impl IntoElement {
+    let browsing = input.read(cx).focus_lent();
+    let options = matches.into_iter().enumerate().map(|(i, label)| {
+        let selected = i == highlighted;
+        let spoken = label.clone();
+        div()
+            .id(i)
+            .role(Role::ListBoxOption)
+            // While typing, the best match is read out (its value is); the
+            // arrow keys take VoiceOver to the option.
+            .map(|d| {
+                if selected && !browsing {
+                    d.aria_value(spoken).live()
+                } else {
+                    d.aria_label(spoken)
+                }
+            })
+            .when(selected && browsing, |d| {
+                d.aria_active_descendant().child(reveal.marker(&input.focus_handle(cx), i + 1))
+            })
+            .aria_selected(selected)
+            .px_2()
+            .py(px(2.))
+            .rounded(px(4.))
+            .ellipsize()
+            .text_size(px(12.))
+            .when(selected, |d| d.bg(theme.row_selected))
+            .child(label)
+    });
+    let options = (options.len() > 0).then(|| {
+        div()
+            .id("project-options")
+            .role(Role::ListBox)
+            .aria_label("Projects")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(options)
+    });
+    div()
+        .id("project-picker")
+        .passes_focus()
+        // See `TextInput::lend_focus`.
+        .when(browsing, |d| d.track_focus(&input.focus_handle(cx)))
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(field)
+        .child(chosen)
+        .children(options)
+}
+
+/// The files in `boxed`, which has the keyboard; `current` is the one the arrow
+/// keys are at while it does.
+fn file_list(
+    boxed: gpui::Div,
+    focus: &FocusHandle,
+    files: Vec<Checkbox>,
+    current: Option<usize>,
+    reveal: Reveal,
+    theme: Theme,
+) -> impl IntoElement {
+    boxed.id("files").passes_focus().track_focus(focus).flex().flex_col().children(
+        files.into_iter().enumerate().map(move |(i, file)| {
+            let current = current == Some(i);
+            div()
+                .px_1()
+                .py(px(2.))
+                .rounded(px(4.))
+                .when(current, |d| d.bg(theme.row_selected).child(reveal.marker(focus, i)))
+                .child(file.when(current, |f| f.aria_active_descendant()))
+        }),
+    )
 }
 
 /// Today's local day number.
@@ -1107,7 +1213,15 @@ impl Render for EmailView {
                     .border_color(theme.border)
                     .bg(theme.surface)
                     .text_size(px(12.))
-                    .child(div().min_w_0().ellipsize().text_color(color).child(status))
+                    .child(
+                        div()
+                            .id("status")
+                            .announces(status.clone())
+                            .min_w_0()
+                            .ellipsize()
+                            .text_color(color)
+                            .child(status),
+                    )
                     .child(
                         div()
                             .flex_none()
@@ -1152,5 +1266,170 @@ impl AppModel {
             self.start(id, cx);
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    struct Picker {
+        input: Entity<TextInput>,
+        highlighted: usize,
+        reveal: Reveal,
+    }
+
+    impl Render for Picker {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            project_picker(
+                &self.input,
+                self.input.clone(),
+                div(),
+                vec!["Website · Acme".into(), "App · Acme".into()],
+                self.highlighted,
+                self.reveal.clone(),
+                Theme::for_appearance(gpui::WindowAppearance::Light),
+                cx,
+            )
+        }
+    }
+
+    fn tree(cx: &mut VisualTestContext) -> Value {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let json = cx.update(|window, _| window.debug_a11y_tree_json()).unwrap();
+        serde_json::from_str(&json).unwrap()
+    }
+
+    /// The options are read: the best match while typing, and the one the
+    /// arrow keys go to.
+    #[gpui::test]
+    fn voiceover_reads_the_project_options(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::kit::bind_keys(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let colors = input_colors(&Theme::for_appearance(gpui::WindowAppearance::Light));
+            let input = cx.new(|cx| TextInput::new("Search projects…", colors, cx).search());
+            input.focus_handle(cx).focus(window, cx);
+            Picker { input, highlighted: 0, reveal: Reveal::default() }
+        });
+        cx.simulate_accessibility_activation();
+
+        let typing = tree(cx);
+        let options: Vec<&Value> = typing["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|n| &n["aria"])
+            .filter(|a| a["role"] == "ListBoxOption")
+            .collect();
+        assert_eq!(options.len(), 2, "{typing:#}");
+        assert!(options.iter().any(|o| o["value"] == "Website · Acme"), "{typing:#}");
+        assert!(options.iter().any(|o| o["label"] == "App · Acme"), "{typing:#}");
+        assert!(typing["active_descendant_focus"].is_null());
+
+        view.update(cx, |v, cx| {
+            v.highlighted = 1;
+            v.input.update(cx, |i, cx| i.lend_focus(cx));
+            cx.notify();
+        });
+        let browsing = tree(cx);
+        let row = browsing["active_descendant_focus"].as_str().expect("the option is focused");
+        assert_eq!(browsing["nodes"][row]["aria"]["label"], "App · Acme");
+
+        // Leaving the field gives it its focus back.
+        view.update(cx, |v, cx| v.input.update(cx, |i, cx| i.reclaim_focus(cx)));
+        assert!(tree(cx)["active_descendant_focus"].is_null());
+    }
+
+    struct Files {
+        focus: FocusHandle,
+        current: usize,
+        reveal: Reveal,
+    }
+
+    impl Render for Files {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let file = |i: usize, name: &'static str, on| {
+                Checkbox::new(("file", i)).checked(on).accessibility_label(name)
+            };
+            file_list(
+                div(),
+                &self.focus,
+                vec![file(0, "brief.pdf", true), file(1, "logo.png", false)],
+                self.focus.is_focused(window).then_some(self.current),
+                self.reveal.clone(),
+                Theme::for_appearance(gpui::WindowAppearance::Light),
+            )
+        }
+    }
+
+    /// The list has the keyboard; VoiceOver goes to the file the arrows are at.
+    #[gpui::test]
+    fn voiceover_follows_the_arrow_keys_through_the_files(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            Files { focus, current: 0, reveal: Reveal::default() }
+        });
+        cx.simulate_accessibility_activation();
+        for (current, name, on) in [(0, "brief.pdf", "True"), (1, "logo.png", "False")] {
+            view.update(cx, |v, cx| {
+                v.current = current;
+                cx.notify();
+            });
+            let tree = tree(cx);
+            let file = tree["active_descendant_focus"].as_str().expect("a file is focused");
+            let file = &tree["nodes"][file]["aria"];
+            assert_eq!(file["role"], "CheckBox", "{file:#}");
+            assert_eq!(file["label"], name);
+            assert_eq!(file["toggled"], on, "{file:#}");
+        }
+    }
+
+    struct ManyFiles(Files);
+
+    impl Render for ManyFiles {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let list = file_list(
+                div(),
+                &self.0.focus,
+                (0..25_usize).map(|i| Checkbox::new(("file", i)).label("brief.pdf")).collect(),
+                Some(self.0.current),
+                self.0.reveal.clone(),
+                Theme::for_appearance(gpui::WindowAppearance::Light),
+            );
+            let form = div().id("form").size_full().child(list);
+            div().h(px(200.)).child(self.0.reveal.area(form, 0, window))
+        }
+    }
+
+    /// The whole list has the focus, so it is the current file that is
+    /// scrolled to.
+    #[gpui::test]
+    fn the_arrow_keys_scroll_to_the_current_file(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            ManyFiles(Files { focus, current: 0, reveal: Reveal::default() })
+        });
+        let mut offset_at = |current| {
+            view.update(cx, |v, cx| {
+                v.0.current = current;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| v.0.reveal.offset())
+        };
+        assert_eq!(offset_at(0), px(0.));
+        let middle = offset_at(12);
+        assert!(middle < px(0.));
+        assert!(offset_at(24) < middle);
+        assert_eq!(offset_at(0), px(0.));
     }
 }

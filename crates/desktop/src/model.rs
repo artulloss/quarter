@@ -38,7 +38,7 @@ use crate::palette::PaletteView;
 use crate::reminder::{Backdate, PickerRequest};
 use crate::review_ai::{next_week, week_start};
 use crate::settings::{self, Settings};
-use crate::settings_view::SettingsView;
+use crate::settings_view::{Leave, SettingsView};
 use crate::task_view::TaskView;
 
 /// Wall-clock vs monotonic disagreement that counts as a clock adjustment.
@@ -110,8 +110,13 @@ pub struct AppModel {
     task_window: Option<WindowHandle<TaskView>>,
     email_window: Option<WindowHandle<EmailView>>,
     onboarding: Option<WindowHandle<OnboardingView>>,
+    /// The last normal window closed under the open palette: leave the Dock
+    /// and give the focus back once the palette closes too.
+    hide_after_palette: bool,
     /// Windows asked for but not open yet: gpui opens them in a later task.
     opening: Vec<OpeningWindow>,
+    /// Opens the picker once setup has shown that the shortcut worked.
+    palette_soon: Option<gpui::Task<()>>,
     pub(crate) work: crate::sync::Work,
     pub(crate) updater: crate::update::Updater,
     /// AI backend; `None` when AI is off or not set up.
@@ -197,7 +202,9 @@ impl AppModel {
             task_window: None,
             email_window: None,
             onboarding: None,
+            hide_after_palette: false,
             opening: Vec::new(),
+            palette_soon: None,
             work: Default::default(),
             updater: crate::update::Updater::new(),
             ai: None,
@@ -710,7 +717,8 @@ impl AppModel {
 
     // ---- Review ----------------------------------------------------------------------
 
-    /// Changes billable time and note. Returns `false` if the session can't
+    /// Changes billable time, note and, with `billable`, whether the entry is
+    /// billable (`None` keeps what it has). Returns `false` if the session can't
     /// be edited right now (a request for it is in flight). An edit of a sent
     /// session is staged until submitted, or sent straight away with
     /// auto-submit on.
@@ -719,10 +727,11 @@ impl AppModel {
         id: i64,
         billable_ms: Millis,
         note: &str,
+        billable: Option<bool>,
         cx: &mut Context<Self>,
     ) -> bool {
         let release = self.settings.auto_submit;
-        let ok = self.store.edit_session(id, billable_ms, note, release).unwrap_or(false);
+        let ok = self.store.edit_entry(id, billable_ms, note, billable, release).unwrap_or(false);
         self.reload_sessions();
         if ok {
             self.pump_outbox(cx);
@@ -995,15 +1004,32 @@ impl AppModel {
     pub fn handle_event(&mut self, event: PlatformEvent, cx: &mut Context<Self>) {
         match event {
             PlatformEvent::BusyChanged(busy) => self.integration.set_busy(busy),
-            PlatformEvent::AccessibilityChanged => self.integration.refresh_animation(),
+            PlatformEvent::AccessibilityChanged => {
+                self.integration.refresh_animation();
+                crate::motion::refresh_reduced(cx);
+            }
             PlatformEvent::TogglePalette => {
                 if self.palette_window_alive(cx) || self.opening.contains(&OpeningWindow::Palette) {
                     self.close_palette(cx);
-                } else {
-                    self.open_palette(cx);
+                } else if self.palette_soon.is_none() {
+                    let wait = self.try_from_setup(true, cx);
+                    if wait.is_zero() {
+                        self.open_palette(cx);
+                        return;
+                    }
+                    self.palette_soon = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(wait).await;
+                        let _ = this.update(cx, |m, cx| {
+                            m.palette_soon = None;
+                            m.open_palette(cx);
+                        });
+                    }));
                 }
             }
-            PlatformEvent::OpenPalette => self.open_palette(cx),
+            PlatformEvent::OpenPalette => {
+                self.try_from_setup(false, cx);
+                self.open_palette(cx);
+            }
             PlatformEvent::StopTimer => self.stop(cx),
             PlatformEvent::OpenCurrentTask => {
                 if let TimerState::Running(active) = self.tracker.state() {
@@ -1013,8 +1039,16 @@ impl AppModel {
             PlatformEvent::ShowHistory => self.open_history(cx),
             PlatformEvent::ShowSettings => self.open_settings(cx),
             PlatformEvent::ImportEmail => self.open_email(None, cx),
-            PlatformEvent::UpdateMenu => self.update_menu_chosen(cx),
+            PlatformEvent::UpdateMenu => {
+                let ready = matches!(self.updater.state, crate::update::UpdateState::Ready { .. });
+                if !(ready && self.settings_hold(Leave::Update, cx)) {
+                    self.update_menu_chosen(cx);
+                }
+            }
             PlatformEvent::Quit => {
+                if self.settings_hold(Leave::Quit, cx) {
+                    return;
+                }
                 // Changes to sent entries that were never submitted would be
                 // easy to forget: the first Quit shows them instead.
                 let pending = self.store.unsubmitted_changes(self.provider_key()).unwrap_or(0);
@@ -1079,6 +1113,7 @@ impl AppModel {
     }
 
     fn open_palette_with(&mut self, request: Option<PickerRequest>, cx: &mut Context<Self>) {
+        self.palette_soon = None;
         if self.opening.contains(&OpeningWindow::Palette) {
             return;
         }
@@ -1117,7 +1152,8 @@ impl AppModel {
             is_minimizable: false,
             // Blur whatever is behind the palette, like Spotlight. The
             // palette paints translucent fills over it (`palette::glass`).
-            #[cfg(target_os = "macos")]
+            // In the web demo the page does the blurring (website/src/mac.css).
+            #[cfg(any(target_os = "macos", target_family = "wasm"))]
             window_background: gpui::WindowBackgroundAppearance::Blurred,
             ..Default::default()
         };
@@ -1129,6 +1165,10 @@ impl AppModel {
         cx.defer(move |cx| {
             let view_model = model.clone();
             let opening = cx.open_window(options, move |window, cx| {
+                // The picker opens and redraws too often to always pay for it.
+                if crate::a11y::voice_over_running() {
+                    crate::a11y::wake_panel(window, cx);
+                }
                 cx.new(|cx| PaletteView::new(view_model, request, opened_at, bench, window, cx))
             });
             when_open(opening, cx, move |result, cx| match result {
@@ -1143,10 +1183,12 @@ impl AppModel {
                     if !wanted {
                         let _ = handle.update(cx, |_, window, _| window.remove_window());
                     }
+                    Self::tried_from_setup(&model, true, cx);
                 }
                 Err(e) => {
                     model.update(cx, |m, _| m.finish_opening(OpeningWindow::Palette));
                     eprintln!("quarter: failed to open palette: {e}");
+                    Self::tried_from_setup(&model, false, cx);
                 }
             });
         });
@@ -1348,6 +1390,8 @@ impl AppModel {
             cx.activate(true);
             return;
         }
+        // `centered` keeps it within the display's usable area. The rows scroll,
+        // so a short window still shows Save.
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -1362,8 +1406,8 @@ impl AppModel {
             focus: true,
             show: true,
             kind: WindowKind::Normal,
-            is_resizable: false,
             is_minimizable: true,
+            window_min_size: Some(size(px(600.), px(320.))),
             ..Default::default()
         };
         let model = cx.entity();
@@ -1391,6 +1435,26 @@ impl AppModel {
                 }
             });
         });
+    }
+
+    /// Whether Settings has unsaved changes and asks about them first. It goes
+    /// on with `leave` by itself once they are saved or discarded.
+    fn settings_hold(&mut self, leave: Leave, cx: &mut Context<Self>) -> bool {
+        let held = self.settings_window.is_some_and(|handle| {
+            handle
+                .update(cx, |view, window, cx| {
+                    let held = view.hold(leave, window, cx);
+                    if held {
+                        window.activate_window();
+                    }
+                    held
+                })
+                .unwrap_or(false)
+        });
+        if held {
+            cx.activate(true);
+        }
+        held
     }
 
     pub fn settings_closed(&mut self, cx: &mut Context<Self>) {
@@ -1445,7 +1509,18 @@ impl AppModel {
             // a fragile AppKit path (spurious key-status events).
             cx.activate(true);
             if let Some(settings) = model.read(cx).settings_window {
-                let _ = settings.update(cx, |_, window, _| window.remove_window());
+                let held = settings.update(cx, |view, window, cx| {
+                    let held = view.hold(Leave::Setup, window, cx);
+                    if !held {
+                        window.remove_window();
+                    }
+                    held
+                });
+                if held.unwrap_or(false) {
+                    // Setup opens once the unsaved changes are dealt with.
+                    model.update(cx, |m, _| m.finish_opening(OpeningWindow::Onboarding));
+                    return;
+                }
             }
             let view_model = model.clone();
             let opening = open_titled(cx, options, move |window, cx| {
@@ -1466,6 +1541,23 @@ impl AppModel {
                 }
             });
         });
+    }
+
+    /// The picker was asked for, by its shortcut or from the menu bar. On its
+    /// last step setup asks for just that, and may want to be seen first: this
+    /// returns for how long.
+    fn try_from_setup(&mut self, by_shortcut: bool, cx: &mut Context<Self>) -> Duration {
+        self.onboarding
+            .and_then(|handle| handle.update(cx, |view, _, cx| view.trying(by_shortcut, cx)).ok())
+            .unwrap_or_default()
+    }
+
+    /// The picker opened, or failed to. Setup reads the model, so this must
+    /// run outside its updates.
+    fn tried_from_setup(model: &Entity<Self>, opened: bool, cx: &mut App) {
+        if let Some(handle) = model.read(cx).onboarding {
+            let _ = handle.update(cx, |view, window, cx| view.tried(opened, window, cx));
+        }
     }
 
     pub fn onboarding_closed(&mut self, cx: &mut Context<Self>) {
@@ -1490,9 +1582,23 @@ impl AppModel {
     /// normal windows is still open or the palette (which never activated
     /// us) is up.
     pub(crate) fn hide_if_no_windows(&mut self, cx: &mut Context<Self>) {
+        let palette =
+            self.palette_window_alive(cx) || self.opening.contains(&OpeningWindow::Palette);
+        // Leaving the Dock deactivates the app, which would take the keyboard
+        // from the palette and so dismiss it.
+        self.hide_after_palette = palette && !self.has_normal_window();
+        if self.hide_after_palette {
+            return;
+        }
         self.sync_dock();
-        if !self.has_normal_window() && !self.palette_window_alive(cx) {
+        if !self.has_normal_window() {
             cx.hide();
+        }
+    }
+
+    pub(crate) fn palette_closed(&mut self, cx: &mut Context<Self>) {
+        if self.hide_after_palette {
+            self.hide_if_no_windows(cx);
         }
     }
 
@@ -1548,7 +1654,7 @@ fn when_open<V: 'static>(
 }
 
 /// `cx.open_window` that also applies the titlebar title once the window is
-/// open: gpui on Linux ignores it at creation, and the website demo's taskbar
+/// open: gpui on Linux ignores it at creation, and the website demo
 /// lists windows by title.
 fn open_titled<V: 'static + gpui::Render>(
     cx: &mut App,
@@ -1560,6 +1666,7 @@ fn open_titled<V: 'static + gpui::Render>(
         if let Some(title) = &title {
             window.set_window_title(title);
         }
+        crate::a11y::wake(window);
         build(window, cx)
     })
 }

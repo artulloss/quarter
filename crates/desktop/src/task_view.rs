@@ -124,8 +124,11 @@ impl TaskView {
         cx: &mut Context<Self>,
     ) -> Self {
         let theme = Theme::for_appearance(window.appearance());
-        let composer =
-            cx.new(|cx| TextInput::new("Write a comment…", input_colors(&theme), cx).multiline());
+        let composer = cx.new(|cx| {
+            TextInput::new("Write a comment…", input_colors(&theme), cx)
+                .multiline()
+                .labelled("Comment")
+        });
         composer.focus_handle(cx).focus(window, cx);
         let (name, project) = model.read(cx).task_label(task);
         let release_model = model.clone();

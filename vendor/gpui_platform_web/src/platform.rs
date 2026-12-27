@@ -7,7 +7,7 @@ use crate::keyboard::WebKeyboardLayout;
 use crate::text_system::WebTextSystem;
 use crate::window::WebWindow;
 use anyhow::Result;
-use futures::channel::oneshot;
+use futures::{FutureExt as _, channel::oneshot};
 use gpui::{
     Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardEntry, ClipboardItem,
     ClipboardReadError, ClipboardString, CursorStyle, DummyKeyboardMapper, ForegroundExecutor,
@@ -16,7 +16,7 @@ use gpui::{
     PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, ThermalState, WindowAppearance,
     WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
-use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
+use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuBackend, WgpuContext, wgpu};
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
@@ -304,6 +304,28 @@ async fn initialize_graphics(
     }
 }
 
+/// QUARTER PATCH: the graphics a window after the first draws with. With WebGPU
+/// all windows share one device. A WebGL2 device can only draw to the canvas its
+/// context belongs to, so there each window gets a device of its own.
+fn graphics_for_new_canvas(
+    shared: &WgpuContext,
+    canvas: &web_sys::HtmlCanvasElement,
+) -> anyhow::Result<(WgpuContext, wgpu::Surface<'static>)> {
+    if shared.backend() == WgpuBackend::Gl {
+        // Nothing in WebGL2 setup waits for the browser: the future is async
+        // only for WebGPU's sake, so one poll finishes it.
+        let PreparedWebGraphics { context, surface } =
+            WgpuContext::new_web(canvas, WebBackendPreference::WebGl)
+                .now_or_never()
+                .ok_or_else(|| anyhow::anyhow!("WebGL2 initialization did not finish at once"))??;
+        return Ok((context, surface));
+    }
+    let surface = shared
+        .instance
+        .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))?;
+    Ok((shared.clone(), surface))
+}
+
 impl Platform for WebPlatform {
     fn platform_info(&self) -> gpui::PlatformInfo {
         self.platform_info
@@ -396,25 +418,20 @@ impl Platform for WebPlatform {
         }
 
         let context_ref = self.wgpu_context.borrow();
-        let context = context_ref
+        let shared_context = context_ref
             .as_ref()
             .ok_or(WebWindowError::GraphicsInitializationPending)?;
         // The first window takes the canvas that graphics started with.
-        let (canvas, surface) = match self.prepared_window.borrow_mut().take() {
-            Some(prepared) => (prepared.canvas, prepared.surface),
+        let (canvas, context, surface) = match self.prepared_window.borrow_mut().take() {
+            Some(prepared) => (prepared.canvas, shared_context.clone(), prepared.surface),
             None => {
                 let canvas = WebWindow::prepare_canvas(&self.browser_window)?;
-                match context
-                    .instance
-                    .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
-                {
-                    Ok(surface) => (canvas, surface),
+                match graphics_for_new_canvas(shared_context, &canvas) {
+                    Ok((context, surface)) => (canvas, context, surface),
                     Err(error) => {
                         let element: &web_sys::Element = canvas.as_ref();
                         element.remove();
-                        return Err(anyhow::anyhow!(
-                            "Failed to create a surface for a new window: {error}"
-                        ));
+                        return Err(error.context("Failed to start graphics for a new window"));
                     }
                 }
             }
@@ -424,7 +441,7 @@ impl Platform for WebPlatform {
         let window = WebWindow::new(
             handle,
             params,
-            context,
+            &context,
             canvas,
             surface,
             self.browser_window.clone(),

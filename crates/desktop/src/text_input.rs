@@ -5,7 +5,7 @@
 //! This is a trimmed adaptation of GPUI's own `examples/input.rs` (Apache-2.0):
 //! IME composition via `EntityInputHandler`, keyboard editing and selection,
 //! mouse click/drag selection (double-click selects a word, triple-click all),
-//! clipboard, undo and redo. Cursor movement uses `char` boundaries rather than grapheme clusters (adequate for a search box,
+//! clipboard, undo and redo, and its text and caret for VoiceOver. Cursor movement uses `char` boundaries rather than grapheme clusters (adequate for a search box,
 //! avoids an extra dependency).
 
 use std::ops::Range;
@@ -14,9 +14,9 @@ use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, ShapedLine, SharedString, Style, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
-    relative, size,
+    MouseUpEvent, PaintQuad, Pixels, Role, ShapedLine, SharedString, Style, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, WrappedLine, accesskit, actions, div, fill, point,
+    prelude::*, px, relative, size,
 };
 
 actions!(
@@ -138,6 +138,8 @@ pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
+    /// What VoiceOver calls the field; the placeholder when there is none.
+    label: Option<SharedString>,
     selected_range: Range<usize>,
     /// The cursor is at `selected_range.start` (selection grew leftwards).
     selection_reversed: bool,
@@ -153,6 +155,10 @@ pub struct TextInput {
     pub masked: bool,
     /// Wraps, keeps line breaks, and grows with its content.
     pub multiline: bool,
+    /// VoiceOver calls it a search field.
+    search: bool,
+    /// See [`Self::lend_focus`].
+    lent: bool,
     /// Multi-line layout of the last frame: (byte start, paragraph, y).
     last_lines: Vec<(usize, WrappedLine, Pixels)>,
     /// Height the content needed in the last frame (multi-line).
@@ -184,6 +190,7 @@ impl TextInput {
             focus_handle: cx.focus_handle(),
             content: SharedString::default(),
             placeholder: placeholder.into(),
+            label: None,
             selected_range: 0..0,
             selection_reversed: false,
             is_selecting: false,
@@ -194,6 +201,8 @@ impl TextInput {
             colors,
             masked: false,
             multiline: false,
+            search: false,
+            lent: false,
             last_lines: Vec::new(),
             content_height: None,
             line_height: None,
@@ -209,6 +218,41 @@ impl TextInput {
     pub fn masked(mut self) -> Self {
         self.masked = true;
         self
+    }
+
+    pub fn search(mut self) -> Self {
+        self.search = true;
+        self
+    }
+
+    /// Names the field for VoiceOver, like the label drawn next to it.
+    pub fn labelled(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// For a list picked from with the arrow keys while the keyboard stays
+    /// here: until the caret moves again, this field no longer says it is
+    /// focused, so that a row can (`aria_active_descendant`). Otherwise
+    /// VoiceOver takes the arrows for the caret's and reads this field's text,
+    /// "new line" when it is empty. An ancestor has to track this field's focus
+    /// handle while [`Self::focus_lent`].
+    pub fn lend_focus(&mut self, cx: &mut Context<Self>) {
+        self.lent = true;
+        cx.notify();
+    }
+
+    /// Ends [`Self::lend_focus`] without an edit, when the keyboard leaves the
+    /// field or the list changes.
+    pub fn reclaim_focus(&mut self, cx: &mut Context<Self>) {
+        if self.lent {
+            self.lent = false;
+            cx.notify();
+        }
+    }
+
+    pub fn focus_lent(&self) -> bool {
+        self.lent
     }
 
     pub fn text(&self) -> &str {
@@ -229,6 +273,15 @@ impl TextInput {
     pub fn replace_all(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.content.as_ref() != text {
             self.replace_range(0..self.content.len(), text, cx);
+        }
+    }
+
+    /// Text put in by VoiceOver or dictation: kept to one line like a paste.
+    fn set_spoken_value(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.multiline {
+            self.replace_all(text, cx);
+        } else {
+            self.replace_all(&text.replace(['\r', '\n'], " "), cx);
         }
     }
 
@@ -258,6 +311,7 @@ impl TextInput {
     fn set_content(&mut self, content: String, cursor: usize, cx: &mut Context<Self>) {
         self.content = content.into();
         self.selected_range = cursor..cursor;
+        self.lent = false;
         self.selection_reversed = false;
         cx.emit(InputChanged);
         cx.notify();
@@ -324,6 +378,7 @@ impl TextInput {
     }
 
     fn restore(&mut self, to: Snapshot, cx: &mut Context<Self>) {
+        self.lent = false;
         self.content = to.content;
         self.selected_range = to.selected_range;
         self.selection_reversed = to.selection_reversed;
@@ -360,6 +415,7 @@ impl TextInput {
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
+        self.lent = false;
         self.selection_reversed = false;
         cx.notify();
     }
@@ -371,6 +427,7 @@ impl TextInput {
 
     /// Moves the caret to `offset`, keeping the selection's anchor.
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.lent = false;
         if self.selection_reversed {
             self.selected_range.start = offset;
         } else {
@@ -425,6 +482,7 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.lent = false;
         window.focus(&self.focus_handle, cx);
         let ix = self.index_for_mouse(event.position, self.lh(window));
         match event.click_count {
@@ -532,6 +590,7 @@ impl TextInput {
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.lent = false;
         self.selected_range = 0..self.content.len();
         self.selection_reversed = false;
         cx.notify();
@@ -811,6 +870,7 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.lent = false;
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -882,12 +942,41 @@ impl Focusable for TextInput {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let role = match () {
+            _ if self.masked => Role::PasswordInput,
+            _ if self.multiline => Role::MultilineTextInput,
+            _ if self.search => Role::SearchInput,
+            _ => Role::TextInput,
+        };
+        let caret = if self.selection_reversed {
+            (self.selected_range.end, self.selected_range.start)
+        } else {
+            (self.selected_range.start, self.selected_range.end)
+        };
+        // Never what a masked field holds, nor how long it is.
+        let spoken = (window.is_a11y_active() && !self.masked).then(|| self.content.clone());
         div()
+            .id("text-input")
+            .role(role)
+            .aria_label(self.label.clone().unwrap_or_else(|| self.placeholder.clone()))
+            .aria_placeholder(self.placeholder.clone())
+            .when_some(spoken, |d, text| {
+                d.aria_value(text.clone())
+                    .a11y_synthetic_children(move |node| push_text_runs(node, &text, caret))
+            })
+            .on_a11y_action(accesskit::Action::SetValue, {
+                let input = cx.weak_entity();
+                move |data, _, cx| {
+                    if let Some(accesskit::ActionData::Value(text)) = data {
+                        input.update(cx, |input, cx| input.set_spoken_value(text, cx)).ok();
+                    }
+                }
+            })
             .flex()
             .flex_1()
             .key_context(if self.multiline { "TextInput MultilineInput" } else { CONTEXT })
-            .track_focus(&self.focus_handle)
+            .when(!self.lent, |d| d.track_focus(&self.focus_handle))
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_action(cx.listener(Self::backspace))
@@ -921,8 +1010,93 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::doc_end))
             .on_action(cx.listener(Self::select_doc_start))
             .on_action(cx.listener(Self::select_doc_end))
-            .child(TextElement { input: cx.entity() })
+            .child(
+                // Without an id it has the keyboard but not VoiceOver's focus.
+                div()
+                    .flex()
+                    .flex_1()
+                    .when(self.lent, |d| d.track_focus(&self.focus_handle))
+                    .child(TextElement { input: cx.entity() }),
+            )
     }
+}
+
+/// A stretch of a field's text as VoiceOver reads it: AccessKit counts the
+/// characters of a run in a `u8`, and a run ends with its line.
+#[derive(Debug, Default, PartialEq)]
+struct SpokenRun {
+    bytes: Range<usize>,
+    /// UTF-8 length of each character. Characters are what the caret moves by.
+    lengths: Vec<u8>,
+    /// Characters that start a word, except the first of the text.
+    words: Vec<u8>,
+}
+
+/// The runs of `text`. The last one is never closed by a line break, so there
+/// is always one for a caret at the end.
+fn spoken_runs(text: &str) -> Vec<SpokenRun> {
+    let mut runs = vec![SpokenRun::default()];
+    let mut after_space = false;
+    for (at, ch) in text.char_indices() {
+        let full = runs.last().is_none_or(|r| {
+            r.lengths.len() == usize::from(u8::MAX) || text[r.bytes.clone()].ends_with('\n')
+        });
+        if full {
+            runs.push(SpokenRun { bytes: at..at, ..SpokenRun::default() });
+        }
+        let Some(run) = runs.last_mut() else { break };
+        if after_space && !ch.is_whitespace() {
+            run.words.push(run.lengths.len() as u8);
+        }
+        after_space = ch.is_whitespace();
+        run.lengths.push(ch.len_utf8() as u8);
+        run.bytes.end = at + ch.len_utf8();
+    }
+    if text.ends_with('\n') {
+        runs.push(SpokenRun { bytes: text.len()..text.len(), ..SpokenRun::default() });
+    }
+    runs
+}
+
+/// The run and the character in it at byte `offset`; at the end of a run, the
+/// start of the next.
+fn spoken_position(runs: &[SpokenRun], text: &str, offset: usize) -> (usize, usize) {
+    let run = runs.iter().rposition(|r| r.bytes.start <= offset).unwrap_or(0);
+    let start = runs.get(run).map_or(0, |r| r.bytes.start);
+    (run, text[start..offset].chars().count())
+}
+
+/// Gives VoiceOver a field's text and its selection, as byte offsets of where
+/// it started and where the caret is.
+fn push_text_runs(
+    node: &mut gpui::A11ySubtreeBuilder,
+    text: &str,
+    (anchor, focus): (usize, usize),
+) {
+    let runs = spoken_runs(text);
+    let ids: Vec<_> = (0..runs.len()).map(|ix| node.synthetic_node_id(("run", ix))).collect();
+    let position = |offset| {
+        let (run, character_index) = spoken_position(&runs, text, offset);
+        accesskit::TextPosition { node: ids[run], character_index }
+    };
+    let selection = accesskit::TextSelection { anchor: position(anchor), focus: position(focus) };
+    let same_line =
+        |ix: usize| ix + 1 < runs.len() && !text[runs[ix].bytes.clone()].ends_with('\n');
+    for (ix, run) in runs.iter().enumerate() {
+        let mut child = accesskit::Node::new(Role::TextRun);
+        child.set_text_direction(accesskit::TextDirection::LeftToRight);
+        child.set_value(&text[run.bytes.clone()]);
+        child.set_character_lengths(run.lengths.as_slice());
+        child.set_word_starts(run.words.as_slice());
+        if same_line(ix) {
+            child.set_next_on_line(ids[ix + 1]);
+        }
+        if ix > 0 && same_line(ix - 1) {
+            child.set_previous_on_line(ids[ix - 1]);
+        }
+        node.push_child(ids[ix], child);
+    }
+    node.parent_node().set_text_selection(selection);
 }
 
 /// Custom element: shapes the line once per frame and paints selection/cursor.
@@ -1668,6 +1842,45 @@ mod tests {
         assert_eq!(state(cx), ("a".to_string(), 1));
     }
 
+    /// What VoiceOver can read, as JSON.
+    fn spoken_tree(masked: bool, cx: &mut gpui::TestAppContext) -> String {
+        let colors = InputColors {
+            text: hsla(0., 0., 0., 1.),
+            placeholder: hsla(0., 0., 0.5, 1.),
+            cursor: cursor_color(),
+            selection: selection_color(),
+        };
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let mut input = TextInput::new("Paste it", colors, cx).labelled("API key");
+            input.masked = masked;
+            input.set_text("s3cret", cx);
+            input
+        });
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, _| window.debug_a11y_tree_json()).unwrap()
+    }
+
+    #[gpui::test]
+    fn masked_inputs_never_say_their_value(cx: &mut gpui::TestAppContext) {
+        let shown = spoken_tree(false, cx);
+        assert!(shown.contains("TextInput") && shown.contains("API key"));
+        assert!(shown.contains("s3cret"), "the check below would prove nothing: {shown}");
+        let masked = spoken_tree(true, cx);
+        assert!(masked.contains("PasswordInput") && masked.contains("API key"));
+        assert!(!masked.contains("s3cret") && !masked.contains(MASK), "{masked}");
+    }
+
+    #[test]
+    fn a_spoken_value_replaces_the_text() {
+        let mut f = fixture("old", false, 300.);
+        f.act(|i, _, cx| i.set_spoken_value("one\ntwo", cx));
+        f.act(|i, _, _| assert_eq!(i.text(), "one two"));
+        let mut f = fixture("old", true, 300.);
+        f.act(|i, _, cx| i.set_spoken_value("one\ntwo", cx));
+        f.act(|i, _, _| assert_eq!(i.text(), "one\ntwo"));
+    }
+
     #[test]
     fn masked_inputs_keep_no_history() {
         let mut f = fixture("", false, 400.);
@@ -1675,6 +1888,36 @@ mod tests {
         assert_eq!(f.type_text("key"), "key");
         assert!(f.read(|i| i.history.undo.is_empty()));
         assert_eq!(f.undo(), "key");
+    }
+
+    #[test]
+    fn spoken_runs_cover_the_text() {
+        let text = format!("héllo wörld\n{}\n", "a".repeat(300));
+        let runs = spoken_runs(&text);
+        // The long line needs two runs, and the caret one after the last break.
+        assert_eq!(runs.iter().map(|r| r.lengths.len()).collect::<Vec<_>>(), [12, 255, 46, 0]);
+        let mut end = 0;
+        for run in &runs {
+            assert_eq!(run.bytes.start, end);
+            end += run.lengths.iter().map(|l| usize::from(*l)).sum::<usize>();
+            assert_eq!(run.bytes.end, end);
+        }
+        assert_eq!(end, text.len());
+        assert_eq!(runs[0].words, [6]);
+        assert_eq!(runs[1].words, [0]);
+        assert_eq!(spoken_runs(""), [SpokenRun::default()]);
+    }
+
+    #[test]
+    fn spoken_caret_is_in_characters() {
+        let text = "héllo\nab";
+        let runs = spoken_runs(text);
+        assert_eq!(spoken_position(&runs, text, 0), (0, 0));
+        assert_eq!(spoken_position(&runs, text, "hé".len()), (0, 2));
+        assert_eq!(spoken_position(&runs, text, "héllo\n".len()), (1, 0));
+        assert_eq!(spoken_position(&runs, text, text.len()), (1, 2));
+        assert_eq!(spoken_position(&spoken_runs(""), "", 0), (0, 0));
+        assert_eq!(spoken_position(&spoken_runs("a\n"), "a\n", 2), (1, 0));
     }
 
     #[test]

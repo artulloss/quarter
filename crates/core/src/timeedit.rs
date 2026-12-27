@@ -86,6 +86,13 @@ pub enum Op {
         entries: Vec<i64>,
         note: Option<String>,
     },
+    /// Change when an entry started and ended. It stays the same entry, so one
+    /// already at the provider is updated there.
+    SetTimes {
+        entry: i64,
+        start: Millis,
+        end: Millis,
+    },
     SetNote {
         entry: i64,
         note: String,
@@ -440,6 +447,45 @@ fn apply(ctx: &Context<'_>, pieces: &mut Vec<Piece>, op: &Op) -> Result<(), Stri
                 locked: false,
             });
         }
+        Op::SetTimes { entry, start, end } => {
+            check_range(*start, *end)?;
+            let ix = unlocked(pieces, *entry)?;
+            let [i] = ix[..] else {
+                return Err(format!("entry {entry} is now several entries; set each separately"));
+            };
+            // Entries start and end on a second but are shown to the minute: a
+            // time in the same minute as a recorded one means that one.
+            let same_minute = |a: Millis, b: Millis| {
+                (a - ctx.day_start).div_euclid(MINUTE) == (b - ctx.day_start).div_euclid(MINUTE)
+            };
+            let others = || pieces.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, p)| p);
+            let old = &pieces[i];
+            let start = if same_minute(*start, old.start) {
+                old.start
+            } else {
+                others().map(|p| p.end).find(|&e| same_minute(*start, e)).unwrap_or(*start)
+            };
+            let end = if same_minute(*end, old.end) { old.end } else { *end };
+            if end - start < MIN_PIECE {
+                return Err("entry is too short".into());
+            }
+            if let Some(p) = others().find(|p| p.start < end && p.end > start) {
+                return Err(format!(
+                    "{}–{} overlaps an entry at {}–{}",
+                    hm(start),
+                    hm(end),
+                    hm(p.start),
+                    hm(p.end)
+                ));
+            }
+            // Billable time set by hand holds only while the length does.
+            let same_length = ((end - start) - (old.end - old.start)).abs() < MINUTE;
+            let p = &mut pieces[i];
+            (p.start, p.end, p.changed) = (start, end, true);
+            if !same_length {
+                p.billable = None;
+            }
+        }
         Op::SetNote { entry, note } => {
             for i in unlocked(pieces, *entry)? {
                 pieces[i].note = note.trim().to_string();
@@ -535,7 +581,7 @@ fn finish(ctx: &Context<'_>, mut pieces: Vec<Piece>) -> Plan {
         pieces.iter().filter(|p| !p.changed).flat_map(|p| p.sources.clone()).collect();
     let superseded: Vec<i64> =
         ctx.entries.iter().map(|e| e.id).filter(|id| !survivors.contains(id)).collect();
-    let created: Vec<NewEntry> = pieces
+    let mut created: Vec<NewEntry> = pieces
         .iter()
         .filter(|p| p.changed)
         .map(|p| NewEntry {
@@ -553,6 +599,18 @@ fn finish(ctx: &Context<'_>, mut pieces: Vec<Piece>) -> Plan {
         .filter(|e| e.remote && superseded.contains(&e.id))
         .map(|e| (e.id, e.task_id))
         .collect();
+    // An entry removed and added again at another time is the same entry: let
+    // the added one take over the remote entry. Logging it anew and deleting
+    // the old one takes two requests, and the time counts twice if only the
+    // first succeeds.
+    let taken = heirs(&created, &remote);
+    for (r, (id, task)) in remote.iter().enumerate() {
+        if !taken.contains(&Some(r))
+            && let Some(e) = created.iter_mut().find(|e| e.sources.is_empty() && e.task_id == *task)
+        {
+            e.sources.push(*id);
+        }
+    }
     let heir = heirs(&created, &remote);
     // `created` lists the changed pieces in the same order as `pieces`.
     let mut next_created = 0;
@@ -667,7 +725,7 @@ pub fn proposal_schema() -> Value {
                     "properties": {
                         "op": { "type": "string", "enum": [
                             "remove_range", "move_range", "add", "split", "merge",
-                            "set_note", "set_billable", "set_task", "remove"] },
+                            "set_times", "set_note", "set_billable", "set_task", "remove"] },
                         "entry": nullable("integer"),
                         "entries": { "type": ["array", "null"], "items": { "type": "integer" } },
                         "start": nullable("string"),
@@ -740,6 +798,7 @@ fn parse_op(o: &Value, day: Millis) -> Result<Op, String> {
         },
         "split" => Op::Split { entry: entry()?, at: time("at")? },
         "merge" => Op::Merge { entries: entries(), note: note() },
+        "set_times" => Op::SetTimes { entry: entry()?, start: time("start")?, end: time("end")? },
         "set_note" => Op::SetNote {
             entry: entry()?,
             // An explicit empty note clears it.
@@ -850,6 +909,75 @@ mod tests {
             effects(&p),
             vec![(Removed, "09:00".into(), Some(Delete)), (New, "09:00".into(), Some(Log))]
         );
+    }
+
+    #[test]
+    fn changing_a_sent_entrys_times_updates_it() {
+        use RemoteEffect::Update;
+        use RowChange::{New, Removed};
+        let es = [Entry {
+            edited: true,
+            billable_ms: 45 * MINUTE,
+            note: "standup".into(),
+            ..sent(1, A, (8, 40), (9, 10))
+        }];
+        let p = run(&es, &[Op::SetTimes { entry: 1, start: at(8, 30), end: at(9, 0) }]).unwrap();
+        assert_eq!(
+            effects(&p),
+            vec![(New, "08:30".into(), Some(Update)), (Removed, "08:40".into(), None)]
+        );
+        assert_eq!(exact_spans(&p), vec![(A, at(8, 30), at(9, 0))]);
+        assert_eq!(p.created[0].note, "standup");
+        // Same length: the billable time set by hand still applies.
+        assert_eq!(p.created[0].billable_ms, Some(45 * MINUTE));
+
+        let p = run(&es, &[Op::SetTimes { entry: 1, start: at(8, 30), end: at(9, 10) }]).unwrap();
+        assert_eq!(p.created[0].billable_ms, None);
+    }
+
+    #[test]
+    fn removing_a_sent_entry_and_adding_it_elsewhere_updates_it() {
+        use RemoteEffect::{Delete, Log, Update};
+        use RowChange::{New, Removed};
+        let ops = |task| {
+            [
+                Op::Remove { entry: 1 },
+                Op::Add {
+                    start: at(8, 30),
+                    end: at(9, 0),
+                    task: TaskRef::Id(task),
+                    note: String::new(),
+                },
+            ]
+        };
+        let es = [sent(1, A, (8, 40), (9, 10))];
+        assert_eq!(
+            effects(&run(&es, &ops(A)).unwrap()),
+            vec![(New, "08:30".into(), Some(Update)), (Removed, "08:40".into(), None)]
+        );
+        // Another task still can't take the entry over.
+        assert_eq!(
+            effects(&run(&es, &ops(B)).unwrap()),
+            vec![(New, "08:30".into(), Some(Log)), (Removed, "08:40".into(), Some(Delete))]
+        );
+    }
+
+    #[test]
+    fn changed_times_respect_other_entries_and_recorded_seconds() {
+        let set = |start, end| [Op::SetTimes { entry: 2, start, end }];
+        let es = [tracked(1, (8, 0, 0), (8, 30, 45)), tracked(2, (8, 40, 10), (9, 10, 20))];
+        // 08:30 is where the previous entry is shown to end: start right there.
+        let p = run(&es, &set(at(8, 30), at(9, 0))).unwrap();
+        assert_eq!(p.superseded, vec![2]);
+        assert_eq!(exact_spans(&p), vec![(A, es[0].ended_at, at(9, 0))]);
+        // A time that stays the same keeps its seconds.
+        let p = run(&es, &set(at(8, 35), at(9, 10))).unwrap();
+        assert_eq!(exact_spans(&p), vec![(A, at(8, 35), es[1].ended_at)]);
+
+        assert!(run(&es, &set(at(8, 20), at(9, 0))).unwrap_err()[0].contains("overlaps"));
+        assert!(run(&es, &set(at(9, 0), at(8, 30))).unwrap_err()[0].contains("not a valid range"));
+        let locked = [Entry { locked: true, ..es[1].clone() }];
+        assert!(run(&locked, &set(at(8, 30), at(9, 0))).is_err());
     }
 
     /// An entry whose times have seconds, like tracked ones do.

@@ -24,7 +24,9 @@ pub struct Integration {
 
 impl Integration {
     pub fn install(_sink: EventSink, hotkey: &str) -> Result<Self, String> {
-        let hotkey_error = (!hotkey.is_empty()).then(|| NO_GLOBAL_HOTKEY.to_string());
+        // The web demo's page provides the shortcut (website/src/index.html).
+        let missing = !hotkey.is_empty() && !cfg!(target_family = "wasm");
+        let hotkey_error = missing.then(|| NO_GLOBAL_HOTKEY.to_string());
         Ok(Self { hotkey_error })
     }
 

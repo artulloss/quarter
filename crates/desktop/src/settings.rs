@@ -153,7 +153,7 @@ pub struct Settings {
     pub ai_fallback: bool,
     /// Review Time pages by week starting Monday (else Sunday).
     pub week_starts_monday: bool,
-    /// Show times as `2:05 PM` (else `14:05`).
+    /// Show times as `2:05 PM` (else `14:05`). Follows the system until saved.
     pub twelve_hour: bool,
     /// New Task from Email: let the AI draft (⌘E) fill in a due date the
     /// email states or implies.
@@ -350,7 +350,8 @@ impl Settings {
             ai_model: get("ai.model").unwrap_or_default(),
             ai_fallback: get("ai.fallback").is_some_and(|v| v == "1"),
             week_starts_monday: get("review.week_start").is_none_or(|v| v != "sunday"),
-            twelve_hour: get("display.clock").is_none_or(|v| v != "24"),
+            twelve_hour: get("display.clock")
+                .map_or_else(quarter_platform::prefers_twelve_hour, |v| v != "24"),
             email_infer_due: get("email.infer_due").is_none_or(|v| v != "0"),
             email_infer_estimate: get("email.infer_estimate").is_none_or(|v| v != "0"),
             email_auto_draft: get("email.auto_draft").is_some_and(|v| v == "1"),
@@ -618,6 +619,16 @@ mod tests {
             && std::env::var_os("QUARTER_TEAMWORK_SITE").is_none()
         {
             assert_eq!(Settings::load(&store), s);
+        }
+    }
+
+    #[test]
+    fn the_clock_follows_the_system_until_chosen() {
+        let mut store = Store::open_in_memory().unwrap();
+        assert_eq!(Settings::load(&store).twelve_hour, quarter_platform::prefers_twelve_hour());
+        for (saved, twelve_hour) in [("12", true), ("24", false)] {
+            store.set_setting("display.clock", saved).unwrap();
+            assert_eq!(Settings::load(&store).twelve_hour, twelve_hour);
         }
     }
 

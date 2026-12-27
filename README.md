@@ -7,10 +7,10 @@ Quarter syncs with [Teamwork](https://www.teamwork.com), works offline, and
 lets you review and fix your day before anything is submitted.
 
 Native and fast: built in Rust with
-[GPUI](https://www.gpui.rs). It opens in under
-40 ms and responds to keystrokes in under 7 ms.
+[GPUI](https://www.gpui.rs). It typically opens in
+under 45 ms and responds to keystrokes in under 5 ms.
 
-[**Download**](https://github.com/artulloss/quarter/releases/latest) ·
+[**Download**](https://github.com/artulloss/quarter/releases/latest/download/Quarter.dmg) ·
 [Try the web demo](https://quarter.artulloss.dev)
 
 ![Quarter: start a timer from the keyboard, then review and submit the day](assets/demo.gif)
@@ -39,9 +39,8 @@ Native and fast: built in Rust with
 
 ## Install
 
-1. Download the latest `.zip` from
-   [Releases](https://github.com/artulloss/quarter/releases/latest), unzip it,
-   and move **Quarter.app** to Applications.
+1. Download [Quarter.dmg](https://github.com/artulloss/quarter/releases/latest/download/Quarter.dmg),
+   open it, and drag **Quarter** to Applications.
 2. Open it. A **Q** appears in the menu bar, and a setup window opens.
 3. Follow the setup window. For Teamwork, enter your site (`yourcompany` or
    `yourcompany.eu.teamwork.com`) and your API key (Teamwork: avatar › Edit my
@@ -63,9 +62,11 @@ projects and tasks saved on your Mac.
 | | **⌘Y** | Review Time |
 | | **⌘⇧E** | New task from email |
 | | **⌘,** | Settings |
-| Review Time | **↵** | Edit billable time (`1:15`, `75m`, `1.5h`) and note |
+| Review Time | **↵** | Edit time (`1:15`, `75m`, `1.25`), billable and note |
+| | **B** | Billable / non-billable |
 | | **S** / **⇧S** | Submit entry / submit all drafts |
 | | **/** | Ask AI to fix the day |
+| | **⌘⇧E** | Export time logs as CSV |
 | | **⌘Z** / **⇧⌘Z** | Undo / redo the last merge, consolidation or AI edit, also after it was submitted |
 
 ## AI (optional)

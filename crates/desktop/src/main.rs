@@ -1,5 +1,6 @@
 //! Quarter — GPUI menu bar time tracker.
 
+mod a11y;
 mod activity;
 mod ai;
 mod autopilot;
@@ -14,11 +15,11 @@ mod history;
 mod keymap;
 mod kit;
 mod model;
+mod motion;
 mod onboarding;
 mod palette;
-#[cfg(feature = "reel")]
-mod reel;
 mod reminder;
+mod reveal;
 mod review_ai;
 mod review_list;
 mod review_suggestions;
@@ -193,8 +194,6 @@ fn run(app: gpui::Application, store: Store, demo: bool, launched: Instant) {
         }
         #[cfg(feature = "snapshot")]
         snapshot::start(cx);
-        #[cfg(feature = "reel")]
-        reel::start(cx);
     });
 }
 
@@ -205,7 +204,7 @@ fn open_startup_windows(cx: &mut App) {
         let model = crate::model::model(cx);
         let completed = model.read(cx).store.setting(onboarding::COMPLETED).ok().flatten();
         let scripted = demo::enabled()
-            || ["QUARTER_BENCH_LOG", "QUARTER_AUTOPILOT", "QUARTER_REEL"]
+            || ["QUARTER_BENCH_LOG", "QUARTER_AUTOPILOT"]
                 .iter()
                 .any(|v| std::env::var_os(v).is_some());
         onboarding::should_open(completed.as_deref(), scripted)

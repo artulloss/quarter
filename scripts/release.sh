@@ -17,7 +17,8 @@
 #      `main` has one commit per release: the tree of the released HEAD,
 #      squashed, on top of the previous release. Releases must be readable
 #      without a token, so that repository has to be public.
-#   4. Website prerequisites in website/README.md, plus Node.js/npm and:
+#   4. uv, which runs the disk image builder (scripts/dmg.sh): brew install uv
+#   5. Website prerequisites in website/README.md, plus Node.js/npm and:
 #        npx --yes wrangler@4 login
 #      (or CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID for CI).
 #
@@ -60,6 +61,7 @@ identity="${QUARTER_SIGN_IDENTITY:-$(security find-identity -v -p codesigning \
 profile="${QUARTER_NOTARY_PROFILE:-quarter-notary}"
 
 repo="${QUARTER_PUBLIC_REPO:-artulloss/quarter}"
+command -v uv >/dev/null || die "uv is not installed (see the header of this script)"
 
 version="$(cargo metadata --no-deps --format-version 1 \
   | python3 -I -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="quarter"))')"
@@ -126,6 +128,17 @@ rm -f "$zip"
 ditto -c -k --keepParent "$app" "$zip"
 echo "==> $zip ($(du -h "$zip" | cut -f1))"
 
+# For people: a window to drag Quarter to Applications. Installed copies update
+# from the zip. The name has no version, so the website and README can link to
+# releases/latest/download/Quarter.dmg.
+dmg="dist/Quarter.dmg"
+scripts/dmg.sh "$app" "$dmg"
+codesign --force --timestamp --sign "$identity" "$dmg"
+echo "==> notarizing the disk image (usually a few minutes)"
+xcrun notarytool submit "$dmg" --keychain-profile "$profile" --wait
+xcrun stapler staple "$dmg"
+spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+
 if (( upload )); then
   echo "==> publishing source to $repo as one commit on top of the last release"
   # The released tree minus the private paths listed in .publicignore.
@@ -145,7 +158,7 @@ if (( upload )); then
     | git commit-tree "$public_tree" ${parent[@]+"${parent[@]}"})"
   # Not forced: a release only ever adds a commit.
   git push "$public_url" "$public_commit:refs/heads/main"
-  gh release create "$tag" "$zip" --repo "$repo" --target "$public_commit" \
+  gh release create "$tag" "$zip" "$dmg" --repo "$repo" --target "$public_commit" \
     --title "Quarter $version" --notes "$notes"
   git tag "$tag" HEAD
   git push --quiet origin "refs/tags/$tag"

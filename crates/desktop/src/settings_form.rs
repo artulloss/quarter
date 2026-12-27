@@ -5,11 +5,14 @@
 //! The host window handles the actions and passes in the fields it shows, in
 //! tab order, whenever focus is involved.
 
+use std::cell::Cell;
+
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, SharedString,
-    Subscription, WeakEntity, Window, div, prelude::*, px,
+    AnyElement, App, Bounds, ContentMask, Context, Entity, FocusHandle, Focusable, FontWeight,
+    Role, SharedString, Subscription, Toggled, WeakEntity, Window, accesskit, canvas, div,
+    prelude::*, px,
 };
-use gpui_kit::base::Disableable as _;
+use gpui_kit::base::{Disableable as _, Presence, transition};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
@@ -21,7 +24,10 @@ use quarter_platform::notify::{self, Permission};
 use quarter_storage::ExclusionKind;
 use quarter_teamwork::{TeamworkProvider, normalize_site};
 
+use crate::a11y::Spoken as _;
 use crate::model::AppModel;
+use crate::motion;
+use crate::reveal::Reveal;
 use crate::settings::{
     self, ALIGN_INCREMENTS, AiKind, DEFAULT_EMAIL_PROMPT, INCREMENTS, POLL_SECS, ProviderKind,
     REMIND_MINUTES, RETENTION_DAYS, Settings,
@@ -204,6 +210,8 @@ pub(crate) struct SettingsForm {
     /// Shown by first-launch setup, not by Settings.
     onboarding: bool,
     pub(crate) draft: Settings,
+    /// What the draft started from or was last saved as (see [`unsaved`]).
+    saved: Settings,
     site: Entity<TextInput>,
     api_key: Entity<TextInput>,
     openai_key: Entity<TextInput>,
@@ -211,6 +219,9 @@ pub(crate) struct SettingsForm {
     email_prompt: Entity<TextInput>,
     exclude_value: Entity<TextInput>,
     exclude_kind: ExclusionKind,
+    /// The AI whose rows are shown, or were last: they are still there while
+    /// they close.
+    ai_shown: Cell<AiKind>,
     /// The first-sign-in notice (see [`Self::plan_notice`]).
     pub(crate) notice_focus: FocusHandle,
     /// Focus handles for the choice fields (text fields use their input's).
@@ -221,6 +232,8 @@ pub(crate) struct SettingsForm {
     login: bool,
     /// A dropdown menu is open and has the keyboard.
     pub(crate) menu_open: bool,
+    /// For the host's scrolling part, which has the rows.
+    pub(crate) reveal: Reveal,
     /// Result of the last save: (text, is_error).
     pub(crate) message: Option<(String, bool)>,
     pub(crate) theme: Theme,
@@ -241,12 +254,16 @@ impl SettingsForm {
         let colors = input_colors(&theme);
         let site = cx.new(|cx| {
             let mut input =
-                TextInput::new("yourcompany  (or yourcompany.eu.teamwork.com)", colors, cx);
+                TextInput::new("yourcompany  (or yourcompany.eu.teamwork.com)", colors, cx)
+                    .labelled("Teamwork site");
             input.set_text(&draft.teamwork_site, cx);
             input
         });
-        let api_key =
-            cx.new(|cx| TextInput::new(key_placeholder(&draft.teamwork_site), colors, cx).masked());
+        let api_key = cx.new(|cx| {
+            TextInput::new(key_placeholder(&draft.teamwork_site), colors, cx)
+                .masked()
+                .labelled("Teamwork API key")
+        });
         let choice_focus = [
             (Field::Provider, cx.focus_handle()),
             (Field::Increment, cx.focus_handle()),
@@ -279,19 +296,25 @@ impl SettingsForm {
             (Field::ContextPoll, cx.focus_handle()),
             (Field::ExcludeKind, cx.focus_handle()),
         ];
-        let openai_key = cx.new(|cx| TextInput::new(openai_key_placeholder(), colors, cx).masked());
+        let openai_key = cx.new(|cx| {
+            TextInput::new(openai_key_placeholder(), colors, cx).masked().labelled("OpenAI API key")
+        });
         let ai_model = cx.new(|cx| {
-            let mut input = TextInput::new("Default", colors, cx);
+            let mut input = TextInput::new("Default", colors, cx).labelled("AI model");
             input.set_text(&draft.ai_model, cx);
             input
         });
         let email_prompt = cx.new(|cx| {
-            let mut input = TextInput::new("Default prompt", colors, cx).multiline();
+            let mut input = TextInput::new("Default prompt", colors, cx)
+                .multiline()
+                .labelled("Email AI prompt");
             input.set_text(draft.email_prompt(), cx);
             input
         });
-        let exclude_value =
-            cx.new(|cx| TextInput::new("e.g. bank.com, com.example.App, personal", colors, cx));
+        let exclude_value = cx.new(|cx| {
+            TextInput::new("e.g. bank.com, com.example.App, personal", colors, cx)
+                .labelled("Never observe")
+        });
         let login_status = login_item::status();
         let subscriptions = vec![
             // Notification permission may have changed in System Settings.
@@ -302,7 +325,10 @@ impl SettingsForm {
                     cx.notify();
                 }
             }),
-            cx.observe(&model, |_, _, cx| cx.notify()),
+            cx.observe(&model, |this, model, cx| {
+                follow(&mut this.draft, &mut this.saved, &model.read(cx).settings);
+                cx.notify();
+            }),
             // Enables or disables "Get API key…".
             cx.subscribe(&site, |_, _, _: &InputChanged, cx| cx.notify()),
             // Shows or hides Reset to default.
@@ -325,6 +351,8 @@ impl SettingsForm {
             this: cx.weak_entity(),
             model,
             onboarding,
+            saved: draft.clone(),
+            ai_shown: Cell::new(draft.ai),
             draft,
             site,
             api_key,
@@ -338,6 +366,7 @@ impl SettingsForm {
             login_status,
             login: login_status != LoginItemStatus::Disabled,
             menu_open: false,
+            reveal: Reveal::default(),
             message: None,
             theme,
             _subscriptions: subscriptions,
@@ -526,6 +555,23 @@ impl SettingsForm {
         }
     }
 
+    /// Whether Save would change anything, on any tab. What is typed in the
+    /// key fields counts; an exclusion's kind does not without its value.
+    pub(crate) fn has_unsaved(&self, cx: &App) -> bool {
+        let typed =
+            [&self.api_key, &self.openai_key, &self.exclude_value].map(|i| typed(i, cx).is_some());
+        let login = self.login != (self.login_status != LoginItemStatus::Disabled);
+        login || typed.contains(&true) || unsaved(&self.saved, &self.values(cx))
+    }
+
+    /// Whether the unsaved changes are to the provider or its credentials.
+    pub(crate) fn connection_edited(&self, cx: &App) -> bool {
+        let new = self.values(cx);
+        new.provider != self.saved.provider
+            || new.teamwork_site != self.saved.teamwork_site.trim()
+            || self.typed_api_key(cx).is_some()
+    }
+
     /// The Teamwork key typed, if any.
     pub(crate) fn typed_api_key(&self, cx: &App) -> Option<String> {
         typed(&self.api_key, cx)
@@ -565,7 +611,9 @@ impl SettingsForm {
 
     /// Saves the whole draft and what was typed.
     pub(crate) fn commit(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let new = self.values(cx);
+        let mut new = self.values(cx);
+        // Paused and resumed at once, here and in the Task Picker.
+        new.context_paused = self.model.read(cx).settings.context_paused;
         let exclude = self.exclude_value.read(cx).text().trim().to_string();
         if !exclude.is_empty() {
             let kind = self.exclude_kind;
@@ -597,8 +645,9 @@ impl SettingsForm {
         let site = new.teamwork_site.clone();
         self.model.update(cx, |m, cx| {
             m.ai_state.message = None;
-            m.apply_settings(new, api_key, cx)
+            m.apply_settings(new.clone(), api_key, cx)
         })?;
+        self.saved = new;
         if had_key {
             let placeholder = key_placeholder(&site);
             self.api_key.update(cx, |i, cx| {
@@ -610,13 +659,16 @@ impl SettingsForm {
     }
 
     /// [`Self::commit`], then the login item; the result goes to `message`.
-    pub(crate) fn save_with_login(&mut self, cx: &mut Context<Self>) {
+    /// Returns whether all of it was saved.
+    pub(crate) fn save_with_login(&mut self, cx: &mut Context<Self>) -> bool {
         let result = self.commit(cx).and_then(|()| self.apply_login_item());
+        let saved = result.is_ok();
         self.message = Some(match result {
             Ok(()) => ("Saved".into(), false),
             Err(e) => (e, true),
         });
         cx.notify();
+        saved
     }
 
     /// Registers or unregisters the login item if the choice changed.
@@ -683,26 +735,62 @@ impl SettingsForm {
                     .child(div().flex_1().min_w_0().child(control)),
             )
             .when_some(help, |d, h| {
-                d.child(div().pl(px(132.)).text_size(px(11.)).text_color(theme.faint).child(h))
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("help-{label}")))
+                        .says(h.clone())
+                        .pl(px(132.))
+                        .text_size(px(11.))
+                        .text_color(theme.faint)
+                        .child(h),
+                )
             })
             .into_any_element()
     }
 
+    /// The rows that a choice opens, which `rows` makes. `fields` are those
+    /// in it that can have the keyboard.
+    fn opened(
+        &self,
+        id: &'static str,
+        open: bool,
+        fields: &[Field],
+        rows: fn(&Self, &Window, &App) -> Vec<AnyElement>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let this = self.this.clone();
+        Opened {
+            id,
+            open,
+            focused: self.focused(fields, window, cx).is_some(),
+            rows: Box::new(move |window, cx| {
+                this.upgrade().map(|form| rows(form.read(cx), window, cx)).unwrap_or_default()
+            }),
+        }
+        .into_any_element()
+    }
+
     /// A dropdown of the field's values. ←/→/space step through them without
     /// opening it.
-    fn choice(&self, field: Field, cx: &App) -> AnyElement {
+    fn choice(&self, name: &'static str, field: Field, cx: &App) -> AnyElement {
         let Some(Options { labels, current }) = self.options(field, cx) else {
             return div().into_any_element();
         };
         let handle = self.handle(field, cx);
         let this = self.this.clone();
         let open = self.this.clone();
-        Button::new(SharedString::from(format!("{field:?}")))
+        let marker = self.reveal.marker(&handle, 0);
+        let button = Button::new(SharedString::from(format!("{field:?}")))
             .key_context(CHOICE_CONTEXT)
             .track_focus(&handle)
             .h(px(28.))
             .label(labels[current].clone())
+            .role(Role::ComboBox)
+            .accessibility_label(name)
+            .accessibility_value(labels[current].clone())
             .dropdown_caret(true)
+            .on_click(crate::a11y::press)
             .dropdown_menu(move |menu, _, _| {
                 labels.iter().enumerate().fold(menu.min_w(px(160.)), |menu, (ix, label)| {
                     let (this, handle) = (this.clone(), handle.clone());
@@ -717,8 +805,8 @@ impl SettingsForm {
             .on_open_change(move |is_open, _, cx| {
                 let is_open = *is_open;
                 open.update(cx, |this, _| this.menu_open = is_open).ok();
-            })
-            .into_any_element()
+            });
+        div().child(button).child(marker).into_any_element()
     }
 
     /// A row with a switch for an on/off field.
@@ -749,9 +837,26 @@ impl SettingsForm {
         div()
             .flex()
             .child(
+                // This has the keyboard focus, so it is the switch VoiceOver
+                // reads. Pressing it clicks the one drawn inside.
                 div()
+                    .id(SharedString::from(format!("{field:?}-switch")))
+                    .role(Role::Switch)
+                    .aria_label(label)
+                    .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                    .dimmed(disabled)
+                    .on_a11y_action(accesskit::Action::Click, {
+                        let this = this.clone();
+                        move |_, _, cx| {
+                            if !disabled {
+                                let ix = usize::from(on);
+                                this.update(cx, |this, cx| this.choose(field, ix, cx)).ok();
+                            }
+                        }
+                    })
                     .key_context(CHOICE_CONTEXT)
                     .track_focus(&handle)
+                    .child(self.reveal.marker(&handle, 0))
                     .p(px(1.))
                     .rounded_full()
                     .border_1()
@@ -761,14 +866,18 @@ impl SettingsForm {
                         gpui::transparent_black()
                     })
                     .child(
-                        Switch::new(SharedString::from(format!("{field:?}")))
-                            .accessibility_label(label)
-                            .checked(on)
-                            .disabled(disabled)
-                            .on_click(move |on, _, cx| {
-                                let ix = usize::from(!*on);
-                                this.update(cx, |this, cx| this.choose(field, ix, cx)).ok();
-                            }),
+                        div().id("drawn").unspoken().child(
+                            Switch::new(SharedString::from(format!("{field:?}")))
+                                .checked(on)
+                                .disabled(disabled)
+                                .tab_stop(false)
+                                .on_click(move |on, window, cx| {
+                                    let ix = usize::from(!*on);
+                                    this.update(cx, |this, cx| this.choose(field, ix, cx)).ok();
+                                    // The click focused the one drawn inside.
+                                    handle.focus(window, cx);
+                                }),
+                        ),
                     ),
             )
             .into_any_element()
@@ -787,6 +896,7 @@ impl SettingsForm {
             .border_color(if focused { theme.accent } else { theme.border })
             .bg(theme.bg)
             .child(input.clone())
+            .child(self.reveal.marker(&input.focus_handle(cx), 0))
             .into_any_element()
     }
 
@@ -802,6 +912,7 @@ impl SettingsForm {
             .border_color(if focused { theme.accent } else { theme.border })
             .bg(theme.bg)
             .child(input.clone())
+            .child(self.reveal.marker(&input.focus_handle(cx), 0))
             .into_any_element()
     }
 
@@ -846,38 +957,48 @@ impl SettingsForm {
                 ),
             },
         };
-        rows.push(self.row("AI", self.choice(Field::Ai, cx), Some(help)));
-        if d.ai == AiKind::ChatGpt {
+        rows.push(self.row("AI", self.choice("AI", Field::Ai, cx), Some(help)));
+        let open = !matches!(d.ai, AiKind::Off | AiKind::Apple);
+        if open {
+            self.ai_shown.set(d.ai);
+        }
+        let fields = &ai_fields(d)[1..];
+        rows.push(self.opened("ai-rows", open, fields, Self::ai_opened, window, cx));
+        rows
+    }
+
+    /// What the AI in `ai_shown` needs.
+    fn ai_opened(&self, window: &Window, cx: &App) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        let help = if self.ai_shown.get() == AiKind::ChatGpt {
+            let state = &self.model.read(cx).ai_state;
             rows.push(self.row(
                 "ChatGPT",
-                self.chatgpt_button(account, state.signing_in.is_some(), cx),
+                self.chatgpt_button(state.account.clone(), state.signing_in.is_some(), cx),
                 None,
             ));
             rows.push(self.row(
                 "At plan limit",
-                self.choice(Field::AiFallback, cx),
+                self.choice("At plan limit", Field::AiFallback, cx),
                 Some("Plus shares one 5-hour limit across apps".into()),
             ));
-        }
-        let key_needed = d.ai == AiKind::ApiKey || (d.ai == AiKind::ChatGpt && d.ai_fallback);
-        if key_needed {
-            // In a browser any script on the page could use the key.
-            let help = cfg!(target_family = "wasm")
-                .then(|| "Use a restricted key: any script on this site could use it".into());
-            rows.push(self.row(
-                "OpenAI API key",
-                self.text_field(&self.openai_key, window, cx),
-                help,
-            ));
-        }
-        if !matches!(d.ai, AiKind::Off | AiKind::Apple) {
-            let help = match d.ai {
-                AiKind::ApiKey => format!("Empty = {}", quarter_ai::openai::DEFAULT_MODEL),
-                _ => "Empty = the first model your plan offers".into(),
-            };
-            rows.push(self.row("Model", self.text_field(&self.ai_model, window, cx), Some(help)));
-        }
+            let open = self.draft.ai_fallback;
+            let fields = [Field::AiKey];
+            rows.push(self.opened("ai-key", open, &fields, Self::ai_key_rows, window, cx));
+            "Empty = the first model your plan offers".into()
+        } else {
+            rows.extend(self.ai_key_rows(window, cx));
+            format!("Empty = {}", quarter_ai::openai::DEFAULT_MODEL)
+        };
+        rows.push(self.row("Model", self.text_field(&self.ai_model, window, cx), Some(help)));
         rows
+    }
+
+    fn ai_key_rows(&self, window: &Window, cx: &App) -> Vec<AnyElement> {
+        // In a browser any script on the page could use the key.
+        let help = cfg!(target_family = "wasm")
+            .then(|| "Use a restricted key: any script on this site could use it".into());
+        vec![self.row("OpenAI API key", self.text_field(&self.openai_key, window, cx), help)]
     }
 
     pub(crate) fn email_rows(&self, window: &Window, cx: &App) -> Vec<AnyElement> {
@@ -885,28 +1006,30 @@ impl SettingsForm {
         let mut rows = Vec::new();
         if d.ai == AiKind::Off {
             rows.push(
-                div()
-                    .text_color(self.theme.muted)
-                    .child(match crate::keymap::label("settings.tab_ai", cx).as_str() {
+                text(
+                    "email-needs-ai",
+                    match crate::keymap::label("settings.tab_ai", cx).as_str() {
                         "" => "Turn on AI in the AI tab to draft tasks from emails".to_string(),
                         k => format!("Turn on AI in the AI tab to draft tasks from emails  {k}"),
-                    })
-                    .into_any_element(),
+                    },
+                )
+                .text_color(self.theme.muted)
+                .into_any_element(),
             );
         } else {
             rows.push(self.row(
                 "Email AI draft",
-                self.choice(Field::EmailAutoDraft, cx),
+                self.choice("Email AI draft", Field::EmailAutoDraft, cx),
                 Some("New Task from Email: clean up the name and description with AI".into()),
             ));
             rows.push(self.row(
                 "Email due date",
-                self.choice(Field::EmailDue, cx),
+                self.choice("Email due date", Field::EmailDue, cx),
                 Some("Filled in by the AI draft when the email sets a deadline".into()),
             ));
             rows.push(self.row(
                 "Email estimate",
-                self.choice(Field::EmailEstimate, cx),
+                self.choice("Email estimate", Field::EmailEstimate, cx),
                 Some("The AI draft guesses how long the task will take".into()),
             ));
             let custom = self.email_prompt.read(cx).text().trim() != DEFAULT_EMAIL_PROMPT;
@@ -956,71 +1079,9 @@ impl SettingsForm {
     }
 
     /// One-time notice after the first ChatGPT sign-in. The host handles the
-    /// actions.
-    pub(crate) fn plan_notice(&self, cx: &App) -> AnyElement {
-        let theme = &self.theme;
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::black().opacity(0.35))
-            .child(
-                div()
-                    .key_context(NOTICE_CONTEXT)
-                    .track_focus(&self.notice_focus)
-                    .w(px(360.))
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.surface)
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(15.))
-                            .child("You're using your ChatGPT plan"),
-                    )
-                    .child(div().text_color(theme.muted).child(
-                        "Eligible usage in this app uses your ChatGPT plan. \
-                         Manage usage in your ChatGPT settings.",
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("manage-usage")
-                                    .h(px(28.))
-                                    .label(
-                                        match crate::keymap::label("settings.manage_usage", cx)
-                                            .as_str()
-                                        {
-                                            "" => "Manage usage".to_string(),
-                                            k => format!("Manage usage  {k}"),
-                                        },
-                                    )
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(Box::new(ManageUsage), cx)
-                                    }),
-                            )
-                            .child(
-                                Button::new("got-it")
-                                    .primary()
-                                    .h(px(28.))
-                                    .label("Got it  ↵")
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(Box::new(DismissNotice), cx)
-                                    }),
-                            ),
-                    ),
-            )
-            .into_any_element()
+    /// actions, and always draws this, so that the notice can fade out.
+    pub(crate) fn plan_notice(&self, open: bool) -> impl IntoElement + use<> {
+        PlanNotice { open, focus: self.notice_focus.clone(), theme: self.theme }
     }
 
     pub(crate) fn button(
@@ -1044,6 +1105,9 @@ impl SettingsForm {
 
     fn section(&self, title: &str) -> AnyElement {
         div()
+            .id(SharedString::from(format!("section-{title}")))
+            .role(Role::Heading)
+            .aria_label(title.to_string())
             .pt_2()
             .text_size(px(12.))
             .font_weight(FontWeight::SEMIBOLD)
@@ -1052,17 +1116,16 @@ impl SettingsForm {
             .into_any_element()
     }
 
-    /// The choices of context awareness, saved like any setting.
+    /// The choices of context awareness, saved like any setting, and in
+    /// Settings what [`Self::context_manage_rows`] adds.
     pub(crate) fn context_choice_rows(&self, window: &Window, cx: &App) -> Vec<AnyElement> {
         let theme = self.theme;
         let d = &self.draft;
-        let model = self.model.read(cx);
         let mut rows = Vec::new();
         if !quarter_platform::context::supported() {
             rows.push(
-                div()
+                text("no-context", "Context awareness is not available on this platform yet")
                     .text_color(theme.muted)
-                    .child("Context awareness is not available on this platform yet")
                     .into_any_element(),
             );
             return rows;
@@ -1074,12 +1137,21 @@ impl SettingsForm {
                     .into(),
             ),
         ));
-        if !d.context_enabled {
-            return rows;
-        }
+        let mut fields = context_choice_fields(d).split_off(1);
+        fields.extend([Field::ExcludeKind, Field::ExcludeValue]);
+        let open = d.context_enabled;
+        rows.push(self.opened("context-rows", open, &fields, Self::context_opened, window, cx));
+        rows
+    }
+
+    /// What turning on context awareness opens.
+    fn context_opened(&self, window: &Window, cx: &App) -> Vec<AnyElement> {
+        let d = &self.draft;
+        let model = self.model.read(cx);
+        let mut rows = Vec::new();
         rows.push(self.row(
             "Task order",
-            self.choice(Field::TaskOrdering, cx),
+            self.choice("Task order", Field::TaskOrdering, cx),
             Some(match d.task_ordering {
                 Ordering::MostRecent => "The picker lists recently tracked tasks first".into(),
                 Ordering::Smart => {
@@ -1120,15 +1192,8 @@ impl SettingsForm {
                 "Finds editor workspaces and terminal folders".into()
             }),
         ));
-        if d.context_titles && !trusted {
-            rows.push(self.row(
-                "",
-                self.button("grant-ax", "Open System Settings…", |_| {
-                    quarter_platform::context::request_accessibility()
-                }),
-                None,
-            ));
-        }
+        let open = d.context_titles && !trusted;
+        rows.push(self.opened("titles-rows", open, &[], Self::titles_rows, window, cx));
         rows.push(self.toggle_row(
             "Activity timeline",
             Field::ContextTimeline,
@@ -1136,23 +1201,9 @@ impl SettingsForm {
             cx,
             Some("Learns projects from tracked activity and helps Review Time".into()),
         ));
-        if d.context_timeline {
-            rows.push(self.row(
-                "Keep history for",
-                self.choice(Field::ContextRetention, cx),
-                Some(
-                    "Tracked learning uses this history; explicit choices remain until forgotten"
-                        .into(),
-                ),
-            ));
-            rows.push(self.toggle_row(
-                "Suggest entries in Review Time",
-                Field::ReviewSuggestions,
-                window,
-                cx,
-                Some("For time that looks untracked or filed under the wrong project".into()),
-            ));
-        }
+        let open = d.context_timeline;
+        let fields = [Field::ContextRetention, Field::ReviewSuggestions];
+        rows.push(self.opened("timeline-rows", open, &fields, Self::timeline_rows, window, cx));
         let denied = model.reminder.permission == Permission::Denied;
         let reminding = d.remind_enabled || d.remind_switch_enabled;
         rows.push(
@@ -1173,9 +1224,8 @@ impl SettingsForm {
                 ),
             ),
         );
-        if d.remind_enabled {
-            rows.push(self.row("Remind after", self.choice(Field::RemindAfter, cx), None));
-        }
+        let (open, fields) = (d.remind_enabled, [Field::RemindAfter]);
+        rows.push(self.opened("remind-rows", open, &fields, Self::remind_rows, window, cx));
         rows.push(
             self.toggle_row(
                 "Remind me to switch",
@@ -1194,46 +1244,78 @@ impl SettingsForm {
                 ),
             ),
         );
-        if d.remind_switch_enabled {
-            rows.push(self.row(
-                "Switch reminder after",
-                self.choice(Field::RemindSwitchAfter, cx),
-                None,
-            ));
-        }
-        if self.onboarding && reminding && model.reminder.permission == Permission::NotAsked {
-            rows.push(self.row(
-                "",
-                self.button("allow-notifications", "Allow notifications…", |_| {
-                    notify::request_permission()
-                }),
-                None,
-            ));
-        }
-        if denied && reminding {
-            rows.push(self.row(
-                "",
-                self.button("notify-settings", "Open System Settings…", |_| {
-                    notify::open_system_settings()
-                }),
-                None,
-            ));
-        }
+        let (open, fields) = (d.remind_switch_enabled, [Field::RemindSwitchAfter]);
+        rows.push(self.opened("switch-rows", open, &fields, Self::switch_rows, window, cx));
+        let ask = self.onboarding && model.reminder.permission == Permission::NotAsked;
+        let open = reminding && (ask || denied);
+        rows.push(self.opened("notify-rows", open, &[], Self::notify_rows, window, cx));
         rows.push(self.row(
             "Check every",
-            self.choice(Field::ContextPoll, cx),
+            self.choice("Check every", Field::ContextPoll, cx),
             Some("App switches are noticed at once; this catches tab changes".into()),
         ));
+        if !self.onboarding {
+            rows.extend(self.context_manage_rows(window, cx));
+        }
         rows
     }
 
+    fn titles_rows(&self, _: &Window, _: &App) -> Vec<AnyElement> {
+        let button = self.button("grant-ax", "Open System Settings…", |_| {
+            quarter_platform::context::request_accessibility()
+        });
+        vec![self.row("", button, None)]
+    }
+
+    fn timeline_rows(&self, window: &Window, cx: &App) -> Vec<AnyElement> {
+        vec![
+            self.row(
+                "Keep history for",
+                self.choice("Keep history for", Field::ContextRetention, cx),
+                Some(
+                    "Tracked learning uses this history; explicit choices remain until forgotten"
+                        .into(),
+                ),
+            ),
+            self.toggle_row(
+                "Suggest entries in Review Time",
+                Field::ReviewSuggestions,
+                window,
+                cx,
+                Some("For time that looks untracked or filed under the wrong project".into()),
+            ),
+        ]
+    }
+
+    fn remind_rows(&self, _: &Window, cx: &App) -> Vec<AnyElement> {
+        let label = "Remind after";
+        vec![self.row(label, self.choice(label, Field::RemindAfter, cx), None)]
+    }
+
+    fn switch_rows(&self, _: &Window, cx: &App) -> Vec<AnyElement> {
+        let label = "Switch reminder after";
+        vec![self.row(label, self.choice(label, Field::RemindSwitchAfter, cx), None)]
+    }
+
+    /// Asks for notifications, or leads to where they were turned off.
+    fn notify_rows(&self, _: &Window, cx: &App) -> Vec<AnyElement> {
+        let denied = self.model.read(cx).reminder.permission == Permission::Denied;
+        let button = if self.onboarding && !denied {
+            self.button("allow-notifications", "Allow notifications…", |_| {
+                notify::request_permission()
+            })
+        } else {
+            self.button("notify-settings", "Open System Settings…", |_| {
+                notify::open_system_settings()
+            })
+        };
+        vec![self.row("", button, None)]
+    }
+
     /// What applies at once: status, history, learned associations and
-    /// exclusions. Nothing while context awareness is off.
-    pub(crate) fn context_manage_rows(&self, window: &Window, cx: &App) -> Vec<AnyElement> {
+    /// exclusions.
+    fn context_manage_rows(&self, window: &Window, cx: &App) -> Vec<AnyElement> {
         let mut rows = Vec::new();
-        if !quarter_platform::context::supported() || !self.draft.context_enabled {
-            return rows;
-        }
         let theme = self.theme;
         let model = self.model.read(cx);
         let m = self.model.clone();
@@ -1254,7 +1336,7 @@ impl SettingsForm {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().ellipsize().child(status))
+                    .child(text("context-status", status).flex_1().min_w_0().ellipsize())
                     .when(saved_on, |d| {
                         let m = m.clone();
                         d.child(self.button(
@@ -1274,11 +1356,18 @@ impl SettingsForm {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().child(match count {
-                        0 => "No activity recorded".to_string(),
-                        1 => "1 stretch of activity".to_string(),
-                        n => format!("{n} stretches of activity"),
-                    }))
+                    .child(
+                        text(
+                            "context-history",
+                            match count {
+                                0 => "No activity recorded".to_string(),
+                                1 => "1 stretch of activity".to_string(),
+                                n => format!("{n} stretches of activity"),
+                            },
+                        )
+                        .flex_1()
+                        .min_w_0(),
+                    )
                     .when(count > 0, |d| {
                         let m = m.clone();
                         d.child(self.button("clear-history", "Clear", move |cx| {
@@ -1294,15 +1383,15 @@ impl SettingsForm {
         rows.push(self.section(&format!("Learned ({})", assocs.len())));
         if assocs.is_empty() {
             rows.push(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme.faint)
-                    .child(
-                        "Track time while working or start tasks from the picker to teach Quarter \
-                         which project a context belongs to. ⌘P in the picker pins the current \
-                         context to a task.",
-                    )
-                    .into_any_element(),
+                text(
+                    "nothing-learned",
+                    "Track time while working or start tasks from the picker to teach Quarter \
+                     which project a context belongs to. ⌘P in the picker pins the current \
+                     context to a task.",
+                )
+                .text_size(px(12.))
+                .text_color(theme.faint)
+                .into_any_element(),
             );
         }
         for row in crate::context::shown_rows(&assocs) {
@@ -1357,13 +1446,18 @@ impl SettingsForm {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(div().ellipsize().child(format!("{} → {target}", a.key.value)))
                             .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.faint)
-                                    .ellipsize()
-                                    .child(format!("{} · {level} · {detail}", a.key.kind.label())),
+                                text(id("learned"), format!("{} → {target}", a.key.value))
+                                    .ellipsize(),
+                            )
+                            .child(
+                                text(
+                                    id("detail"),
+                                    format!("{} · {level} · {detail}", a.key.kind.label()),
+                                )
+                                .text_size(px(11.))
+                                .text_color(theme.faint)
+                                .ellipsize(),
                             ),
                     )
                     .child(self.button(
@@ -1409,11 +1503,13 @@ impl SettingsForm {
                     .gap_2()
                     .text_size(px(12.))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .ellipsize()
-                            .child(format!("{value}  ·  {}", exclude_kind_label(kind))),
+                        text(
+                            ("excluded", i as u64),
+                            format!("{value}  ·  {}", exclude_kind_label(kind)),
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .ellipsize(),
                     )
                     .child(self.button(("unexclude", i as u64), "Remove", move |cx| {
                         m.update(cx, |m, cx| m.remove_exclusion(kind, &v, cx))
@@ -1421,7 +1517,7 @@ impl SettingsForm {
                     .into_any_element(),
             );
         }
-        rows.push(self.row("Exclude", self.choice(Field::ExcludeKind, cx), None));
+        rows.push(self.row("Exclude", self.choice("Exclude", Field::ExcludeKind, cx), None));
         rows.push(self.row(
             "",
             self.text_field(&self.exclude_value, window, cx),
@@ -1445,17 +1541,24 @@ impl SettingsForm {
             ProviderKind::Teamwork => None,
         };
 
-        let mut rows = vec![self.row("Provider", self.choice(Field::Provider, cx), provider_help)];
-        if teamwork {
-            rows.push(self.row("Teamwork site", self.text_field(&self.site, window, cx), None));
-            rows.push(self.row(
+        let mut rows =
+            vec![self.row("Provider", self.choice("Provider", Field::Provider, cx), provider_help)];
+        let fields = &provider_fields(d)[1..];
+        rows.push(self.opened("teamwork", teamwork, fields, Self::teamwork_rows, window, cx));
+        rows
+    }
+
+    fn teamwork_rows(&self, window: &Window, cx: &App) -> Vec<AnyElement> {
+        let mut rows = vec![
+            self.row("Teamwork site", self.text_field(&self.site, window, cx), None),
+            self.row(
                 "API key",
                 self.text_field(&self.api_key, window, cx),
                 Some("In Teamwork: your avatar › Edit my details › API & Mobile".into()),
-            ));
-            if self.onboarding {
-                rows.push(self.row("", self.get_key_button(cx), None));
-            }
+            ),
+        ];
+        if self.onboarding {
+            rows.push(self.row("", self.get_key_button(cx), None));
         }
         rows
     }
@@ -1514,10 +1617,10 @@ impl SettingsForm {
         let mut rows = Vec::new();
         rows.push(self.row(
             "Round to",
-            self.choice(Field::Increment, cx),
+            self.choice("Round to", Field::Increment, cx),
             Some("Actual time is always kept; rounding sets the billable time".into()),
         ));
-        rows.push(self.row("Rounding", self.choice(Field::Mode, cx), None));
+        rows.push(self.row("Rounding", self.choice("Rounding", Field::Mode, cx), None));
         let label = "Consolidate short entries within the same project";
         let available = d.rounding.rounds_up();
         let control = div()
@@ -1546,7 +1649,7 @@ impl SettingsForm {
         if d.provider != ProviderKind::Local {
             rows.push(self.row(
                 "Align start to",
-                self.choice(Field::Align, cx),
+                self.choice("Align start to", Field::Align, cx),
                 Some("Submitted entries start on the grid, e.g. 9:00, 9:15, 9:30".into()),
             ));
         }
@@ -1556,11 +1659,15 @@ impl SettingsForm {
     pub(crate) fn other_time_rows(&self, _: &Window, cx: &App) -> Vec<AnyElement> {
         let d = &self.draft;
         let mut rows = Vec::new();
-        rows.push(self.row("Ask what you did", self.choice(Field::AskDescription, cx), None));
+        rows.push(self.row(
+            "Ask what you did",
+            self.choice("Ask what you did", Field::AskDescription, cx),
+            None,
+        ));
         if d.provider != ProviderKind::Local {
             rows.push(self.row(
             "Submit time",
-            self.choice(Field::AutoSubmit, cx),
+            self.choice("Submit time", Field::AutoSubmit, cx),
             Some(if d.auto_submit {
                 "Entries go out when stopped; edits and deletions of sent ones go out at once"
                     .into()
@@ -1578,7 +1685,7 @@ impl SettingsForm {
         }
         rows.push(self.row(
             "Week starts on",
-            self.choice(Field::WeekStart, cx),
+            self.choice("Week starts on", Field::WeekStart, cx),
             Some({
                 let prev = crate::keymap::hint("review.prev_week", "previous", cx);
                 let next = crate::keymap::hint("review.next_week", "next", cx);
@@ -1590,9 +1697,237 @@ impl SettingsForm {
                 }
             }),
         ));
-        rows.push(self.row("Show times as", self.choice(Field::Clock, cx), None));
+        rows.push(self.clock_row(cx));
         rows
     }
+
+    /// 12- or 24-hour times; also asked during setup.
+    pub(crate) fn clock_row(&self, cx: &App) -> AnyElement {
+        self.row("Show times as", self.choice("Show times as", Field::Clock, cx), None)
+    }
+}
+
+/// How long the rows a choice opens take to come and to go, in milliseconds.
+const UNFOLD: u64 = 340;
+const FOLD: u64 = 240;
+
+/// How far above their place they start, in pixels.
+const ROWS_FROM: f32 = 16.;
+
+type MakeRows = Box<dyn FnOnce(&Window, &App) -> Vec<AnyElement>>;
+
+/// Rows that a choice opens, among rows that are `gap_4` apart. They come and
+/// go as one, and are not there at all once closed.
+///
+/// Not the kit's `MotionReveal`: it lays its content out too late for `Reveal`
+/// to find the focused control, and has no height to start from when it closes
+/// rows that were drawn without it.
+#[derive(IntoElement)]
+struct Opened {
+    id: &'static str,
+    open: bool,
+    /// One of the rows has the keyboard. They are then open at once, as
+    /// `Reveal` scrolls to where the control is in this frame.
+    focused: bool,
+    rows: MakeRows,
+}
+
+impl RenderOnce for Opened {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self { id, open, focused, rows } = self;
+        let ms = match open {
+            true if focused => 0,
+            true => UNFOLD,
+            false => FOLD,
+        };
+        let target = if open { 1. } else { 0. };
+        let shown = transition((id, "shown"), target, motion::unfold(ms), window, cx);
+        // Where the rows start, and how high they are.
+        let key = (gpui::ElementId::from(id), "place");
+        let place = window.use_keyed_state(key, cx, |_, _| (px(0.), px(0.)));
+        // Takes back the gap above it, which the rows bring themselves, so
+        // that nothing jumps when they come and go.
+        let group = div().flex_none().mt_neg_4();
+        if !open && shown == 0. {
+            return group;
+        }
+        let (start, full) = *place.read(cx);
+        // Rows that go on below the window only move as far as can be seen:
+        // most of the time would otherwise pass out of view.
+        let seen = full.min((window.viewport_size().height - start).max(px(0.)));
+        let above = px(ROWS_FROM * (1. - shown));
+        let measure = canvas(
+            move |bounds, _, cx| {
+                place.update(cx, |p, _| *p = (bounds.top() + above, bounds.size.height))
+            },
+            |_, _, _, _| {},
+        );
+        let content = div()
+            .id(id)
+            .relative()
+            .top(-above)
+            .flex()
+            .flex_col()
+            .gap_4()
+            .pt_4()
+            .child(measure.absolute().size_full())
+            .children(rows(window, cx))
+            .when(!open, |d| d.unspoken());
+        group
+            .relative()
+            // Only while moving: it would cut off focus rings.
+            .when(shown < 1., |d| {
+                // Legible early on, so that the edge is seen to move.
+                d.h(seen * shown).overflow_hidden().opacity((shown * 2.).min(1.))
+            })
+            .child(content)
+            // Rows that are closing take no clicks.
+            .when(!open, |d| d.child(div().absolute().inset_0().block_mouse_except_scroll()))
+    }
+}
+
+/// See [`SettingsForm::plan_notice`].
+#[derive(IntoElement)]
+struct PlanNotice {
+    open: bool,
+    focus: FocusHandle,
+    theme: Theme,
+}
+
+impl RenderOnce for PlanNotice {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self { open, focus, theme } = self;
+        let sample = Presence::new("plan-notice", open)
+            .transition(motion::transition(if open { 200 } else { 150 }))
+            .sample(window, cx);
+        let layer = div().id("plan-notice-layer").absolute().inset_0();
+        if !sample.should_render() {
+            return layer;
+        }
+        let shown = sample.progress;
+        let card = div()
+            .id("plan-notice")
+            .debug_selector(|| "notice".into())
+            .role(Role::Group)
+            .aria_label("You're using your ChatGPT plan")
+            .aria_description(
+                "Eligible usage in this app uses your ChatGPT plan. \
+                 Manage usage in your ChatGPT settings.",
+            )
+            .when(open, |d| d.key_context(NOTICE_CONTEXT).track_focus(&focus))
+            .relative()
+            .top(px(motion::SLIDE * (1. - shown)))
+            .w(px(360.))
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface)
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(15.))
+                    .child("You're using your ChatGPT plan"),
+            )
+            .child(div().text_color(theme.muted).child(
+                "Eligible usage in this app uses your ChatGPT plan. \
+                 Manage usage in your ChatGPT settings.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("manage-usage")
+                            .h(px(28.))
+                            .label(
+                                match crate::keymap::label("settings.manage_usage", cx).as_str() {
+                                    "" => "Manage usage".to_string(),
+                                    k => format!("Manage usage  {k}"),
+                                },
+                            )
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(ManageUsage), cx)
+                            }),
+                    )
+                    .child(Button::new("got-it").primary().h(px(28.)).label("Got it  ↵").on_click(
+                        |_, window, cx| window.dispatch_action(Box::new(DismissNotice), cx),
+                    )),
+            );
+        let layer = layer
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::black().opacity(0.35))
+            .opacity(shown);
+        if open {
+            // Clicks and scrolling stop here, not at the form behind.
+            layer.occlude().child(card)
+        } else {
+            // The form has the keyboard and the mouse again.
+            layer.child(untouchable(card)).unspoken()
+        }
+    }
+}
+
+/// Draws `element`, centered, without any part of it noticing the mouse: what
+/// is behind it does. The kit's buttons would keep a click from giving focus.
+fn untouchable(element: impl IntoElement) -> impl IntoElement {
+    let element = div().size_full().flex().items_center().justify_center().child(element);
+    let mut element = element.into_any_element();
+    canvas(
+        move |bounds, window, cx| {
+            // The mouse only counts within the mask set here; drawing has its own.
+            let nowhere = ContentMask { bounds: Bounds::default() };
+            window.with_content_mask(Some(nowhere), |window| {
+                element.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx)
+            });
+            element
+        },
+        |_, mut element, window, cx| element.paint(window, cx),
+    )
+    .size_full()
+}
+
+/// Plain text, which VoiceOver reads too.
+fn text(
+    id: impl Into<gpui::ElementId>,
+    text: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    let text = text.into();
+    div().id(id).says(text.clone()).child(text)
+}
+
+/// Whether `shown` differs from `saved` in anything Save would change. Text
+/// is compared as it is used: trimmed, and an empty prompt is the default.
+fn unsaved(saved: &Settings, shown: &Settings) -> bool {
+    let used = |s: &Settings| Settings {
+        teamwork_site: s.teamwork_site.trim().to_string(),
+        ai_model: s.ai_model.trim().to_string(),
+        email_ai_prompt: s.email_prompt().to_string(),
+        // Applied at once, never by Save.
+        context_paused: false,
+        ..s.clone()
+    };
+    used(saved) != used(shown)
+}
+
+/// Takes over what was saved elsewhere while the form is open: a ChatGPT
+/// sign-in turns that AI on, and collection can be paused. A choice already
+/// edited here is kept.
+fn follow(draft: &mut Settings, saved: &mut Settings, now: &Settings) {
+    if saved.ai != now.ai {
+        if draft.ai == saved.ai {
+            draft.ai = now.ai;
+        }
+        saved.ai = now.ai;
+    }
+    saved.context_paused = now.context_paused;
+    draft.context_paused = now.context_paused;
 }
 
 fn typed(input: &Entity<TextInput>, cx: &App) -> Option<String> {
@@ -1630,6 +1965,361 @@ fn input_colors(theme: &Theme) -> InputColors {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use gpui::{Modifiers, Render, TestAppContext, VisualTestContext, size};
+
+    /// A choice that opens two rows of 40, with a row of 20 on either side.
+    struct Host {
+        open: bool,
+        /// Has the keyboard focus of the second of the two.
+        focus: FocusHandle,
+        reveal: Reveal,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (focus, clicks) = (self.focus.clone(), self.clicks.clone());
+            let marker = self.reveal.marker(&focus, 0);
+            let opened = Opened {
+                id: "opened",
+                open: self.open,
+                focused: self.open && focus.is_focused(window),
+                rows: Box::new(move |_, _| {
+                    let first = div()
+                        .id("first")
+                        .debug_selector(|| "first".into())
+                        .says("first")
+                        .on_click(move |_, _, _| clicks.set(clicks.get() + 1));
+                    let second =
+                        div().debug_selector(|| "second".into()).track_focus(&focus).child(marker);
+                    vec![first.h(px(40.)).into_any_element(), second.h(px(40.)).into_any_element()]
+                }),
+            };
+            let row = |name: &'static str| {
+                div().debug_selector(move || name.into()).h(px(20.)).flex_none()
+            };
+            let area = div().id("area").size_full().flex().flex_col().gap_4();
+            let area = area.child(row("above")).child(opened).child(row("below"));
+            self.reveal.area(area, 0, window)
+        }
+    }
+
+    const CLOSED: f32 = 20. + 16.;
+    const OPEN: f32 = CLOSED + 2. * (40. + 16.);
+
+    fn host(open: bool, cx: &mut TestAppContext) -> (Entity<Host>, &mut VisualTestContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| Host {
+            open,
+            focus: cx.focus_handle(),
+            reveal: Reveal::default(),
+            clicks: Rc::default(),
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn set(open: bool, view: &Entity<Host>, cx: &mut VisualTestContext) {
+        view.update(cx, |v, cx| {
+            v.open = open;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    /// Draws the frame `ms` later; false when none was asked for.
+    fn frame(ms: u64, cx: &mut VisualTestContext) -> bool {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        let asked = cx.update(|window, cx| window.simulate_next_frame(cx)) > 0;
+        cx.run_until_parked();
+        asked
+    }
+
+    fn top(name: &'static str, cx: &mut VisualTestContext) -> f32 {
+        cx.debug_bounds(name).unwrap().top().into()
+    }
+
+    #[gpui::test]
+    fn rows_open_and_close_without_a_jump(cx: &mut TestAppContext) {
+        let (view, cx) = host(false, cx);
+        assert_eq!(top("below", cx), CLOSED);
+        assert!(cx.debug_bounds("first").is_none());
+
+        set(true, &view, cx);
+        assert_eq!(top("below", cx), CLOSED, "starts from nothing");
+        assert!(frame(30, cx));
+        let midway = top("below", cx);
+        assert!(midway > CLOSED && midway < OPEN, "{midway}");
+        let first = top("first", cx);
+        assert!(first < CLOSED && first > CLOSED - ROWS_FROM, "on its way down: {first}");
+        frame(UNFOLD - 30, cx);
+        assert_eq!(top("below", cx), OPEN);
+        frame(16, cx);
+        assert!(!frame(16, cx), "comes to rest");
+
+        set(false, &view, cx);
+        assert_eq!(top("below", cx), OPEN, "starts from its full height");
+        frame(20, cx);
+        let midway = top("below", cx);
+        assert!(midway > CLOSED && midway < OPEN, "{midway}");
+        set(true, &view, cx);
+        assert_eq!(top("below", cx), midway, "turns around where it is");
+        set(false, &view, cx);
+        frame(FOLD, cx);
+        assert_eq!(top("below", cx), CLOSED);
+        assert!(cx.debug_bounds("first").is_none(), "gone, not just hidden");
+    }
+
+    #[gpui::test]
+    fn rows_below_the_window_do_not_hurry_the_rest(cx: &mut TestAppContext) {
+        let (view, cx) = host(false, cx);
+        set(true, &view, cx);
+        frame(60, cx);
+        let whole = top("below", cx);
+        set(false, &view, cx);
+        frame(FOLD, cx);
+
+        let window = CLOSED + (OPEN - CLOSED) / 2.;
+        cx.simulate_resize(size(px(300.), px(window)));
+        set(true, &view, cx);
+        frame(60, cx);
+        let cut = top("below", cx);
+        assert!(cut > CLOSED && cut < whole && cut < window, "{cut} {whole}");
+        frame(UNFOLD, cx);
+        assert_eq!(top("below", cx), OPEN, "all there in the end");
+    }
+
+    #[gpui::test]
+    fn rows_already_open_do_not_move(cx: &mut TestAppContext) {
+        let (_, cx) = host(true, cx);
+        assert_eq!(top("below", cx), OPEN);
+        assert!(!frame(16, cx));
+        assert_eq!(top("below", cx), OPEN);
+    }
+
+    #[gpui::test]
+    fn closing_rows_take_no_clicks_and_are_not_read(cx: &mut TestAppContext) {
+        let (view, cx) = host(true, cx);
+        cx.simulate_accessibility_activation();
+        // The tree does not list what is hidden, only the group that is.
+        let hidden = |cx: &mut VisualTestContext| {
+            let tree = cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.debug_a11y_tree_json().unwrap().to_string()
+            });
+            assert!(tree.contains("first"), "{tree}");
+            tree.contains("Group")
+        };
+        let clicks = view.read_with(cx, |v, _| v.clicks.clone());
+        let at = cx.debug_bounds("first").unwrap().center();
+        cx.simulate_click(at, Modifiers::default());
+        assert_eq!(clicks.get(), 1);
+        assert!(!hidden(cx));
+        set(false, &view, cx);
+        assert!(cx.debug_bounds("first").is_some());
+        cx.simulate_click(at, Modifiers::default());
+        assert_eq!(clicks.get(), 1);
+        assert!(hidden(cx));
+    }
+
+    #[gpui::test]
+    fn a_control_focused_while_its_rows_open_is_in_view(cx: &mut TestAppContext) {
+        let (view, cx) = host(false, cx);
+        cx.simulate_resize(size(px(300.), px(100.)));
+        set(true, &view, cx);
+        frame(20, cx);
+        view.update_in(cx, |v, window, cx| v.focus.clone().focus(window, cx));
+        cx.run_until_parked();
+        let control = cx.debug_bounds("second").unwrap();
+        assert!(control.top() >= px(0.) && control.bottom() <= px(100.), "{control:?}");
+        assert_eq!(top("below", cx) - top("above", cx), OPEN, "open at once");
+        frame(20, cx);
+        assert_eq!(cx.debug_bounds("second"), Some(control));
+    }
+
+    #[gpui::test]
+    fn reduced_motion_opens_and_closes_at_once(cx: &mut TestAppContext) {
+        let (view, cx) = host(false, cx);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        set(true, &view, cx);
+        assert_eq!(top("below", cx), OPEN);
+        set(false, &view, cx);
+        assert_eq!(top("below", cx), CLOSED);
+        assert!(cx.debug_bounds("first").is_none());
+    }
+
+    /// The notice over a form that is one large field, used as in the windows.
+    struct NoticeHost {
+        open: bool,
+        field: FocusHandle,
+        notice: FocusHandle,
+        clicks: usize,
+        dismissed: usize,
+        managed: usize,
+    }
+
+    impl Render for NoticeHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if self.open && !self.notice.is_focused(window) {
+                self.notice.focus(window, cx);
+            }
+            let theme = Theme::for_appearance(gpui::WindowAppearance::Light);
+            let form = div()
+                .id("form")
+                .size_full()
+                .track_focus(&self.field)
+                .on_click(cx.listener(|this, _, _, _| this.clicks += 1));
+            div()
+                .size_full()
+                .relative()
+                .on_action(cx.listener(|this, _: &DismissNotice, window, cx| {
+                    this.dismissed += 1;
+                    this.open = false;
+                    this.field.focus(window, cx);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &ManageUsage, _, _| this.managed += 1))
+                .child(form)
+                .child(PlanNotice { open: self.open, focus: self.notice.clone(), theme })
+        }
+    }
+
+    fn notice_host(cx: &mut TestAppContext) -> (Entity<NoticeHost>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let store = quarter_storage::Store::open_in_memory().unwrap();
+            cx.set_global(crate::keymap::load(&store));
+            crate::keymap::apply(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let field = cx.focus_handle();
+            field.focus(window, cx);
+            let notice = cx.focus_handle();
+            NoticeHost { open: false, field, notice, clicks: 0, dismissed: 0, managed: 0 }
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn show_notice(view: &Entity<NoticeHost>, cx: &mut VisualTestContext) {
+        view.update(cx, |v, cx| {
+            v.open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_notice_rises_into_place_and_leaves_the_same_way(cx: &mut TestAppContext) {
+        let (view, cx) = notice_host(cx);
+        assert!(cx.debug_bounds("notice").is_none());
+        show_notice(&view, cx);
+        let start = top("notice", cx);
+        assert!(frame(50, cx));
+        let midway = top("notice", cx);
+        assert!(midway < start && midway > start - 8., "{midway}");
+
+        cx.simulate_keystrokes("enter");
+        assert_eq!(top("notice", cx), midway, "turns around where it is");
+        frame(20, cx);
+        let leaving = top("notice", cx);
+        assert!(leaving > midway && leaving < start, "{leaving}");
+        show_notice(&view, cx);
+        assert_eq!(top("notice", cx), leaving, "and again");
+        frame(200, cx);
+        assert_eq!(top("notice", cx), start - 8.);
+        frame(16, cx);
+        assert!(!frame(16, cx), "comes to rest");
+
+        cx.simulate_keystrokes("enter");
+        assert_eq!(top("notice", cx), start - 8.);
+        frame(140, cx);
+        assert!(cx.debug_bounds("notice").is_some());
+        frame(10, cx);
+        assert!(cx.debug_bounds("notice").is_none());
+        assert!(!frame(16, cx));
+    }
+
+    #[gpui::test]
+    fn the_notice_has_the_keyboard_until_dismissed(cx: &mut TestAppContext) {
+        let (view, cx) = notice_host(cx);
+        show_notice(&view, cx);
+        frame(50, cx);
+        cx.simulate_keystrokes("enter");
+        assert!(cx.debug_bounds("notice").is_some());
+        cx.simulate_keystrokes("enter escape cmd-m");
+        view.update_in(cx, |v, window, _| {
+            assert_eq!((v.dismissed, v.managed), (1, 0));
+            assert!(v.field.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn an_open_notice_keeps_clicks_from_the_form(cx: &mut TestAppContext) {
+        let (view, cx) = notice_host(cx);
+        show_notice(&view, cx);
+        frame(200, cx);
+        let card = cx.debug_bounds("notice").unwrap();
+        // Beside the card, on its text, and on "Got it".
+        let beside = card.origin - gpui::point(px(10.), px(10.));
+        let on_text = card.origin + gpui::point(px(30.), px(30.));
+        let got_it = card.bottom_right() - gpui::point(px(40.), px(34.));
+        for at in [beside, on_text, got_it] {
+            cx.simulate_click(at, Modifiers::default());
+            assert_eq!(view.read_with(cx, |v, _| v.clicks), 0, "{at:?}");
+        }
+        assert_eq!(view.read_with(cx, |v, _| v.dismissed), 1);
+    }
+
+    #[gpui::test]
+    fn a_leaving_notice_lets_clicks_through_and_is_not_read(cx: &mut TestAppContext) {
+        let (view, cx) = notice_host(cx);
+        cx.simulate_accessibility_activation();
+        // The tree does not say what is hidden, but only lists the layer when
+        // it hides what is in it.
+        let hidden = |cx: &mut VisualTestContext| {
+            let tree = cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.debug_a11y_tree_json().unwrap().to_string()
+            });
+            tree.contains("plan-notice-layer")
+        };
+        show_notice(&view, cx);
+        frame(200, cx);
+        assert!(!hidden(cx));
+        // In the card's bottom right corner, inside its padding of 20.
+        let card = cx.debug_bounds("notice").unwrap();
+        let got_it = card.bottom_right() - gpui::point(px(40.), px(34.));
+        cx.simulate_click(got_it, Modifiers::default());
+        assert_eq!(view.read_with(cx, |v, _| v.dismissed), 1);
+        assert_eq!(cx.debug_bounds("notice"), Some(card), "still there, in place");
+        assert!(hidden(cx));
+
+        // Even a click on its button reaches the form, and focuses it.
+        view.update_in(cx, |v, window, cx| {
+            v.clicks = 0;
+            window.blur(cx);
+        });
+        cx.simulate_click(got_it, Modifiers::default());
+        assert!(cx.debug_bounds("notice").is_some());
+        view.update_in(cx, |v, window, _| {
+            assert_eq!((v.dismissed, v.clicks), (1, 1));
+            assert!(v.field.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn reduced_motion_shows_and_drops_the_notice_at_once(cx: &mut TestAppContext) {
+        let (view, cx) = notice_host(cx);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        show_notice(&view, cx);
+        assert!(cx.debug_bounds("notice").is_some());
+        assert!(!frame(16, cx));
+        cx.simulate_keystrokes("enter");
+        assert!(cx.debug_bounds("notice").is_none());
+    }
 
     #[test]
     fn rounding_fields_leave_out_the_other_time_settings() {
@@ -1642,6 +2332,48 @@ mod tests {
         let d = Settings { context_enabled: true, ..Settings::default() };
         let f = context_choice_fields(&d);
         assert!(!f.contains(&Field::ExcludeKind) && !f.contains(&Field::ExcludeValue));
+    }
+
+    #[test]
+    fn only_real_edits_are_unsaved() {
+        let saved = Settings { teamwork_site: " acme ".into(), ..Settings::default() };
+        let mut shown = Settings {
+            teamwork_site: "acme".into(),
+            // The field shows the default prompt when none is saved.
+            email_ai_prompt: DEFAULT_EMAIL_PROMPT.into(),
+            ..saved.clone()
+        };
+        assert!(!unsaved(&saved, &shown));
+        shown.email_ai_prompt.clear();
+        assert!(!unsaved(&saved, &shown));
+        shown.email_ai_prompt = "Be brief".into();
+        assert!(unsaved(&saved, &shown));
+        shown.email_ai_prompt.clear();
+        shown.align_minutes = 15;
+        assert!(unsaved(&saved, &shown));
+        shown.align_minutes = saved.align_minutes;
+        assert!(!unsaved(&saved, &shown));
+    }
+
+    #[test]
+    fn changes_saved_elsewhere_are_not_unsaved() {
+        let mut saved = Settings::default();
+        let mut draft = Settings { twelve_hour: false, ..saved.clone() };
+        let now = Settings { ai: AiKind::ApiKey, context_paused: true, ..saved.clone() };
+        follow(&mut draft, &mut saved, &now);
+        assert_eq!((draft.ai, draft.context_paused), (AiKind::ApiKey, true));
+        assert!(unsaved(&saved, &draft), "the edit here is kept");
+        draft.twelve_hour = true;
+        assert!(!unsaved(&saved, &draft));
+    }
+
+    #[test]
+    fn a_choice_edited_here_outlives_one_saved_elsewhere() {
+        let mut saved = Settings::default();
+        let mut draft = Settings { ai: AiKind::ApiKey, ..saved.clone() };
+        let now = Settings { ai: AiKind::ChatGpt, ..saved.clone() };
+        follow(&mut draft, &mut saved, &now);
+        assert_eq!((draft.ai, saved.ai), (AiKind::ApiKey, AiKind::ChatGpt));
     }
 
     #[test]

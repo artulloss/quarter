@@ -4,6 +4,26 @@ Each release's section here becomes its GitHub release notes and the message
 of its commit in the public repository (scripts/release.sh). Keep each bullet
 on one line: GitHub shows line breaks in release notes as they are.
 
+## 0.6.0
+
+- Setup now asks whether to show times as 12-hour (2:30 PM) or 24-hour (14:30), and starts with what your Mac uses.
+- Editing an entry in Review Time now has a Billable checkbox next to its time and description.
+- Entries on local projects can be marked non-billable too, with B, the More menu or the new checkbox.
+- A local task remembers whether it is billable: new entries start with your last choice, and earlier ones stay as they were.
+- The day headers in Review Time no longer count local entries as left to submit.
+- Moving a submitted entry to another time with AI now updates it in your time tracker. Before, the new time was logged as a second entry and the old one deleted separately, so the time could be counted twice.
+- Everything in Review Time can now be done with the mouse: the keys in the footer are buttons, and More next to them lists the rest. The footer shows long messages in full.
+- ⇧⌘E in Review Time opens the CSV export. Change the key in Settings › Shortcuts.
+- A decimal without a unit now means hours when you type a duration: 1.25 is 1:15. Whole numbers still mean minutes.
+- Settings asks before closing with unsaved changes, also when you quit Quarter or restart it to update.
+- VoiceOver reads Quarter's lists, buttons, fields and messages, and never what is typed in an API key field.
+- VoiceOver reads the projects you can pick in New Task from Email, which one you picked, the files as you move through them, and messages such as a missing project.
+- Moving through New Task from Email, Settings and setup with the keyboard or VoiceOver now scrolls to the control you are at.
+- Text is easier to read in light and dark mode, also in the Task Picker over a bright or busy wallpaper.
+- The Settings window can be resized, and Review Time keeps what is left to submit in view when it is narrow.
+- Setup steps, the settings a switch opens, the shortcut keys in setup and "Thinking…" now move gently, unless Reduce Motion is on.
+- Quarter now downloads as a disk image: open Quarter.dmg and drag Quarter to Applications. Installed copies keep updating themselves.
+
 ## 0.5.0
 
 - When rounding is always up, short consecutive entries in the same project that fit in one rounding interval are now billed together on the latest task: 6 and 7 minutes make one 15-minute entry, not two. ⌘Z in Review Time undoes it, and Settings › Time turns it off.

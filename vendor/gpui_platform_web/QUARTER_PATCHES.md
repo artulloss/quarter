@@ -8,17 +8,21 @@ go, so the website's demo needs several at once. Changes are marked
 
 - `platform.rs` `open_window`: any number of windows and every window kind
   (anchored popups still fail). The first window takes the canvas graphics
-  started with; later ones get a new canvas and a surface from the same
-  `wgpu::Instance`, so all windows share one device.
+  started with; later ones get a new canvas. With WebGPU its surface comes
+  from the same `wgpu::Instance`, so all windows share one device. A WebGL2
+  device can only draw to its own canvas, so there every window gets its own.
 - `window.rs`: each window lives in a host `<div data-gpui-window>` holding
   its canvas and IME mirror, absolutely positioned and sized to the window's
   content, inside the page's `[data-gpui-windows]` element (or the body).
+  - A resizable window's host carries `data-min-size="<width> <height>"`; the
+    page draws the zoom button and resize edges, which act on the host's size.
   - Active status follows DOM focus inside the host (and page focus), so only
     one window is active; changes are reported after the focus event, never
     from inside a GPUI call such as `activate`, which would re-enter GPUI.
   - `activate` focuses the window's IME mirror; `set_title` sets the host's
     `data-title` (the page frames windows) instead of `document.title`;
-    `resize` acts on the host; dropping the window removes it.
+    `resize` acts on the host; dropping the window removes it and releases its
+    WebGL2 context, if it has one (browsers allow only a few at a time).
   - A `gpui-close` event on the host asks `should_close` and then closes the
     window, like a native close button.
 - `events.rs`: focus listeners are `focusin`/`focusout` (plus window `blur`)

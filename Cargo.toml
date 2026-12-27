@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/core", "crates/storage", "crates/platform", "crates/teamwork", "crates/updater", "crates/ai", "crates/desktop"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -29,6 +29,9 @@ gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre"
 # live demo (see vendor/gpui_platform_web/QUARTER_PATCHES.md).
 [patch.crates-io]
 gpui_platform_web = { path = "vendor/gpui_platform_web" }
+# Menus and dropdowns that VoiceOver can follow (see
+# vendor/gpui-component/QUARTER_PATCHES.md).
+gpui-component = { path = "vendor/gpui-component" }
 
 [profile.release]
 opt-level = 3
