@@ -10,6 +10,7 @@
 //!   web app, browsers, terminals, …) produce no identifiers of their own,
 //!   so they can never establish an association by themselves. Code hosts
 //!   are generic too, but a repository path on them is specific.
+//! * A task's own page at the provider gives only that task, not its site.
 //! * Paths give one folder name: the open project's, or for a folder named
 //!   like `public` or `src` the project it is part of. The rest is dropped.
 //! * Window titles are only used for apps with nothing better, are
@@ -209,7 +210,8 @@ const LOCAL_SUFFIXES: &[&str] =
 /// Longest window-title key kept.
 const MAX_TITLE: usize = 80;
 
-fn host_matches(host: &str, pattern: &str) -> bool {
+/// Whether `host` is `pattern` or a subdomain of it.
+pub fn host_matches(host: &str, pattern: &str) -> bool {
     host == pattern || host.strip_suffix(pattern).is_some_and(|rest| rest.ends_with('.'))
 }
 
@@ -648,7 +650,10 @@ pub fn normalize(raw: &RawObservation, exclusions: &Exclusions) -> Option<Contex
             if exclusions.host(&url.host) {
                 return None;
             }
-            url_keys(url, &mut ctx.keys);
+            match &raw.task {
+                Some(task) => ctx.keys.push(task.clone()),
+                None => url_keys(url, &mut ctx.keys),
+            }
         }
         let workspace = raw
             .workspace
@@ -683,7 +688,7 @@ pub fn normalize(raw: &RawObservation, exclusions: &Exclusions) -> Option<Contex
         .keys
         .iter()
         .find(|k| k.kind != ContextKind::App)
-        .map(|k| k.value.clone())
+        .map(|k| k.label().to_string())
         .unwrap_or_else(|| ctx.app_name.clone());
     Some(ctx)
 }
@@ -751,6 +756,7 @@ mod tests {
             app_name: name.into(),
             window_title: Some(title.into()),
             url: url.map(Into::into),
+            task: None,
             private: false,
             workspace: None,
             document: None,
@@ -779,6 +785,25 @@ mod tests {
         assert!(clean_url("file:///Users/me/secret.txt").is_none());
         assert!(clean_url("chrome://settings").is_none());
         assert!(clean_url("not a url").is_none());
+    }
+
+    #[test]
+    fn a_task_page_gives_only_its_task() {
+        let page = |url: &str| RawObservation {
+            task: Some(ContextKey::task_page("teamwork", "42")),
+            ..raw("com.google.Chrome", "Google Chrome", "Design hero", Some(url))
+        };
+        // A custom domain is not a generic site, but still the provider's.
+        for url in ["https://acme.teamwork.com/app/tasks/42", "https://pm.acme.com/app/tasks/42"] {
+            let ctx = normalize(&page(url), &Exclusions::default()).unwrap();
+            assert_eq!(keys(&ctx), ["task:teamwork:42"]);
+            assert_eq!(ctx.label, "task page");
+        }
+        let url = "https://pm.acme.com/app/tasks/42";
+        let private = RawObservation { private: true, ..page(url) };
+        assert!(normalize(&private, &Exclusions::default()).unwrap().keys.is_empty());
+        let excluded = Exclusions { hosts: vec!["acme.com".into()], ..Default::default() };
+        assert_eq!(normalize(&page(url), &excluded), None);
     }
 
     #[test]

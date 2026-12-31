@@ -155,6 +155,10 @@ pub struct Settings {
     pub week_starts_monday: bool,
     /// Show times as `2:05 PM` (else `14:05`). Follows the system until saved.
     pub twelve_hour: bool,
+    /// Open Review Time in the timeline by default.
+    pub review_timeline: bool,
+    /// Open edit and conflict previews in the timeline by default.
+    pub diff_timeline: bool,
     /// New Task from Email: let the AI draft (⌘E) fill in a due date the
     /// email states or implies.
     pub email_infer_due: bool,
@@ -193,7 +197,8 @@ pub struct Settings {
     pub remind_enabled: bool,
     /// Minutes of untracked work before the reminder.
     pub remind_minutes: i64,
-    /// Notify when work goes on in another project than the running timer's.
+    /// Notify when work goes on in another project than the running timer's, or
+    /// on another task's page.
     /// Same needs as `remind_enabled`, but independent of it.
     pub remind_switch_enabled: bool,
     /// Minutes in the other project before that reminder.
@@ -266,6 +271,8 @@ impl Default for Settings {
             ai_fallback: false,
             week_starts_monday: true,
             twelve_hour: true,
+            review_timeline: true,
+            diff_timeline: true,
             email_infer_due: true,
             email_infer_estimate: true,
             email_auto_draft: false,
@@ -352,6 +359,8 @@ impl Settings {
             week_starts_monday: get("review.week_start").is_none_or(|v| v != "sunday"),
             twelve_hour: get("display.clock")
                 .map_or_else(quarter_platform::prefers_twelve_hour, |v| v != "24"),
+            review_timeline: get("review.view").is_none_or(|v| v != "table"),
+            diff_timeline: get("diff.view").is_none_or(|v| v != "table"),
             email_infer_due: get("email.infer_due").is_none_or(|v| v != "0"),
             email_infer_estimate: get("email.infer_estimate").is_none_or(|v| v != "0"),
             email_auto_draft: get("email.auto_draft").is_some_and(|v| v == "1"),
@@ -407,6 +416,9 @@ impl Settings {
             if self.week_starts_monday { "monday" } else { "sunday" },
         )?;
         store.set_setting("display.clock", if self.twelve_hour { "12" } else { "24" })?;
+        let view = |timeline| if timeline { "timeline" } else { "table" };
+        store.set_setting("review.view", view(self.review_timeline))?;
+        store.set_setting("diff.view", view(self.diff_timeline))?;
         store.set_setting("email.infer_due", if self.email_infer_due { "1" } else { "0" })?;
         store.set_setting(
             "email.infer_estimate",
@@ -503,7 +515,12 @@ pub fn build_provider(
 ) -> Result<Option<Arc<dyn Provider>>, String> {
     match settings.provider {
         ProviderKind::Local => Ok(None),
-        ProviderKind::Mock => Ok(Some(Arc::new(MockProvider::from_env(MOCK_TASKS)))),
+        ProviderKind::Mock => {
+            let mut mock = MockProvider::from_env(MOCK_TASKS);
+            // The demo's sent entries are seeded or saved with the page.
+            mock.only_issued_readable = crate::demo::enabled();
+            Ok(Some(Arc::new(mock)))
+        }
         ProviderKind::Teamwork => {
             let site = &settings.teamwork_site;
             Ok(Some(Arc::new(teamwork_provider(site, "", stored_teamwork_key, settings_name)?)))
@@ -542,6 +559,11 @@ pub fn build_ai(
     settings_name: &str,
 ) -> Result<Option<Arc<dyn AiProvider>>, String> {
     use quarter_ai::{Fallback, chatgpt::ChatGptProvider, openai::ApiKeyProvider};
+    // Whatever is configured, even nothing.
+    #[cfg(feature = "snapshot")]
+    if let Some(fake) = crate::ai::fake::from_env() {
+        return Ok(Some(fake));
+    }
     let api = || -> Result<ApiKeyProvider, String> {
         let key =
             openai_key().ok_or_else(|| format!("Add an OpenAI API key in {settings_name}"))?;
@@ -595,6 +617,8 @@ mod tests {
             ai_fallback: true,
             week_starts_monday: false,
             twelve_hour: false,
+            review_timeline: false,
+            diff_timeline: false,
             email_infer_due: false,
             email_infer_estimate: false,
             email_auto_draft: true,

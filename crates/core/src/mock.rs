@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::provider::{
     Attachment, Comment, Identity, NewTask, Provider, ProviderError, ProviderResult, RemoteProject,
-    RemoteTask, TaskList, TimeEntry,
+    RemoteTask, RemoteTime, TaskList, TaskLookup, TimeEntry,
 };
 use crate::{Catalog, Project, ProjectId, Task, TaskId};
 
@@ -182,12 +182,27 @@ pub fn mock_tasks(count: usize) -> Vec<Task> {
 struct MockState {
     created: Vec<RemoteTask>,
     logged: Vec<(String, TimeEntry)>,
+    /// Entries ever logged, so that a deleted one's id is not used again.
+    entry_ids: usize,
     /// (task id, comment)
     comments: Vec<(String, Comment)>,
     /// (task id, file name)
     files: Vec<(String, String)>,
     completed: Vec<String>,
     descriptions: Vec<(String, String)>,
+}
+
+/// Where the mock pretends its tasks have pages. Nothing is there, so it is not
+/// a `task_url` to open.
+const MOCK_TASK_PAGES: &str = "https://mock.example/tasks/";
+
+/// The time, but later than the last one: two mocks made in the same
+/// millisecond are still different accounts.
+fn next_run() -> crate::Millis {
+    static LAST: Mutex<crate::Millis> = Mutex::new(0);
+    let mut last = LAST.lock().unwrap();
+    *last = crate::now_ms().max(*last + 1);
+    *last
 }
 
 /// In-memory provider. `QUARTER_MOCK_OFFLINE=1` makes every call fail with a
@@ -198,6 +213,10 @@ pub struct MockProvider {
     tasks: Vec<RemoteTask>,
     state: Mutex<MockState>,
     pub offline: bool,
+    /// Entries it didn't issue can't be read back, so their updates and
+    /// deletions go unchecked. For the demo, whose saved entries outlive the
+    /// mock that logged them.
+    pub only_issued_readable: bool,
     latency: Duration,
     /// Distinguishes ids across runs: like a real service, the mock must
     /// never hand out an id it already returned to a previous process.
@@ -212,8 +231,9 @@ impl MockProvider {
             tasks,
             state: Mutex::default(),
             offline: false,
+            only_issued_readable: false,
             latency: Duration::ZERO,
-            run: crate::now_ms(),
+            run: next_run(),
         }
     }
 
@@ -233,6 +253,18 @@ impl MockProvider {
         self.state.lock().unwrap().logged.clone()
     }
 
+    /// Edits a logged entry as if on the website, even when offline.
+    pub fn change_logged(&self, id: &str, change: impl FnOnce(&mut TimeEntry)) {
+        let mut state = self.state.lock().unwrap();
+        let (_, entry) = state.logged.iter_mut().find(|(i, _)| i == id).expect("a logged entry");
+        change(entry);
+    }
+
+    /// Deletes a logged entry as if on the website, even when offline.
+    pub fn remove_logged(&self, id: &str) {
+        self.state.lock().unwrap().logged.retain(|(i, _)| i != id);
+    }
+
     fn call(&self) -> ProviderResult<()> {
         if !self.latency.is_zero() {
             std::thread::sleep(self.latency);
@@ -241,6 +273,26 @@ impl MockProvider {
             return Err(ProviderError::Network("mock provider is offline".into()));
         }
         Ok(())
+    }
+
+    /// A logged entry as the provider reports it: a task brings its own
+    /// project and names.
+    fn remote_time(&self, state: &MockState, id: &str, entry: &TimeEntry) -> RemoteTime {
+        let task = self.tasks.iter().chain(&state.created).find(|t| t.id == entry.task_id);
+        let project_id = task.map_or(&entry.project_id, |t| &t.project_id);
+        let project = self.projects.iter().find(|p| p.id == *project_id);
+        RemoteTime {
+            id: id.into(),
+            task_id: entry.task_id.clone(),
+            task_name: task.map(|t| t.name.clone()).unwrap_or_default(),
+            project_id: project_id.clone(),
+            project_name: project.map(|p| p.name.clone()).unwrap_or_default(),
+            client: project.map(|p| p.client.clone()).unwrap_or_default(),
+            started_at: Some(entry.started_at),
+            minutes: entry.minutes,
+            description: entry.description.clone(),
+            billable: entry.billable,
+        }
     }
 
     fn project_exists(&self, id: &str) -> bool {
@@ -255,6 +307,20 @@ impl Provider for MockProvider {
 
     fn label(&self) -> String {
         "Mock data".into()
+    }
+
+    fn task_id_from_url(&self, url: &str) -> Option<String> {
+        url.strip_prefix(MOCK_TASK_PAGES).filter(|id| !id.is_empty()).map(Into::into)
+    }
+
+    fn find_task(&self, task_id: &str) -> ProviderResult<TaskLookup> {
+        self.call()?;
+        let state = self.state.lock().unwrap();
+        if state.completed.iter().any(|id| id == task_id) {
+            return Ok(TaskLookup::Completed);
+        }
+        let task = self.tasks.iter().chain(&state.created).find(|t| t.id == task_id);
+        Ok(task.cloned().map_or(TaskLookup::Unavailable, TaskLookup::Open))
     }
 
     fn identity(&self) -> ProviderResult<Identity> {
@@ -311,7 +377,8 @@ impl Provider for MockProvider {
             return Err(ProviderError::Rejected("time must be greater than zero".into()));
         }
         let mut state = self.state.lock().unwrap();
-        let id = format!("log-{}-{}", self.run, state.logged.len() + 1);
+        state.entry_ids += 1;
+        let id = format!("log-{}-{}", self.run, state.entry_ids);
         state.logged.push((id.clone(), entry.clone()));
         Ok(id)
     }
@@ -339,6 +406,38 @@ impl Provider for MockProvider {
         self.call()?;
         self.state.lock().unwrap().logged.retain(|(id, _)| id != remote_id);
         Ok(())
+    }
+
+    fn account(&self) -> ProviderResult<String> {
+        self.call()?;
+        // Its entries live only as long as the process.
+        Ok(format!("mock:{}", self.run))
+    }
+
+    fn time_entries(
+        &self,
+        from: crate::Millis,
+        to: crate::Millis,
+    ) -> ProviderResult<Vec<RemoteTime>> {
+        self.call()?;
+        let state = self.state.lock().unwrap();
+        Ok(state
+            .logged
+            .iter()
+            .filter(|(_, e)| (from..to).contains(&e.started_at))
+            .map(|(id, e)| self.remote_time(&state, id, e))
+            .collect())
+    }
+
+    fn time_entry(&self, remote_id: &str) -> ProviderResult<Option<RemoteTime>> {
+        self.call()?;
+        let issued = || remote_id.starts_with(&format!("log-{}-", self.run));
+        if self.only_issued_readable && !issued() {
+            return Err(ProviderError::unsupported("Reading time entries"));
+        }
+        let state = self.state.lock().unwrap();
+        let logged = state.logged.iter().find(|(id, _)| id == remote_id);
+        Ok(logged.map(|(id, e)| self.remote_time(&state, id, e)))
     }
 
     fn task_comments(&self, task_id: &str) -> ProviderResult<Vec<Comment>> {
@@ -482,11 +581,102 @@ mod tests {
         assert_eq!(p.find_logged_time(&entry).unwrap(), Some(id));
     }
 
+    fn entry(task_id: &str, project_id: &str, started_at: crate::Millis) -> TimeEntry {
+        TimeEntry {
+            task_id: task_id.into(),
+            project_id: project_id.into(),
+            started_at,
+            minutes: 15,
+            description: "Notes".into(),
+            billable: true,
+        }
+    }
+
+    #[test]
+    fn time_entries_are_listed_by_start_and_read_by_id() {
+        let p = MockProvider::new(10);
+        let task = p.my_tasks().unwrap()[0].clone();
+        let project = p.projects().unwrap().into_iter().find(|x| x.id == task.project_id).unwrap();
+        let ids: Vec<String> = [999, 1000, 1999, 2000]
+            .map(|at| p.log_time(&entry(&task.id, &task.project_id, at)).unwrap())
+            .into();
+        let listed = p.time_entries(1000, 2000).unwrap();
+        assert_eq!(listed.iter().map(|e| &e.id).collect::<Vec<_>>(), [&ids[1], &ids[2]]);
+        let expected = RemoteTime {
+            id: ids[1].clone(),
+            task_id: task.id,
+            task_name: task.name,
+            project_id: project.id,
+            project_name: project.name,
+            client: project.client,
+            started_at: Some(1000),
+            minutes: 15,
+            description: "Notes".into(),
+            billable: true,
+        };
+        assert_eq!(listed[0], expected);
+        assert_eq!(p.time_entry(&ids[1]).unwrap(), Some(expected));
+        assert_eq!(p.time_entry("nope").unwrap(), None);
+    }
+
+    #[test]
+    fn logged_time_can_be_changed_and_removed_behind_quarters_back() {
+        let mut p = MockProvider::new(10);
+        let tasks = p.my_tasks().unwrap();
+        let other = tasks.iter().find(|t| t.project_id != tasks[0].project_id).unwrap();
+        let id = p.log_time(&entry(&tasks[0].id, &tasks[0].project_id, 1000)).unwrap();
+        p.offline = true;
+        p.change_logged(&id, |e| {
+            e.task_id = other.id.clone();
+            e.minutes = 45;
+        });
+        p.offline = false;
+        let read = p.time_entry(&id).unwrap().unwrap();
+        // The entry moves to the new task's project.
+        assert_eq!(
+            (read.task_name, read.project_id, read.minutes),
+            (other.name.clone(), other.project_id.clone(), 45)
+        );
+
+        p.offline = true;
+        p.remove_logged(&id);
+        p.offline = false;
+        assert_eq!(p.time_entry(&id).unwrap(), None);
+        assert!(p.time_entries(0, 2000).unwrap().is_empty());
+        // Its id is never handed out again.
+        assert_ne!(p.log_time(&entry(&tasks[0].id, &tasks[0].project_id, 1000)).unwrap(), id);
+    }
+
+    #[test]
+    fn a_demo_mock_cannot_read_entries_it_did_not_issue() {
+        let mut p = MockProvider::new(10);
+        assert_eq!(p.time_entry("demo-1"), Ok(None), "a normal one says it is gone");
+        p.only_issued_readable = true;
+        let unsupported = ProviderError::unsupported("Reading time entries");
+        assert_eq!(p.time_entry("demo-1"), Err(unsupported.clone()));
+        let other_run = MockProvider::new(10).log_time(&entry("1", "p1", 0)).unwrap();
+        assert_eq!(p.time_entry(&other_run), Err(unsupported));
+        let id = p.log_time(&entry("1", "p1", 0)).unwrap();
+        assert!(p.time_entry(&id).unwrap().is_some());
+        p.remove_logged(&id);
+        assert_eq!(p.time_entry(&id), Ok(None), "one it issued is gone");
+    }
+
+    #[test]
+    fn mocks_have_different_accounts() {
+        let (a, b) = (MockProvider::new(1), MockProvider::new(1));
+        assert!(a.account().unwrap().starts_with("mock:"));
+        assert_eq!(a.account().unwrap(), a.account().unwrap());
+        assert_ne!(a.account().unwrap(), b.account().unwrap());
+    }
+
     #[test]
     fn offline_provider_reports_network_errors() {
         let mut p = MockProvider::new(10);
         p.offline = true;
         let err = p.projects().unwrap_err();
         assert!(err.is_transient() && err.maybe_applied());
+        assert!(p.account().is_err());
+        assert!(p.time_entries(0, 1).is_err() && p.time_entry("x").is_err());
     }
 }

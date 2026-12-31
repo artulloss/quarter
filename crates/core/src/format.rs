@@ -79,6 +79,15 @@ pub fn iso_date(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// The day number of `YYYY-MM-DD`, exactly so.
+pub fn parse_iso_date(s: &str) -> Option<i64> {
+    let [y, m, d] = s.split('-').collect::<Vec<_>>()[..] else { return None };
+    if (y.len(), m.len(), d.len()) != (4, 2, 2) {
+        return None;
+    }
+    days_from_civil(y.parse().ok()?, m.parse().ok()?, d.parse().ok()?)
+}
+
 /// Parses a date typed by the user, relative to `today` (a day number):
 /// `2026-12-15`, `12/15` or `12/15/2026` (month first), `15 Dec`, `Dec 15`,
 /// `today`, `tomorrow`, a weekday (`fri`, `friday`: the next one, never

@@ -24,6 +24,9 @@
 //! Opened from a reminder (`reminder.rs`), what is picked or created starts
 //! from when the work began, shown as "Starts from 10:42".
 //!
+//! For a time entry added by hand (Review Time, or `>` Add Time Entry) the
+//! chosen or created task is handed to Review Time and nothing starts.
+//!
 //! When "Ask what you did" is on, ending a session (switch or stop) turns the
 //! palette into a one-line prompt for that session's description: ↵ saves,
 //! esc (or clicking away) skips. It can be filled in later in Review.
@@ -33,6 +36,7 @@
 //! only visible rows are laid out and painted regardless of how many match.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, PathBuilder, Role,
@@ -78,11 +82,14 @@ actions!(
 );
 
 pub(crate) const CONTEXT: &str = "Palette";
+/// How long after opening the list may still change by itself.
+const SETTLE: Duration = Duration::from_secs(1);
 const ROW_HEIGHT: f32 = 48.;
 const PAGE: usize = 7;
 /// Project rows shown above task results in mixed search.
 const MAX_PROJECT_ROWS: usize = 3;
 const ROOT_PLACEHOLDER: &str = "Search tasks, projects, clients…";
+const ENTRY_PLACEHOLDER: &str = "Which task did you work on?";
 const DESCRIBE_PLACEHOLDER: &str = "What did you work on?  (optional)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +122,7 @@ enum Command {
     UndoSwitch,
     OpenCurrentTask,
     ReviewTime,
+    AddEntry,
     NewTaskFromEmail,
     Settings,
     Update,
@@ -181,6 +189,7 @@ fn commands(model: &AppModel) -> Vec<CommandItem> {
         "Check and send your entries",
         Some("palette.history"),
     ));
+    list.push(item(Command::AddEntry, "Add Time Entry…", "Log time that wasn't tracked", None));
     list.push(item(
         Command::NewTaskFromEmail,
         "New Task from Email…",
@@ -217,7 +226,10 @@ fn commands(model: &AppModel) -> Vec<CommandItem> {
                 None,
             ));
         }
-        if let Some(ctx) = model.current_context().filter(|c| !c.keys.is_empty()) {
+        // Nothing is learned about a task's own page.
+        let learns =
+            |c: &quarter_core::context::Context| c.keys.iter().any(|k| k.kind != ContextKind::Task);
+        if let Some(ctx) = model.current_context().filter(learns) {
             list.push(item(
                 Command::ForgetContext,
                 &format!("Forget {}", ctx.label),
@@ -282,8 +294,12 @@ pub struct PaletteView {
     local_notice: Option<String>,
     /// Context and Smart order captured when the picker opened.
     picker: PickerContext,
+    /// Until then, a task page noticed late still goes on top.
+    settles_at: Instant,
     /// Start time for what is picked, when opened from a reminder.
     backdate: Option<Backdate>,
+    /// Picking the task of an entry in Review Time: nothing starts.
+    for_entry: bool,
     /// Result of a context action (pin, not this, exclude, …).
     context_notice: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -303,8 +319,13 @@ impl PaletteView {
             cx.new(|cx| TextInput::new(ROOT_PLACEHOLDER, input_colors(&theme), cx).search());
         input.focus_handle(cx).focus(window, cx);
         let catalog = model.read(cx).catalog.clone();
+        let for_entry = matches!(request, Some(PickerRequest::Entry));
         let (scope, backdate, picker) = match request {
-            Some(r) => (r.scope, Some(r.backdate), r.picked),
+            Some(PickerRequest::Start { scope, backdate, picked }) => {
+                (scope, Some(backdate), *picked)
+            }
+            // What is open now says nothing about earlier work.
+            Some(PickerRequest::Entry) => (None, None, PickerContext::default()),
             None => (None, None, model.read(cx).picker_context()),
         };
         let scope = scope.filter(|p| catalog.project(*p).is_some());
@@ -318,6 +339,8 @@ impl PaletteView {
                 let latest = model.read(cx).catalog.clone();
                 if !Arc::ptr_eq(&latest, &this.catalog) {
                     this.catalog_changed(latest, cx);
+                    this.adopt_page(cx);
+                } else if this.adopt_page(cx) {
                 } else if this.in_commands(cx) {
                     // Stop Timer comes and goes with the timer, the update
                     // item with the updater.
@@ -338,6 +361,9 @@ impl PaletteView {
                         // Clicking a notification brings Quarter to the
                         // front; give the focus back.
                         model.update(cx, |m, cx| m.hide_if_no_windows(cx));
+                    }
+                    if this.for_entry {
+                        model.update(cx, |m, cx| m.entry_task_dismissed(cx));
                     }
                     model.update(cx, |m, cx| m.palette_closed(cx));
                 }
@@ -393,10 +419,13 @@ impl PaletteView {
             local_form: None,
             local_notice: None,
             picker,
+            settles_at: opened_at + SETTLE,
             backdate,
+            for_entry,
             context_notice: None,
             _subscriptions: subscriptions,
         };
+        this.update_placeholder(cx);
         match scope {
             Some(_) => this.set_scope(scope, cx),
             None => this.run_search(cx),
@@ -436,7 +465,9 @@ impl PaletteView {
 
     /// Whether the query lists commands (`>`) rather than tasks.
     fn in_commands(&self, cx: &App) -> bool {
-        self.scope.is_none() && self.input.read(cx).text().trim_start().starts_with('>')
+        self.scope.is_none()
+            && !self.for_entry
+            && self.input.read(cx).text().trim_start().starts_with('>')
     }
 
     /// Rebuilds the command list, re-indexing only when its titles changed.
@@ -489,7 +520,7 @@ impl PaletteView {
                     self.rows.push(Row::Create);
                 }
             }
-            None if q.starts_with('>') => {
+            None if q.starts_with('>') && !self.for_entry => {
                 self.refresh_commands(cx);
                 self.command_index.search(&q[1..], &mut self.command_hits);
                 self.rows.extend(self.command_hits.iter().map(|h| Row::Command(h.index)));
@@ -564,6 +595,31 @@ impl PaletteView {
         self.selected = found.unwrap_or(self.selected.min(self.rows.len().saturating_sub(1)));
     }
 
+    /// The page in front is read only as the picker opens, and its task may
+    /// have to be fetched. Puts that task on top if it arrives before the user
+    /// can have done anything here. Whether it did.
+    fn adopt_page(&mut self, cx: &mut Context<Self>) -> bool {
+        let untouched = Instant::now() < self.settles_at
+            && self.selected == 0
+            && self.backdate.is_none()
+            && !self.for_entry
+            && self.scope.is_none()
+            && self.describing.is_none()
+            && self.local_form.is_none()
+            && self.input.read(cx).text().is_empty();
+        if !untouched {
+            return false;
+        }
+        let latest = self.model.read(cx).picker_context();
+        let page = latest.open_page();
+        if page.is_none() || page == self.picker.open_page() {
+            return false;
+        }
+        self.picker = latest;
+        self.run_search(cx);
+        true
+    }
+
     fn on_query_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.describing.is_some() || self.local_form.is_some() {
             cx.notify();
@@ -589,8 +645,11 @@ impl PaletteView {
 
     fn update_placeholder(&mut self, cx: &mut Context<Self>) {
         // In a project the breadcrumb already names it.
-        let text =
-            if self.scope.is_some() { "Search or create a task…" } else { ROOT_PLACEHOLDER };
+        let text = match self.scope {
+            Some(_) => "Search or create a task…",
+            None if self.for_entry => ENTRY_PLACEHOLDER,
+            None => ROOT_PLACEHOLDER,
+        };
         self.input.update(cx, |input, cx| input.set_placeholder(text, cx));
     }
 
@@ -603,7 +662,9 @@ impl PaletteView {
         self.selected = 0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         if let Some(project) = scope {
-            self.model.update(cx, |m, cx| m.sync_project(project, cx));
+            // Time already worked may belong to a task created just now.
+            let now = self.for_entry;
+            self.model.update(cx, |m, cx| m.sync_project(project, now, cx));
         }
         cx.notify();
     }
@@ -661,8 +722,23 @@ impl PaletteView {
         self.activate(self.selected, window, cx);
     }
 
+    /// Hands the task to the entry in Review Time's editor.
+    fn choose_for_entry(&mut self, task: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+        self.for_entry = false; // answered, not dismissed
+        window.remove_window();
+        self.model.update(cx, |m, cx| m.entry_task_chosen(task, cx));
+    }
+
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         match self.rows.get(ix).copied() {
+            Some(Row::Task(i)) if self.for_entry => {
+                self.choose_for_entry(self.catalog.tasks[i as usize].id, window, cx);
+            }
+            Some(Row::Create) if self.for_entry => {
+                if let Some(id) = self.create(false, cx) {
+                    self.choose_for_entry(id, window, cx);
+                }
+            }
             Some(Row::Task(i)) => {
                 let id = self.catalog.tasks[i as usize].id;
                 let picked = self.picked(cx);
@@ -710,6 +786,15 @@ impl PaletteView {
                 self.input.update(cx, |input, cx| input.set_text("", cx));
                 self.model.update(cx, |model, cx| model.stop(cx));
                 self.close_unless_describing(window, cx);
+                return;
+            }
+            Command::AddEntry => {
+                self.for_entry = true;
+                self.picker = PickerContext::default();
+                self.model.update(cx, |m, _| {
+                    (m.picking_entry_task, m.changing_entry_task) = (true, false)
+                });
+                self.set_scope(None, cx);
                 return;
             }
             Command::UndoSwitch => {
@@ -976,7 +1061,11 @@ impl PaletteView {
             }
         } else {
             self.model.update(cx, |m, _| m.context_not_this(target, &key));
-            format!("Won't suggest this for {} again", key.value)
+            if key.kind == ContextKind::Task {
+                "Won't suggest this for its page again".into()
+            } else {
+                format!("Won't suggest this for {} again", key.value)
+            }
         };
         if let Some(order) = &mut self.picker.order {
             match row {
@@ -1150,7 +1239,8 @@ impl PaletteView {
                     pill(format!("● {elapsed}"), theme.tracking, theme.tracking_bg)
                         .into_any_element()
                 } else if selected {
-                    kbd("↵ Start", theme).into_any_element()
+                    kbd(if self.for_entry { "↵ Choose" } else { "↵ Start" }, theme)
+                        .into_any_element()
                 } else if task.pending {
                     pill("Not synced".into(), theme.muted, theme.kbd_bg).into_any_element()
                 } else {
@@ -1219,7 +1309,9 @@ impl PaletteView {
                     .and_then(|p| self.catalog.project(p))
                     .map_or("", |p| p.name.as_str());
                 let trailing = if selected {
-                    kbd("↵ Create & start", theme).into_any_element()
+                    let verb =
+                        if self.for_entry { "↵ Create & choose" } else { "↵ Create & start" };
+                    kbd(verb, theme).into_any_element()
                 } else {
                     div().into_any_element()
                 };
@@ -1229,6 +1321,7 @@ impl PaletteView {
                     theme.kbd_bg,
                     format!("Create “{}”", self.query(cx).trim()),
                     match crate::keymap::label("palette.create_only", cx).as_str() {
+                        _ if self.for_entry => format!("New task in {project}"),
                         "" => format!("New task in {project}"),
                         k => format!("New task in {project} · {k} create without starting"),
                     },
@@ -1367,6 +1460,9 @@ impl PaletteView {
         } else if query.trim().starts_with('@') {
             "No matching projects".into()
         } else {
+            if self.for_entry {
+                return "No matching tasks. Try @ for projects".into();
+            }
             "No matching tasks. Try @ for projects, > for commands".into()
         }
     }
@@ -1418,7 +1514,7 @@ impl Focusable for PaletteView {
 }
 
 impl Render for PaletteView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let model = self.model.read(cx);
         let backdate = self.backdate.filter(|b| b.applies(model.state()));
@@ -1428,6 +1524,11 @@ impl Render for PaletteView {
                 let text = format!("{verb} from {}", model.settings.time(b.since));
                 (text.clone(), pill(text, theme.tracking, theme.tracking_bg).into_any_element())
             }),
+            _ if self.for_entry => {
+                let changing = self.model.read(cx).changing_entry_task;
+                let text = if changing { "Change task" } else { "New time entry" }.to_string();
+                Some((text.clone(), pill(text, theme.muted, theme.kbd_bg).into_any_element()))
+            }
             TimerState::Running(active) => {
                 let name = model.task(active.task_id).map_or("Tracking", |t| t.name.as_str());
                 let elapsed = format::hm(quarter_core::now_ms() - active.started_at);
@@ -1501,6 +1602,13 @@ impl Render for PaletteView {
             ]
         } else if self.in_commands(cx) {
             vec!["↵ Run".into(), "esc Close".into()]
+        } else if self.for_entry {
+            let back = if self.scope.is_some() { "esc Back" } else { "esc Cancel" };
+            [Some("↵ Choose"), self.scope.is_none().then_some("⇥ Project"), Some(back)]
+                .into_iter()
+                .flatten()
+                .map(String::from)
+                .collect()
         } else if self.scope.is_some() {
             [
                 Some("↵ Start".to_string()),
@@ -1580,11 +1688,13 @@ impl Render for PaletteView {
                 .id("results")
                 .role(Role::ListBox)
                 .aria_label("Results")
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .flex()
                 .flex_col()
                 .child(rows)
+                .child(crate::scroll::bar(&self.scroll, window, cx))
                 .into_any_element()
         };
 

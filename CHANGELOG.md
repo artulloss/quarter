@@ -4,6 +4,32 @@ Each release's section here becomes its GitHub release notes and the message
 of its commit in the public repository (scripts/release.sh). Keep each bullet
 on one line: GitHub shows line breaks in release notes as they are.
 
+## 0.7.0
+
+- The AI chat in Review Time can edit a whole week: ask it to move time to another day or to correct entries across the week. It starts with the day on screen and sends the week only when your request needs it, and says so. The preview lists only what changes; one Apply and one ⌘Z cover it all.
+- “Check my day” (⌘D) in the AI chat of Review Time looks for likely mistakes, such as AM/PM mix-ups and overlong entries, and offers at most three fixes for you to tick, each showing the old and new value. Your day stays in view until you tick one.
+- The preview of an edit in Review Time shows the right times on days when the clocks change.
+- The AI in Review Time can offer up to three extra fixes under its answer; tick the ones you want with the mouse or ⌘1–⌘3, and Apply saves them as one edit. A long answer is cut to two lines; More (⇧⌘M) shows the rest.
+- The AI in Review Time knows which entry is selected, so you can say “this” or “it”.
+- The AI chat in Review Time stays open after Apply, ready for the next request; esc closes it, and M works while it is open. What you typed and didn’t send is there when you open it again.
+- An AI edit in Review Time is no longer saved over the running timer, also one started on a later day or while the preview was shown.
+- While a preview is shown in Review Time, keys such as ↵ and ⌫ no longer act on the entry hidden behind it, and the AI chat’s ⌘ keys work after clicking the preview too.
+- Answering a question from the AI in Review Time is no longer lost when you press Apply: what you typed is sent first, and the preview is updated for you to apply.
+- A What’s New window opens once after updating Quarter, with the release notes bundled in the app.
+- Change the project and task of an existing entry in Review Time: open it with ↵ and choose Change task…. The picker fetches current tasks from Teamwork each time. It is saved with the other fields, and ⌘Z undoes it.
+- Time logged or changed in Teamwork now appears in Quarter. Changes to different fields combine; conflicting edits wait for you to choose in Review Time, in the table or timeline. The running timer keeps going.
+- Quarter checks an entry before updating or deleting it, and keeps merged-away entries waiting until their time is accounted for. Undo and stale previews leave changes from Teamwork alone.
+- With context awareness and the Smart task order on, Quarter recognizes a Teamwork task by its page: open the task in your browser and the Task Picker puts it on top, without learning it first. It stays suggested for up to 3 minutes after you switch to another app.
+- Reminders use it too: they name the task whose page you had open and can start it from when you began. The reminder to switch also covers another task of the project you're tracking.
+- Add time you didn't track: press C in Review Time, click Add, or choose Add Time Entry from the Task Picker (type >).
+- Editing an entry in Review Time now changes its start, end and duration too. What the timer recorded is kept.
+- Review Time has a day timeline (press V): drag entries to move them or their edges to resize them, drag or double-click empty time to add one, then save with ⌘S. A submitted entry is updated in your time tracker, not logged again.
+- Preview an AI edit or a merge side by side: switch Review Time to Timeline to see the day before and after, with what changed on each entry. The list of changes is still there in Table.
+- Click the week in Review Time, or the day in its timeline, to pick another one from a calendar. Days with entries have a dot, and a button below goes back to this week or today.
+- Scrolling the table in Review Time keeps the day you're looking at, with its totals, at the top.
+- The Task Picker, Review Time, task comments, Settings, setup and New Task from Email now have scroll bars. They follow your Mac's "Show scroll bars" setting.
+- Asking AI to change a day in Review Time first gets the latest tasks from Teamwork, so a task you just created, renamed or closed there is known. If Teamwork can't be reached, it says so and uses the saved tasks.
+
 ## 0.6.0
 
 - Setup now asks whether to show times as 12-hour (2:30 PM) or 24-hour (14:30), and starts with what your Mac uses.

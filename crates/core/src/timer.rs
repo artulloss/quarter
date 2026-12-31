@@ -65,6 +65,8 @@ pub enum EndReason {
     Switched,
     /// The system went to sleep.
     SystemSleep,
+    /// Never recorded: the user added the entry with these times.
+    Manual,
 }
 
 impl EndReason {
@@ -73,6 +75,7 @@ impl EndReason {
             EndReason::Stopped => "stopped",
             EndReason::Switched => "switched",
             EndReason::SystemSleep => "sleep",
+            EndReason::Manual => "manual",
         }
     }
 
@@ -81,6 +84,7 @@ impl EndReason {
             "stopped" => EndReason::Stopped,
             "switched" => EndReason::Switched,
             "sleep" => EndReason::SystemSleep,
+            "manual" => EndReason::Manual,
             _ => return None,
         })
     }

@@ -10,7 +10,9 @@
 //!   (preferring one named like "General"/"Tasks"), or creates a "Tasks" list
 //!   when the project has none. The rest of the app only knows projects.
 //! * Time: logged with `isUtc: true` and the UTC start date/time, so the
-//!   user's time zone setting in Teamwork does not matter.
+//!   user's time zone setting in Teamwork does not matter. Read back, an entry
+//!   left out would look deleted, so anything unreadable or incomplete is an
+//!   error.
 //!
 //! * Files: uploaded first as "pending files" (presigned S3 PUT), then their
 //!   refs are attached to a comment, a task or a new task.
@@ -24,15 +26,22 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use quarter_core::context::normalize::clean_url;
 use quarter_core::{
     Attachment, Comment, Identity, Millis, NewTask, Provider, ProviderError, ProviderResult,
-    RemoteProject, RemoteTask, TaskList, TimeEntry, format,
+    RemoteProject, RemoteTask, RemoteTime, TaskList, TaskLookup, TimeEntry, format,
 };
 use serde_json::{Value, json};
 
 const PAGE_SIZE: u32 = 500;
 /// Safety valve against a server that keeps saying `hasMore`.
 const MAX_PAGES: u32 = 200;
+const DAY: Millis = 86_400_000;
+/// For both time requests: what names an entry's task, project and client, and
+/// time on archived and tentative projects and on deleted tasks and task lists,
+/// which may be left out unless asked for.
+const TIME_QUERY: &str = "include=tasks,projects,projects.companies\
+     &includeArchivedProjects=true&includeTentativeProjects=true&useFallbackMethod=true";
 /// Task-list names preferred, in order, when creating a task in a project.
 const PREFERRED_LISTS: &[&str] = &["general tasks", "general", "tasks", "to do", "todo"];
 const NEW_LIST_NAME: &str = "Tasks";
@@ -130,6 +139,26 @@ impl TeamworkProvider {
         read(result)
     }
 
+    /// GET that gives `None` for what is gone or not for this user to see.
+    fn get_visible(&self, path: &str) -> ProviderResult<Option<Value>> {
+        self.get_unless(path, &[403, 404, 410])
+    }
+
+    /// GET that gives `None` for the statuses in `gone`.
+    fn get_unless(&self, path: &str, gone: &[u16]) -> ProviderResult<Option<Value>> {
+        let url = format!("{}{path}", self.base);
+        let result = self
+            .agent
+            .get(&url)
+            .header("Authorization", &self.auth)
+            .header("Accept", "application/json")
+            .call();
+        if matches!(&result, Ok(r) if gone.contains(&r.status().as_u16())) {
+            return Ok(None);
+        }
+        read(result).map(Some)
+    }
+
     /// DELETE that treats 404 as success: whatever it was is gone.
     fn delete(&self, path: &str) -> ProviderResult<()> {
         let url = format!("{}{path}", self.base);
@@ -182,18 +211,35 @@ impl TeamworkProvider {
         files.iter().map(|f| self.upload(f)).collect()
     }
 
-    /// Follows `meta.page.hasMore`, calling `each` for every page.
-    fn paged(&self, path_and_query: &str, mut each: impl FnMut(&Value)) -> ProviderResult<()> {
+    /// Follows `meta.page.hasMore`, calling `each` for every page. Gives
+    /// whether the server said there is no more; false also when it was still
+    /// saying `hasMore` at [`MAX_PAGES`].
+    fn pages(
+        &self,
+        path_and_query: &str,
+        mut each: impl FnMut(&Value) -> ProviderResult<()>,
+    ) -> ProviderResult<bool> {
         let sep = if path_and_query.contains('?') { '&' } else { '?' };
         for page in 1..=MAX_PAGES {
             let body =
                 self.get(&format!("{path_and_query}{sep}page={page}&pageSize={PAGE_SIZE}"))?;
-            each(&body);
-            if !body.pointer("/meta/page/hasMore").and_then(Value::as_bool).unwrap_or(false) {
-                break;
+            each(&body)?;
+            match body.pointer("/meta/page/hasMore").and_then(Value::as_bool) {
+                Some(true) => {}
+                Some(false) => return Ok(true),
+                None => return Ok(false),
             }
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// [`Self::pages`] for lists that may be cut short.
+    fn paged(&self, path_and_query: &str, mut each: impl FnMut(&Value)) -> ProviderResult<()> {
+        self.pages(path_and_query, |body| {
+            each(body);
+            Ok(())
+        })
+        .map(drop)
     }
 
     fn me(&self) -> ProviderResult<&Identity> {
@@ -266,6 +312,23 @@ impl Provider for TeamworkProvider {
 
     fn project_url(&self, project_id: &str) -> Option<String> {
         Some(format!("{}/app/projects/{}", self.base, url_encode(project_id)))
+    }
+
+    fn task_id_from_url(&self, url: &str) -> Option<String> {
+        let (site, page) = (clean_url(&self.base)?, clean_url(url)?);
+        (page.host == site.host).then(|| task_id_in(&page.segments)).flatten()
+    }
+
+    fn find_task(&self, task_id: &str) -> ProviderResult<TaskLookup> {
+        let me = self.me()?.user_id.clone();
+        let body = self.get_visible(&format!(
+            "/projects/api/v3/tasks/{}.json?includeCompletedTasks=true&include=tasklists,projects",
+            url_encode(task_id)
+        ))?;
+        body.map_or(Ok(TaskLookup::Unavailable), |body| {
+            parse_task(&body, &me)
+                .ok_or_else(|| ProviderError::Server("unexpected task response".into()))
+        })
     }
 
     fn identity(&self) -> ProviderResult<Identity> {
@@ -352,9 +415,8 @@ impl Provider for TeamworkProvider {
     fn find_logged_time(&self, entry: &TimeEntry) -> ProviderResult<Option<String>> {
         let me = self.me()?.user_id.clone();
         // A day either side of the UTC start date covers any time zone.
-        let day = 86_400_000;
-        let from = format::local_date(entry.started_at - day, 0);
-        let to = format::local_date(entry.started_at + day, 0);
+        let from = format::local_date(entry.started_at - DAY, 0);
+        let to = format::local_date(entry.started_at + DAY, 0);
         let mut found = None;
         self.paged(
             &format!(
@@ -364,6 +426,31 @@ impl Provider for TeamworkProvider {
             |body| found = found.take().or_else(|| match_timelog(body, entry)),
         )?;
         Ok(found)
+    }
+
+    fn account(&self) -> ProviderResult<String> {
+        Ok(format!("{}#{}", self.base, self.me()?.user_id))
+    }
+
+    fn time_entries(&self, from: Millis, to: Millis) -> ProviderResult<Vec<RemoteTime>> {
+        let me = self.me()?.user_id.clone();
+        let mut out = Vec::new();
+        let complete = self.pages(&time_entries_path(&me, from, to), |body| {
+            out.extend(parse_times(body, &me, from, to)?);
+            Ok(())
+        })?;
+        if !complete {
+            return Err(ProviderError::Server("could not read every time entry".into()));
+        }
+        Ok(out)
+    }
+
+    fn time_entry(&self, remote_id: &str) -> ProviderResult<Option<RemoteTime>> {
+        // Not `get_visible`: an entry the user may not see is not a deleted one.
+        match self.get_unless(&time_entry_path(remote_id), &[404, 410])? {
+            Some(body) => parse_time_entry(&body),
+            None => Ok(None),
+        }
     }
 
     fn task_comments(&self, task_id: &str) -> ProviderResult<Vec<Comment>> {
@@ -501,6 +588,18 @@ fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// The task id in the path of a task's own page: `/app/tasks/{id}`, or
+/// `/tasks/{id}` as in older links, with anything after it.
+fn task_id_in(path: &[String]) -> Option<String> {
+    let path = path.strip_prefix(&["app".to_string()]).unwrap_or(path);
+    let [tasks, id, ..] = path else { return None };
+    let valid = tasks == "tasks"
+        && id.len() <= 18
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && !id.starts_with('0');
+    valid.then(|| id.clone())
+}
+
 fn parse_me(body: &Value) -> Option<Identity> {
     let p = body.get("person")?;
     let name = format!("{} {}", str_of(p, "firstName"), str_of(p, "lastName")).trim().to_string();
@@ -535,35 +634,49 @@ fn parse_tasks(body: &Value, mine: bool) -> Vec<RemoteTask> {
     let Some(tasks) = body.get("tasks").and_then(Value::as_array) else {
         return Vec::new();
     };
-    tasks
-        .iter()
-        .filter_map(|t| {
-            let list_id = id_string(t.get("tasklistId"))
-                .or_else(|| id_string(t.pointer("/tasklist/id")))
-                .unwrap_or_default();
-            let list = included(body, "tasklists", &list_id);
-            let project_id = list
-                .and_then(|l| {
-                    id_string(l.get("projectId")).or_else(|| id_string(l.pointer("/project/id")))
-                })
-                .unwrap_or_default();
-            // The task list's default overrides the project's; a list set to
-            // "use project setting" has none.
-            let billable =
-                list.and_then(|l| l.get("isBillable")).and_then(Value::as_bool).or_else(|| {
-                    included(body, "projects", &project_id)
-                        .and_then(|p| p.get("isBillable"))
-                        .and_then(Value::as_bool)
-                });
-            Some(RemoteTask {
-                id: id_string(t.get("id"))?,
-                project_id,
-                name: str_of(t, "name").to_string(),
-                mine,
-                billable,
-            })
-        })
-        .collect()
+    tasks.iter().filter_map(|t| remote_task(body, t, mine)).collect()
+}
+
+/// `t`, a task in `body`, whose `included` has its task list and project.
+fn remote_task(body: &Value, t: &Value, mine: bool) -> Option<RemoteTask> {
+    let list_id = id_string(t.get("tasklistId"))
+        .or_else(|| id_string(t.pointer("/tasklist/id")))
+        .unwrap_or_default();
+    let list = included(body, "tasklists", &list_id);
+    let project_id = list
+        .and_then(|l| id_string(l.get("projectId")).or_else(|| id_string(l.pointer("/project/id"))))
+        .unwrap_or_default();
+    // The task list's default overrides the project's; a list set to
+    // "use project setting" has none.
+    let billable = list.and_then(|l| l.get("isBillable")).and_then(Value::as_bool).or_else(|| {
+        included(body, "projects", &project_id)
+            .and_then(|p| p.get("isBillable"))
+            .and_then(Value::as_bool)
+    });
+    Some(RemoteTask {
+        id: id_string(t.get("id"))?,
+        project_id,
+        name: str_of(t, "name").to_string(),
+        mine,
+        billable,
+    })
+}
+
+/// A single-task response, for the user `me`.
+fn parse_task(body: &Value, me: &str) -> Option<TaskLookup> {
+    let t = body.get("task")?;
+    let status = str_of(t, "status");
+    if status == "deleted" || !str_of(t, "deletedAt").is_empty() {
+        return Some(TaskLookup::Unavailable);
+    }
+    if status == "completed" || !str_of(t, "completedAt").is_empty() {
+        return Some(TaskLookup::Completed);
+    }
+    let mine = t
+        .get("assigneeUserIds")
+        .and_then(Value::as_array)
+        .is_some_and(|ids| ids.iter().any(|id| id_string(Some(id)).as_deref() == Some(me)));
+    remote_task(body, t, mine).map(TaskLookup::Open)
 }
 
 fn parse_tasklists(body: &Value) -> Vec<(String, String)> {
@@ -785,6 +898,106 @@ fn match_timelog(body: &Value, entry: &TimeEntry) -> Option<String> {
         let same_start = start.is_some_and(|s| (s - entry.started_at).abs() < 60_000);
         (same_task && same_minutes && same_start).then(|| id_string(log.get("id"))).flatten()
     })
+}
+
+/// The user's time entries around `[from, to)`: a day either side of the UTC
+/// dates covers any time zone.
+fn time_entries_path(user_id: &str, from: Millis, to: Millis) -> String {
+    format!(
+        "/projects/api/v3/time.json?assignedToUserIds={user_id}&startDate={}&endDate={}&{TIME_QUERY}",
+        format::local_date(from - DAY, 0),
+        format::local_date(to + DAY, 0),
+    )
+}
+
+fn time_entry_path(remote_id: &str) -> String {
+    format!("/projects/api/v3/time/{}.json?{TIME_QUERY}", url_encode(remote_id))
+}
+
+fn unreadable_time(what: &str) -> ProviderError {
+    ProviderError::Server(format!("unreadable time entry: {what}"))
+}
+
+/// A timelog's relation, which comes as `taskId` or as `task: {id}`.
+fn relation(log: &Value, name: &str) -> Option<String> {
+    id_string(log.get(format!("{name}Id")))
+        .or_else(|| id_string(log.get(name).and_then(|r| r.get("id"))))
+}
+
+fn time_deleted(log: &Value) -> bool {
+    log.get("deleted")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| ["dateDeleted", "deletedAt"].iter().any(|k| !str_of(log, k).is_empty()))
+}
+
+/// `log`, a timelog in `body`, whose `included` has the names.
+fn remote_time(body: &Value, log: &Value) -> ProviderResult<RemoteTime> {
+    let id = id_string(log.get("id")).ok_or_else(|| unreadable_time("no id"))?;
+    let minutes =
+        log.get("minutes").and_then(Value::as_i64).ok_or_else(|| unreadable_time("no minutes"))?;
+    let billable = ["billable", "isBillable"]
+        .iter()
+        .find_map(|k| log.get(k).and_then(Value::as_bool))
+        .ok_or_else(|| unreadable_time("billable or not"))?;
+    let has_start = log.get("hasStartTime").and_then(Value::as_bool).unwrap_or(true);
+    let started_at = has_start
+        .then(|| {
+            parse_utc(str_of(log, "timeLogged")).ok_or_else(|| unreadable_time("no start time"))
+        })
+        .transpose()?;
+    // Time logged on a project has no task, or task 0.
+    let task_id = relation(log, "task").filter(|id| id != "0").unwrap_or_default();
+    let project_id = relation(log, "project").unwrap_or_default();
+    let name_of = |kind, id: &str| {
+        included(body, kind, id).map(|v| str_of(v, "name").to_string()).unwrap_or_default()
+    };
+    let company_id = included(body, "projects", &project_id)
+        .and_then(|p| relation(p, "company"))
+        .unwrap_or_default();
+    Ok(RemoteTime {
+        task_name: name_of("tasks", &task_id),
+        project_name: name_of("projects", &project_id),
+        client: name_of("companies", &company_id),
+        id,
+        task_id,
+        project_id,
+        started_at,
+        minutes,
+        description: str_of(log, "description").to_string(),
+        billable,
+    })
+}
+
+/// A page of `/time.json`: `me`'s entries that started in `[from, to)` or have
+/// no start time.
+fn parse_times(
+    body: &Value,
+    me: &str,
+    from: Millis,
+    to: Millis,
+) -> ProviderResult<Vec<RemoteTime>> {
+    let logs =
+        body.get("timelogs").and_then(Value::as_array).ok_or_else(|| unreadable_time("no list"))?;
+    let mut out = Vec::new();
+    for log in logs.iter().filter(|log| !time_deleted(log)) {
+        if relation(log, "user").ok_or_else(|| unreadable_time("no user"))? != me {
+            continue;
+        }
+        let time = remote_time(body, log)?;
+        if time.started_at.is_none_or(|at| (from..to).contains(&at)) {
+            out.push(time);
+        }
+    }
+    Ok(out)
+}
+
+/// A single-timelog response; `None` if it was deleted.
+fn parse_time_entry(body: &Value) -> ProviderResult<Option<RemoteTime>> {
+    let log = body.get("timelog").ok_or_else(|| unreadable_time("not in the response"))?;
+    if time_deleted(log) {
+        return Ok(None);
+    }
+    remote_time(body, log).map(Some)
 }
 
 /// Parses `YYYY-MM-DDTHH:MM[:SS][.fff](Z|±HH:MM)` to epoch milliseconds.

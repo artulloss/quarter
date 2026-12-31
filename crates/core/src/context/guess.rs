@@ -5,9 +5,15 @@
 //! mostly belongs to whatever came before, so for a few minutes the last
 //! recognized project stands in. That is a weaker hint than a match, so every
 //! guess remembers its [`GuessSource`].
+//!
+//! After a task's own page, that very task is carried over, not only its
+//! project, also while what follows is recognized as the same project.
 
 use super::rank::{MIN_CONFIDENCE, best_target};
-use super::{ActivityState, Association, ContextKey, Interval, Scored, Target, TrackedSpan};
+use super::{
+    ActivityState, Association, ContextKey, ContextKind, Interval, Match, Scored, Target,
+    TrackedSpan,
+};
 use crate::{MINUTE, Millis, ProjectId, TaskId};
 
 /// How long the last recognized project stands in for what follows.
@@ -18,7 +24,7 @@ pub const CARRY_FACTOR: f64 = 0.8;
 /// How a guess was made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GuessSource {
-    /// Something learned or pinned about this very context.
+    /// Something learned or pinned about this very context, or a task's page.
     #[default]
     Exact,
     /// The project recognized shortly before.
@@ -52,7 +58,22 @@ pub struct Guess {
 /// The last recognized project.
 #[derive(Clone, Debug, Default)]
 pub struct Carryover {
-    last: Option<(Guess, Millis)>,
+    last: Option<Carried>,
+    /// The last task whose own page was open.
+    page: Option<Carried>,
+}
+
+#[derive(Clone, Debug)]
+struct Carried {
+    guess: Guess,
+    project: ProjectId,
+    at: Millis,
+}
+
+impl Carried {
+    fn live(&self, at: Millis) -> bool {
+        (0..=CARRY_MS).contains(&(at - self.at)) && self.guess.confidence >= MIN_CONFIDENCE
+    }
 }
 
 impl Carryover {
@@ -62,24 +83,42 @@ impl Carryover {
         if guess.source == GuessSource::Carry {
             return;
         }
+        let page = guess.key.kind == ContextKind::Task;
+        let target = if page { guess.target } else { Target::Project(project) };
         let carried = Guess {
-            target: Target::Project(project),
+            target,
             confidence: guess.confidence * CARRY_FACTOR,
             source: GuessSource::Carry,
             key: guess.key.clone(),
         };
-        self.last = Some((carried, at));
+        let carried = Carried { guess: carried, project, at };
+        if page {
+            self.page = Some(carried.clone());
+        }
+        self.last = Some(carried);
+    }
+
+    fn carried(&self, at: Millis) -> Option<&Carried> {
+        let last = self.last.as_ref().filter(|c| c.live(at))?;
+        let page = self.page.as_ref().filter(|p| p.live(at) && p.project == last.project);
+        Some(page.unwrap_or(last))
+    }
+
+    /// The task whose page was open recently enough, as a score, and its
+    /// project.
+    pub fn page(&self, at: Millis) -> Option<(Scored, ProjectId)> {
+        let Carried { guess, project, .. } = self.page.as_ref().filter(|p| p.live(at))?;
+        let best = Match { key: guess.key.clone(), score: guess.confidence, pinned: false };
+        Some((Scored { target: guess.target, score: guess.confidence, best }, *project))
     }
 
     /// The carried guess at `at`, if it is recent and confident enough.
     pub fn guess(&self, at: Millis) -> Option<Guess> {
-        let (guess, since) = self.last.as_ref()?;
-        ((0..=CARRY_MS).contains(&(at - since)) && guess.confidence >= MIN_CONFIDENCE)
-            .then(|| guess.clone())
+        self.carried(at).map(|c| c.guess.clone())
     }
 
     pub fn clear(&mut self) {
-        self.last = None;
+        *self = Self::default();
     }
 }
 
@@ -97,12 +136,13 @@ pub fn decide(
         let key = scored[0].best.key.clone();
         return Some(Guess { target, confidence, source: GuessSource::Exact, key });
     }
-    let guess = carry?.guess(at)?;
+    let Carried { guess, project, .. } = carry?.carried(at)?;
+    let project = Target::Project(*project);
     let ruled_out = assocs
         .iter()
         .filter(|a| keys.contains(&a.key))
-        .any(|a| a.pinned || (a.wrong_block && a.target == guess.target));
-    (!ruled_out).then_some(guess)
+        .any(|a| a.pinned || (a.wrong_block && (a.target == guess.target || a.target == project)));
+    (!ruled_out).then(|| guess.clone())
 }
 
 /// Time guessed right and wrong.
@@ -209,6 +249,52 @@ mod tests {
         let g = decide(&keys, &scored, &[a], Some(&carrying(2, 0.9)), NOW).unwrap();
         assert_eq!((g.target, g.source, g.key), (WSP, GuessSource::Exact, key));
         assert_eq!(g.confidence, scored[0].score);
+    }
+
+    fn page(task: u32) -> Guess {
+        Guess {
+            target: Target::Task(TaskId(task)),
+            confidence: 1.0,
+            source: GuessSource::Exact,
+            key: ContextKey::task_page("teamwork", "42"),
+        }
+    }
+
+    #[test]
+    fn a_task_page_carries_its_task_for_three_minutes() {
+        let mut carry = Carryover::default();
+        carry.note(ProjectId(1), &page(10), NOW);
+        let at = |at| decide(&[host("new.example")], &[], &[], Some(&carry), at);
+        let g = at(NOW + CARRY_MS).unwrap();
+        assert_eq!((g.target, g.source), (Target::Task(TaskId(10)), GuessSource::Carry));
+        assert_eq!(g.confidence, CARRY_FACTOR);
+        assert_eq!(at(NOW + CARRY_MS + 1), None);
+        carry.clear();
+        assert!(carry.guess(NOW).is_none() && carry.page(NOW).is_none());
+    }
+
+    #[test]
+    fn a_carried_task_outlasts_a_match_of_its_own_project_only() {
+        let mut carry = Carryover::default();
+        carry.note(ProjectId(1), &page(10), NOW);
+        carry.note(ProjectId(1), &exact(WSP, 0.9), NOW + MINUTE);
+        assert_eq!(carry.guess(NOW + MINUTE).unwrap().target, Target::Task(TaskId(10)));
+        // The page is over: what is left is its project.
+        assert_eq!(carry.guess(NOW + CARRY_MS + 1).unwrap().target, WSP);
+        carry.note(ProjectId(2), &exact(AMG, 0.9), NOW + MINUTE);
+        assert_eq!(carry.guess(NOW + MINUTE).unwrap().target, AMG);
+    }
+
+    #[test]
+    fn not_this_for_the_project_rules_out_its_carried_task() {
+        let key = host("new.example");
+        let mut carry = Carryover::default();
+        carry.note(ProjectId(1), &page(10), NOW);
+        for target in [WSP, Target::Task(TaskId(10))] {
+            let mut wrong = Association::new(key.clone(), target, NOW);
+            wrong.apply(crate::context::Feedback::Wrong, NOW);
+            assert_eq!(decide(std::slice::from_ref(&key), &[], &[wrong], Some(&carry), NOW), None);
+        }
     }
 
     #[test]

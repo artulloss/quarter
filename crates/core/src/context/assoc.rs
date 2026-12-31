@@ -11,9 +11,13 @@
 //! the association is among targets of the same kind for the same key, and
 //! combines the keys of one context as independent evidence (noisy-or), so
 //! two agreeing signals score higher than either alone.
+//!
+//! A task's own page is certain rather than learned: [`add_page`] adds it
+//! while scoring, and it silences everything else in its context.
 
 use std::collections::HashMap;
 
+use super::rank::MIN_CONFIDENCE;
 use super::{ContextKey, ContextKind, Target};
 use crate::{Millis, ProjectId, TaskId};
 
@@ -112,6 +116,10 @@ impl Association {
         if self.pinned {
             return 1.0;
         }
+        if self.key.kind == ContextKind::Task {
+            // Certain, unless the user said "Not this".
+            return if self.wrong_block { 0.0 } else { 1.0 };
+        }
         let since = self.last_confirmed.unwrap_or(self.last_seen);
         let age_days = ((now - since) as f64 / DAY).max(0.0);
         let decay = 0.5f64.powf(age_days / HALF_LIFE_DAYS);
@@ -126,10 +134,19 @@ impl Association {
     }
 }
 
+/// Adds that `key`, a task's own page, is about `task`, unless the user has
+/// said "Not this" there. Never stored: the address says it every time.
+pub fn add_page(assocs: &mut Vec<Association>, key: &ContextKey, task: TaskId, now: Millis) {
+    let target = Target::Task(task);
+    if !assocs.iter().any(|a| a.key == *key && a.target == target) {
+        assocs.push(Association::new(key.clone(), target, now));
+    }
+}
+
 /// How much a key of this kind can say about a project on its own.
 pub fn specificity(kind: ContextKind) -> f64 {
     match kind {
-        ContextKind::Path | ContextKind::Repository => 1.0,
+        ContextKind::Task | ContextKind::Path | ContextKind::Repository => 1.0,
         ContextKind::Workspace => 0.95,
         ContextKind::Host => 0.85,
         ContextKind::Title => 0.6,
@@ -143,6 +160,13 @@ pub struct Match {
     pub key: ContextKey,
     pub score: f64,
     pub pinned: bool,
+}
+
+impl Match {
+    /// The target's own page was open.
+    pub fn is_page(&self) -> bool {
+        self.key.kind == ContextKind::Task
+    }
 }
 
 /// A target's combined score for a context.
@@ -159,7 +183,13 @@ pub struct Scored {
 /// contain associations for other keys; they are ignored. Best first;
 /// ties prefer projects, then lower ids, so activity attribution stays at
 /// project level when a task and its project have equal evidence.
+///
+/// Next to a task's own page, no other key counts.
 pub fn score(keys: &[ContextKey], assocs: &[Association], now: Millis) -> Vec<Scored> {
+    let page = keys.iter().find(|k| {
+        k.kind == ContextKind::Task && assocs.iter().any(|a| a.key == **k && a.strength(now) > 0.0)
+    });
+    let keys = page.map_or(keys, std::slice::from_ref);
     let context_pin =
         assocs.iter().any(|a| a.pinned && a.key.kind != ContextKind::App && keys.contains(&a.key));
     let mut by_target: HashMap<Target, (f64, Match)> = HashMap::new();
@@ -233,6 +263,24 @@ impl TargetScores {
     pub fn is_empty(&self) -> bool {
         self.tasks.is_empty() && self.projects.is_empty()
     }
+
+    /// The task whose own page was open, if any.
+    pub fn page(&self) -> Option<&Scored> {
+        self.tasks.values().find(|s| s.best.is_page())
+    }
+
+    /// Adds a task whose page was open a moment ago, if this context looks
+    /// like the task's `project`: it says which of its tasks. Whether it did.
+    pub fn follow_page(&mut self, page: &Scored, project: ProjectId) -> bool {
+        let Target::Task(task) = page.target else { return false };
+        let same = self.projects.get(&project).is_some_and(|s| s.score >= MIN_CONFIDENCE);
+        let better = self.tasks.get(&task).is_some_and(|s| s.score >= page.score);
+        if !same || better || self.page().is_some() {
+            return false;
+        }
+        self.tasks.insert(task, page.clone());
+        true
+    }
 }
 
 #[cfg(test)]
@@ -256,6 +304,37 @@ mod tests {
     const WSP: Target = Target::Project(ProjectId(1));
     const AMG: Target = Target::Project(ProjectId(2));
     const THEME: Target = Target::Task(TaskId(10));
+
+    #[test]
+    fn a_task_page_outweighs_everything_learned_or_pinned() {
+        let page = ContextKey::task_page("teamwork", "42");
+        let host = key(ContextKind::Host, "pm.example.com");
+        let mut pinned = assoc(&host, AMG, 50, 0);
+        pinned.pinned = true;
+        let mut assocs = vec![pinned, assoc(&host, WSP, 50, 0)];
+        let keys = [page.clone(), host];
+        add_page(&mut assocs, &page, TaskId(10), NOW);
+        add_page(&mut assocs, &page, TaskId(10), NOW);
+        assert_eq!(assocs.len(), 3, "added once");
+        let scored = score(&keys, &assocs, NOW);
+        assert_eq!(scored.len(), 1);
+        assert_eq!((scored[0].target, scored[0].score), (THEME, 1.0));
+        assert!(scored[0].best.is_page());
+        // Certain at any age.
+        assert_eq!(score(&keys, &assocs, NOW + 365 * DAY as i64)[0].score, 1.0);
+    }
+
+    #[test]
+    fn not_this_on_a_task_page_leaves_it_to_the_other_keys() {
+        let page = ContextKey::task_page("teamwork", "42");
+        let host = key(ContextKind::Host, "pm.example.com");
+        let mut wrong = Association::new(page.clone(), THEME, NOW);
+        wrong.apply(Feedback::Wrong, NOW);
+        let mut assocs = vec![wrong, assoc(&host, WSP, 5, 0)];
+        add_page(&mut assocs, &page, TaskId(10), NOW);
+        let scored = score(&[page, host], &assocs, NOW);
+        assert_eq!(scored.iter().map(|s| s.target).collect::<Vec<_>>(), [WSP]);
+    }
 
     #[test]
     fn small_time_does_not_erase_rejections_or_revive_old_choices() {

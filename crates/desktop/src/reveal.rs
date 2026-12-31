@@ -40,7 +40,7 @@ struct State {
 }
 
 impl Reveal {
-    /// Makes `area` scroll. It starts at the top again when `page` changes.
+    /// Makes `area` scroll, with a scroll bar. It starts at the top again when `page` changes.
     pub fn area<E: StatefulInteractiveElement + IntoElement>(
         &self,
         area: E,
@@ -62,7 +62,7 @@ impl Reveal {
             .capture_any_mouse_up(move |_, _, _| up.pressed.set(false))
             .on_mouse_up_out(MouseButton::Left, move |_, _, _| up_out.pressed.set(false))
             .into_any_element();
-        Area { state: state.clone(), child }
+        Area { state: state.clone(), child, bar: None }
     }
 
     /// Goes inside a control: when `focus` gets the keyboard, the control is
@@ -107,6 +107,7 @@ impl State {
 pub struct Area {
     state: Rc<State>,
     child: AnyElement,
+    bar: Option<AnyElement>,
 }
 
 impl Element for Area {
@@ -143,6 +144,10 @@ impl Element for Area {
     ) {
         self.state.scroll_to_focused(bounds, window);
         self.child.prepaint(window, cx);
+        // Laid out on its own, over the area: a child of it would scroll away.
+        let mut bar = crate::scroll::bar(&self.state.scroll, window, cx).into_any_element();
+        bar.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+        self.bar = Some(bar);
     }
 
     fn paint(
@@ -156,6 +161,9 @@ impl Element for Area {
         cx: &mut App,
     ) {
         self.child.paint(window, cx);
+        if let Some(bar) = &mut self.bar {
+            bar.paint(window, cx);
+        }
     }
 }
 
@@ -349,6 +357,14 @@ mod tests {
         assert_eq!(offset(&view, cx), 0.);
         focus(&view, 5, cx);
         assert_eq!(offset(&view, cx), 200. - 16. - 6. * ROW, "the keyboard scrolls again");
+    }
+
+    #[gpui::test]
+    fn the_scroll_bar_scrolls(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        cx.simulate_click(point(px(292.), px(195.)), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(offset(&view, cx), 200. - 20. * ROW);
     }
 
     #[gpui::test]

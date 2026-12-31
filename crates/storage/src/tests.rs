@@ -33,6 +33,19 @@ fn rt(id: &str, project: &str, name: &str, mine: bool) -> RemoteTask {
     }
 }
 
+/// Everything about an entry but its start; `false` if it was refused.
+fn edit_entry(
+    store: &mut Store,
+    id: i64,
+    billable_ms: Millis,
+    note: &str,
+    billable: Option<bool>,
+    release: bool,
+) -> bool {
+    let edit = EntryEdit { id, start: None, billable_ms, note: note.into(), billable };
+    store.edit_entries(&[edit], release).unwrap().is_none()
+}
+
 /// Store with projects p1 "Website" (t1 mine, t2 not) and p2 "Empty" (no
 /// tasks). Returns the store, t1's local id and p1's local id.
 fn seeded() -> (Store, TaskId, ProjectId) {
@@ -59,6 +72,80 @@ fn record(store: &mut Store, task: TaskId, minutes: i64, new: NewSessions<'_>) -
     let mut t = Tracker::new(TrackerConfig::default(), TimerState::Idle);
     store.apply(&t.start(task, T0).unwrap(), label, new).unwrap();
     store.apply(&t.stop(T0 + minutes * MINUTE).unwrap(), label, new).unwrap().unwrap()
+}
+
+// ---- The timer's task, dropped by a sync -----------------------------------------
+
+/// Everything a sync can do to drop `p1` and its task "Design hero".
+fn drop_website(store: &mut Store) {
+    store.sync_my_tasks("mock", &[]).unwrap();
+    store.sync_project_tasks("mock", "p1", &[rt("t2", "p1", "Copy", false)], T0).unwrap();
+    store.sync_projects("mock", &[rp("p2", "Empty", "Globex")]).unwrap();
+}
+
+#[test]
+fn a_sync_keeps_the_running_task_until_the_timer_moves_on() {
+    let (mut store, t1, p1) = seeded();
+    let mut t = Tracker::new(TrackerConfig::default(), TimerState::Idle);
+    store.apply(&t.start(t1, T0).unwrap(), |_| None, DRAFTS).unwrap();
+    let state = store.load_state().unwrap();
+    drop_website(&mut store);
+
+    let cat = store.load_catalog("mock").unwrap();
+    let task = cat.task(t1).unwrap();
+    assert_eq!(
+        (task.name.as_str(), task.project.as_str(), task.client.as_str()),
+        ("Design hero", "Website", "Acme")
+    );
+    assert_eq!(cat.project(p1).unwrap().name, "Website");
+    // Nothing else from the dropped project comes back with it.
+    assert_eq!(cat.tasks.len(), 1);
+    assert_eq!(store.load_state().unwrap(), state);
+
+    store.apply(&t.stop(T0 + HOUR).unwrap(), |_| None, DRAFTS).unwrap();
+    let row = &store.recent_sessions(1).unwrap()[0];
+    assert_eq!(
+        (row.task_name.as_str(), row.project.as_str(), row.client.as_str()),
+        ("Design hero", "Website", "Acme")
+    );
+    let cat = store.load_catalog("mock").unwrap();
+    assert!(cat.task(t1).is_none());
+    assert!(cat.project(p1).is_none());
+}
+
+#[test]
+fn a_sync_keeps_the_suspended_task() {
+    let (mut store, t1, p1) = seeded();
+    let mut t = Tracker::new(TrackerConfig::default(), TimerState::Idle);
+    store.apply(&t.start(t1, T0).unwrap(), |_| None, DRAFTS).unwrap();
+    store.apply(&t.suspend(T0 + HOUR).unwrap(), |_| None, DRAFTS).unwrap();
+    drop_website(&mut store);
+
+    let cat = store.load_catalog("mock").unwrap();
+    assert_eq!(cat.task(t1).unwrap().name, "Design hero");
+    assert_eq!(cat.project(p1).unwrap().name, "Website");
+
+    store.apply(&t.stop(T0 + 2 * HOUR).unwrap(), |_| None, DRAFTS).unwrap();
+    let cat = store.load_catalog("mock").unwrap();
+    assert!(cat.task(t1).is_none());
+    assert!(cat.project(p1).is_none());
+}
+
+#[test]
+fn only_a_task_without_a_row_is_unknown() {
+    let (mut store, t1, _) = seeded();
+    store.deactivate_task(t1).unwrap();
+    let mut t = Tracker::new(TrackerConfig::default(), TimerState::Idle);
+    store.apply(&t.start(TaskId(999), T0 + HOUR).unwrap(), |_| None, DRAFTS).unwrap();
+    store.apply(&t.stop(T0 + 2 * HOUR).unwrap(), |_| None, DRAFTS).unwrap();
+
+    let rows = store.recent_sessions(2).unwrap();
+    assert_eq!(rows[0].task_name, format!("Unknown task {}", TaskId(999)));
+    let mut t = Tracker::new(TrackerConfig::default(), TimerState::Idle);
+    store.apply(&t.start(t1, T0 + 3 * HOUR).unwrap(), |_| None, DRAFTS).unwrap();
+    store.apply(&t.stop(T0 + 4 * HOUR).unwrap(), |_| None, DRAFTS).unwrap();
+    let row = &store.recent_sessions(1).unwrap()[0];
+    assert_eq!((row.task_name.as_str(), row.project.as_str()), ("Design hero", "Website"));
 }
 
 // ---- Timer persistence (unchanged behaviour) -----------------------------------
@@ -348,7 +435,7 @@ fn submission_lifecycle_and_no_resend_after_sent() {
     assert_eq!(sub.action, SubmitAction::Log { uncertain: false });
 
     assert!(store.mark_sending(id).unwrap());
-    store.mark_sent(id, "r1", T0).unwrap();
+    store.mark_sent(id, "r1", "acct", T0).unwrap();
     let s = &store.recent_sessions(1).unwrap()[0];
     assert_eq!((s.status, s.remote_id.as_deref()), (SubmitStatus::Sent, Some("r1")));
     assert_eq!(store.next_submission("mock", T0).unwrap(), None);
@@ -360,7 +447,7 @@ fn submission_lifecycle_and_no_resend_after_sent() {
 fn sent(store: &mut Store, task: TaskId, minutes: i64) -> i64 {
     let id = record(store, task, minutes, AUTO);
     assert!(store.mark_sending(id).unwrap());
-    store.mark_sent(id, "r1", T0).unwrap();
+    store.mark_sent(id, "r1", "acct", T0).unwrap();
     id
 }
 
@@ -492,7 +579,7 @@ fn sent_entry_remembers_what_the_provider_has() {
     assert_eq!(record_of(&store, id).remote_values, None, "drafts aren't at the provider");
     store.queue(&[id]).unwrap();
     store.mark_sending(id).unwrap();
-    store.mark_sent(id, "r1", T0).unwrap();
+    store.mark_sent(id, "r1", "acct", T0).unwrap();
     assert_eq!(record_of(&store, id).remote_values, remote(30 * MINUTE, ""));
 
     store.edit_session(id, HOUR, "brief", true).unwrap();
@@ -562,7 +649,7 @@ fn migration_backfills_remote_values_only_for_entries_in_sync() {
         in_sync = sent(&mut store, t, 30);
         pending = record(&mut store, t, 45, AUTO);
         store.mark_sending(pending).unwrap();
-        store.mark_sent(pending, "r2", T0).unwrap();
+        store.mark_sent(pending, "r2", "acct", T0).unwrap();
         store.edit_session(pending, HOUR, "", true).unwrap();
         // Back to a v6 database.
         store
@@ -796,9 +883,9 @@ fn remote_ids_are_unique_per_provider() {
     let a = record(&mut store, t1, 30, AUTO);
     let b = record(&mut store, t1, 45, AUTO);
     store.mark_sending(a).unwrap();
-    store.mark_sent(a, "r1", T0).unwrap();
+    store.mark_sent(a, "r1", "acct", T0).unwrap();
     store.mark_sending(b).unwrap();
-    assert!(store.mark_sent(b, "r1", T0).is_err());
+    assert!(store.mark_sent(b, "r1", "acct", T0).is_err());
 }
 
 #[test]
@@ -853,6 +940,7 @@ fn edits_supersede_originals_and_undo_restores_them_exactly() {
             ended_at: T0 + 52 * MINUTE,
             note: "build".into(),
             billable_ms: None,
+            placed: false,
             sources: vec![id],
         },
         quarter_core::timeedit::NewEntry {
@@ -861,6 +949,7 @@ fn edits_supersede_originals_and_undo_restores_them_exactly() {
             ended_at: T0 + 180 * MINUTE,
             note: "build".into(),
             billable_ms: Some(120 * MINUTE),
+            placed: false,
             sources: vec![id],
         },
     ];
@@ -904,6 +993,7 @@ fn edits_and_undo_refuse_sessions_in_flight() {
         ended_at: T0 + 30 * MINUTE,
         note: String::new(),
         billable_ms: None,
+        placed: false,
         sources: vec![id],
     }];
     assert_eq!(store.apply_edit(&edit_input(&[id], &created)).unwrap(), None);
@@ -955,6 +1045,35 @@ fn remote_tasks_can_be_added_and_deactivated() {
     assert!(store.load_catalog("mock").unwrap().task(id).is_some());
     store.deactivate_task(id).unwrap();
     assert!(store.load_catalog("mock").unwrap().task(id).is_none());
+}
+
+#[test]
+fn cached_tasks_are_found_by_their_remote_id() {
+    let (mut store, _, _) = seeded();
+    let id = store.add_remote_task("mock", &rt("46782083", "p1", "Hero", false)).unwrap().unwrap();
+    let find = |store: &Store, provider| store.task_by_remote_id(provider, "46782083").unwrap();
+    assert_eq!(find(&store, "mock"), Some(id));
+    assert_eq!(find(&store, "teamwork"), None);
+    store.deactivate_task(id).unwrap();
+    assert_eq!(find(&store, "mock"), Some(id), "hidden, but known");
+}
+
+#[test]
+fn task_pages_teach_nothing_but_not_this() {
+    use quarter_core::context::{ContextKey, Feedback, Target};
+    let mut store = Store::open_in_memory().unwrap();
+    let page = [ContextKey::task_page("teamwork", "42")];
+    let task = Target::Task(TaskId(1));
+    for feedback in [Feedback::Confirmed, Feedback::Observed, Feedback::Rejected] {
+        store.context_feedback("teamwork", &page, task, feedback, T0).unwrap();
+        assert!(store.context_associations("teamwork", &page).unwrap().is_empty());
+    }
+    store.context_feedback("teamwork", &page, task, Feedback::Wrong, T0).unwrap();
+    assert!(store.context_associations("teamwork", &page).unwrap()[0].wrong_block);
+    store.forget_task_pages("mock").unwrap();
+    assert_eq!(store.context_associations("teamwork", &page).unwrap().len(), 1);
+    store.forget_task_pages("teamwork").unwrap();
+    assert!(store.context_associations("teamwork", &page).unwrap().is_empty());
 }
 
 #[test]
@@ -1064,7 +1183,7 @@ fn sent_span(store: &mut Store, task: TaskId, from: i64, minutes: i64, rid: &str
         store.apply(&t.stop(start + minutes * MINUTE).unwrap(), label, DRAFTS).unwrap().unwrap();
     store.queue(&[id]).unwrap();
     assert!(store.mark_sending(id).unwrap());
-    store.mark_sent(id, rid, T0).unwrap();
+    store.mark_sent(id, rid, "acct", T0).unwrap();
     id
 }
 
@@ -1075,6 +1194,7 @@ fn piece(task: TaskId, from: i64, to: i64, sources: &[i64]) -> quarter_core::tim
         ended_at: T0 + to * MINUTE,
         note: String::new(),
         billable_ms: None,
+        placed: false,
         sources: sources.to_vec(),
     }
 }
@@ -1175,6 +1295,153 @@ fn moving_a_sent_entry_to_another_task_deletes_and_logs_anew() {
     assert_eq!((c.task_id, c.status, c.remote_id), (t2, SubmitStatus::Draft, None));
 }
 
+/// The other task of [`seeded`].
+fn copy_task(store: &Store) -> TaskId {
+    store.load_catalog("mock").unwrap().tasks.iter().find(|t| t.name == "Copy").unwrap().id
+}
+
+/// The editor's values for an entry it only moves to another task.
+fn unchanged(s: &SessionRecord) -> EntryEdit {
+    EntryEdit {
+        id: s.id,
+        start: None,
+        billable_ms: s.billable_ms,
+        note: s.note.clone(),
+        billable: None,
+    }
+}
+
+#[test]
+fn changing_the_task_keeps_recording_and_times_and_is_undone() {
+    let (mut store, t1, _) = seeded();
+    let t2 = copy_task(&store);
+    // Rounded and aligned by settings that no longer hold.
+    let up =
+        quarter_core::RoundingPolicy { increment_ms: HOUR, mode: quarter_core::RoundingMode::Up };
+    let mut t =
+        Tracker::new(TrackerConfig { rounding: up, ..Default::default() }, TimerState::Idle);
+    let new = NewSessions { align_ms: HOUR, ..DRAFTS };
+    let start = T0 + 7 * MINUTE;
+    store.apply(&t.start(t1, start).unwrap(), label, new).unwrap();
+    let id = store.apply(&t.stop(start + 20 * MINUTE).unwrap(), label, new).unwrap().unwrap();
+    store.set_note(id, "build").unwrap();
+    let was = record_of(&store, id);
+    assert_eq!(was.billable_ms, HOUR);
+    assert_ne!(was.submit_start, was.started_at);
+
+    let moved = store.move_entry(t2, &unchanged(&was), "Moved", T0, false).unwrap().unwrap();
+    let now = record_of(&store, moved);
+    assert_eq!((now.task_id, now.task_name.as_str()), (t2, "Copy"));
+    let times = |s: &SessionRecord| {
+        (s.started_at, s.ended_at, s.actual_ms, s.rounded_ms, s.billable_ms, s.submit_start)
+    };
+    assert_eq!(times(&now), times(&was));
+    assert_eq!((now.placed, now.edited, now.note.as_str()), (false, false, "build"));
+    assert_eq!(store.recent_sessions(50).unwrap().len(), 1);
+
+    assert!(matches!(store.undo_last_edit(T0).unwrap(), Undo::Undone(_)));
+    assert_eq!(store.recent_sessions(50).unwrap(), [was]);
+    assert!(matches!(store.redo_last_edit().unwrap(), Undo::Redone(_)));
+    assert_eq!(record_of(&store, moved).task_id, t2);
+}
+
+#[test]
+fn changing_the_task_saves_the_other_fields_with_it() {
+    let (mut store, t1, _) = seeded();
+    let t2 = copy_task(&store);
+    let id = record(&mut store, t1, 60, DRAFTS);
+    store.set_billable(id, false, false).unwrap();
+    let was = record_of(&store, id);
+    let edit = EntryEdit {
+        start: Some(T0 + 5 * MINUTE),
+        billable_ms: 25 * MINUTE,
+        note: "copy".into(),
+        ..unchanged(&was)
+    };
+    let moved = store.move_entry(t2, &edit, "Moved", T0, false).unwrap().unwrap();
+    let now = record_of(&store, moved);
+    assert_eq!((now.submit_start, now.billable_ms), (T0 + 5 * MINUTE, 25 * MINUTE));
+    assert_eq!((now.actual_ms, now.placed, now.note.as_str()), (HOUR, true, "copy"));
+    assert!(now.billable, "the new task's default");
+
+    let choice = EntryEdit { billable: Some(false), ..unchanged(&now) };
+    let back = store.move_entry(t1, &choice, "Moved", T0, false).unwrap().unwrap();
+    assert!(!record_of(&store, back).billable);
+}
+
+#[test]
+fn changing_the_task_of_an_entry_added_by_hand_keeps_it_one() {
+    let (mut store, t1, _) = seeded();
+    let entry = ManualEntry {
+        task_id: t1,
+        span: Span::new(T0, 40 * MINUTE),
+        note: String::new(),
+        billable: None,
+    };
+    let id = store.add_entry(&entry, None, DRAFTS).unwrap();
+    let edit = EntryEdit {
+        start: Some(T0),
+        billable_ms: 50 * MINUTE,
+        ..unchanged(&record_of(&store, id))
+    };
+    let t2 = copy_task(&store);
+    let moved = store.move_entry(t2, &edit, "Moved", T0, false).unwrap().unwrap();
+    let now = record_of(&store, moved);
+    assert!(now.manual());
+    assert_eq!((now.actual_ms, now.billable_ms), (50 * MINUTE, 50 * MINUTE));
+}
+
+#[test]
+fn changing_the_task_of_a_sent_entry_logs_it_anew_before_deleting() {
+    for release in [false, true] {
+        let (mut store, t1, _) = seeded();
+        let t2 = copy_task(&store);
+        let r = sent_span(&mut store, t1, 0, 60, "r1");
+        let was = record_of(&store, r);
+        let moved = store.move_entry(t2, &unchanged(&was), "Moved", T0, release).unwrap().unwrap();
+        if !release {
+            assert_eq!(status(&store, r), SubmitStatus::MarkedDelete);
+            assert_eq!(status(&store, moved), SubmitStatus::Draft);
+            assert_eq!(store.next_submission("mock", T0).unwrap(), None, "staged");
+            store.queue(&store.with_edit_siblings(&[moved]).unwrap()).unwrap();
+        }
+        let first = store.next_submission("mock", T0).unwrap().unwrap();
+        assert_eq!((first.session_id, first.entry.task_id.as_str()), (moved, "t2"));
+        assert_eq!(first.action, SubmitAction::Log { uncertain: false });
+        store.mark_sending(moved).unwrap();
+        store.mark_sent(moved, "r2", "acct", T0).unwrap();
+        let second = store.next_submission("mock", T0).unwrap().unwrap();
+        assert_eq!(second.action, SubmitAction::Delete("r1".into()));
+    }
+}
+
+#[test]
+fn a_queued_entry_stays_queued_on_its_new_task() {
+    let (mut store, t1, _) = seeded();
+    let t2 = copy_task(&store);
+    let id = record(&mut store, t1, 60, AUTO);
+    let edit = unchanged(&record_of(&store, id));
+    let moved = store.move_entry(t2, &edit, "Moved", T0, true).unwrap().unwrap();
+    let sub = store.next_submission("mock", T0).unwrap().unwrap();
+    assert_eq!((sub.session_id, sub.entry.task_id.as_str()), (moved, "t2"));
+    assert_eq!(store.outbox_len("mock").unwrap(), 1);
+}
+
+#[test]
+fn an_entry_that_cannot_move_stays_as_it_is() {
+    let (mut store, t1, _) = seeded();
+    let t2 = copy_task(&store);
+    let id = record(&mut store, t1, 60, AUTO);
+    let was = record_of(&store, id);
+    let gone = store.move_entry(TaskId(9999), &unchanged(&was), "Moved", T0, false).unwrap();
+    assert_eq!(gone, None);
+    assert_eq!(record_of(&store, id), was);
+    assert!(store.mark_sending(id).unwrap());
+    let was = record_of(&store, id);
+    assert_eq!(store.move_entry(t2, &unchanged(&was), "Moved", T0, false).unwrap(), None);
+    assert_eq!(store.recent_sessions(50).unwrap(), [was]);
+}
+
 #[test]
 fn with_auto_submit_a_time_edit_goes_out_at_once() {
     let (mut store, t1, _) = seeded();
@@ -1209,13 +1476,17 @@ fn with_auto_submit_moving_a_sent_entry_is_one_update() {
             ended_at: s.ended_at,
             billable_ms: s.billable_ms,
             edited: false,
+            placed: false,
             note: String::new(),
             locked: false,
             remote: true,
+            billable: true,
         }];
         let ctx = timeedit::Context {
             entries: &entries,
+            neighbours: &[],
             day_start: T0,
+            days: 1,
             running: None,
             twelve_hour: false,
             merge: quarter_core::MergeRule {
@@ -1239,6 +1510,102 @@ fn with_auto_submit_moving_a_sent_entry_is_one_update() {
         assert_eq!((sub.entry.started_at, sub.entry.minutes), (T0 + 30 * MINUTE, 30));
         assert_eq!(store.outbox_len("mock").unwrap(), 1, "nothing logged or deleted besides");
     }
+}
+
+#[test]
+fn what_overlaps_a_range_is_found_however_long_ago_it_began() {
+    let (mut store, t1, _) = seeded();
+    let mut add = |from: i64, minutes: i64| {
+        let entry = ManualEntry {
+            task_id: t1,
+            span: Span { start: T0 + from * MINUTE, ms: minutes * MINUTE },
+            note: String::new(),
+            billable: None,
+        };
+        store.add_entry(&entry, label(TaskId(1)), DRAFTS).unwrap()
+    };
+    // Four days long, ending inside; then before, inside and after.
+    let long = add(-4 * 1440, 4 * 1440 + 10);
+    let _before = add(-60, 60);
+    let inside = add(20, 10);
+    let _after = add(60, 10);
+    let discarded = add(40, 10);
+    store.discard(&[discarded], false).unwrap();
+    let found = store.sessions_overlapping(T0, T0 + HOUR).unwrap();
+    let mut ids: Vec<i64> = found.iter().map(|s| s.id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [long, inside]);
+}
+
+#[test]
+fn a_sent_entrys_billable_choice_stays_with_its_own_day() {
+    use quarter_core::timeedit::{self, Entry, OnClock, Op, TaskRef};
+
+    const DAY: Millis = 24 * 60 * MINUTE;
+    let (mut store, t1, _) = seeded();
+    let ids =
+        [sent_span(&mut store, t1, 0, 60, "r1"), sent_span(&mut store, t1, 2 * 1440, 60, "r2")];
+    assert!(store.set_billable(ids[0], false, false).unwrap());
+    let entries = ids.map(|id| {
+        let s = record_of(&store, id);
+        Entry {
+            id,
+            task_id: t1,
+            started_at: s.started_at,
+            ended_at: s.ended_at,
+            billable_ms: s.billable_ms,
+            edited: false,
+            placed: false,
+            note: s.note.clone(),
+            locked: false,
+            remote: true,
+            billable: s.billable,
+        }
+    });
+    let ctx = timeedit::Context {
+        entries: &entries,
+        neighbours: &[],
+        day_start: T0.div_euclid(DAY) * DAY,
+        days: 7,
+        running: None,
+        twelve_hour: false,
+        merge: quarter_core::MergeRule {
+            rounding: quarter_core::RoundingPolicy::default(),
+            align_ms: 0,
+            utc_offset_ms: &|_| 0,
+        },
+        resolve: &|_| Some(t1),
+    };
+    // Both removed, and time added on the second one's day.
+    let day = (T0 + 2 * DAY).div_euclid(DAY);
+    let at = |face| OnClock { day: Some(day), face };
+    let face = (T0 + 2 * DAY).rem_euclid(DAY).div_euclid(MINUTE) * MINUTE;
+    let ops = [
+        Op::Remove { entry: ids[0] },
+        Op::Remove { entry: ids[1] },
+        Op::Add {
+            start: at(face + 30 * MINUTE),
+            end: at(face + 90 * MINUTE),
+            task: TaskRef::Id(t1),
+            note: String::new(),
+        },
+    ];
+    let plan = timeedit::plan(&ctx, &ops).unwrap();
+    let input = EditInput {
+        release: true,
+        expect_remote: Some(&plan.remote),
+        ..edit_input(&plan.superseded, &plan.created)
+    };
+    store.apply_edit(&input).unwrap().unwrap();
+
+    let new = store
+        .recent_sessions(50)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.from_edit && !s.status.gone())
+        .unwrap();
+    assert!(new.billable, "the choice for the other day's entry stays there");
+    assert_eq!(new.remote_id.as_deref(), Some("r2"));
 }
 
 #[test]
@@ -1402,7 +1769,7 @@ fn local_entries_can_be_non_billable() {
     assert!(store.set_billable(id, false, true).unwrap());
     assert!(!record_of(&store, id).billable);
     assert_eq!(status(&store, id), SubmitStatus::Draft, "nothing to send");
-    assert!(store.edit_entry(id, HOUR, "daily", Some(true), true).unwrap());
+    assert!(edit_entry(&mut store, id, HOUR, "daily", Some(true), true));
     let entry = record_of(&store, id);
     assert_eq!((entry.billable, entry.billable_ms, entry.note.as_str()), (true, HOUR, "daily"));
     assert_eq!(entry.status, SubmitStatus::Draft);
@@ -1425,7 +1792,7 @@ fn a_local_task_remembers_whether_it_is_billable() {
     assert!(record_of(&store, elsewhere).billable, "other tasks are not affected");
 
     // From the edit bar too, and only when that is saved.
-    assert!(store.edit_entry(new, HOUR, "", Some(true), false).unwrap());
+    assert!(edit_entry(&mut store, new, HOUR, "", Some(true), false));
     assert!(!record_of(&store, id).billable);
     let newest = record(&mut store, task, 30, DRAFTS);
     assert!(record_of(&store, newest).billable);
@@ -1449,14 +1816,14 @@ fn an_edit_saves_time_note_and_billable_together() {
     let (mut store, t1, _) = seeded();
     let id = sent(&mut store, t1, 30);
     // Too short for a submitted entry: none of it is saved.
-    assert!(!store.edit_entry(id, 0, "x", Some(false), true).unwrap());
+    assert!(!edit_entry(&mut store, id, 0, "x", Some(false), true));
     let entry = record_of(&store, id);
     assert!(entry.billable && entry.note.is_empty());
     assert_eq!(entry.status, SubmitStatus::Sent);
 
-    assert!(store.edit_entry(id, HOUR, "x", Some(false), false).unwrap());
+    assert!(edit_entry(&mut store, id, HOUR, "x", Some(false), false));
     assert_eq!(status(&store, id), SubmitStatus::Edited);
-    assert!(store.edit_entry(id, 30 * MINUTE, "", Some(true), false).unwrap());
+    assert!(edit_entry(&mut store, id, 30 * MINUTE, "", Some(true), false));
     assert_eq!(status(&store, id), SubmitStatus::Sent, "back in sync");
 }
 
@@ -1464,7 +1831,7 @@ fn an_edit_saves_time_note_and_billable_together() {
 fn an_edit_that_leaves_billable_alone_keeps_following_the_task() {
     let (mut store, t1, _) = seeded();
     let id = record(&mut store, t1, 30, DRAFTS);
-    assert!(store.edit_entry(id, HOUR, "x", None, false).unwrap());
+    assert!(edit_entry(&mut store, id, HOUR, "x", None, false));
     let mut task = rt("t1", "p1", "Design hero", true);
     task.billable = Some(false);
     store.sync_my_tasks("mock", &[task]).unwrap();
@@ -1481,7 +1848,7 @@ fn a_sent_entry_pins_the_default_it_went_out_with() {
     store.queue(&[id]).unwrap();
     assert!(!submitted_billable(&store));
     store.mark_sending(id).unwrap();
-    store.mark_sent(id, "r1", T0).unwrap();
+    store.mark_sent(id, "r1", "acct", T0).unwrap();
 
     store.sync_my_tasks("mock", &[rt("t1", "p1", "Design hero", true)]).unwrap();
     let mut task = rt("t1", "p1", "Design hero", true);
@@ -1550,7 +1917,7 @@ mod context_awareness {
         assert_eq!(source(&store), GuessSource::Exact);
         let version: i32 =
             store.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     fn settled(project: u32, start: Millis, end: Millis) -> Settled {
@@ -1633,7 +2000,7 @@ mod context_awareness {
         let mut store = Store::open(&path).unwrap();
         let version: i32 =
             store.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, SCHEMA_VERSION);
         let range = settled(1, T0, T0 + HOUR);
         store.settle_review("mock", range).unwrap();
         assert_eq!(store.settled_reviews("mock", T0, T0 + HOUR).unwrap(), [range]);
@@ -2182,7 +2549,7 @@ impl Remote {
                 self.logged += 1;
                 let id = format!("r{}", self.logged);
                 self.put(&id, &sub.entry);
-                store.mark_sent(sub.session_id, &id, T0).unwrap();
+                store.mark_sent(sub.session_id, &id, "acct", T0).unwrap();
             }
             SubmitAction::Update(id) => {
                 assert!(self.entries.contains_key(&id), "update of a missing entry {id}");
@@ -2486,7 +2853,7 @@ fn short(store: &mut Store, task: TaskId, from: i64, minutes: i64, new: NewSessi
 fn send(store: &mut Store, id: i64, rid: &str) {
     store.queue(&[id]).unwrap();
     assert!(store.mark_sending(id).unwrap());
-    store.mark_sent(id, rid, T0).unwrap();
+    store.mark_sent(id, rid, "acct", T0).unwrap();
 }
 
 fn consolidated(store: &mut Store, id: i64) -> i64 {
@@ -2616,7 +2983,7 @@ fn consolidation_waits_for_a_request_in_flight() {
     let b = short(&mut store, t2, 6, 7, AUTO);
     assert_eq!(store.consolidate(b, &UP_15, T0).unwrap(), Consolidation::Blocked);
     assert_eq!(visible_ids(&store), [b, a]);
-    store.mark_sent(a, "r1", T0).unwrap();
+    store.mark_sent(a, "r1", "acct", T0).unwrap();
     consolidated(&mut store, b);
 }
 
@@ -2636,4 +3003,914 @@ fn one_tracked_session_counts_as_used_before() {
     assert!(!store.used_before().unwrap());
     record(&mut store, t1, 30, DRAFTS);
     assert!(store.used_before().unwrap());
+}
+
+// ---- Times set by hand and manual entries ------------------------------------------
+
+fn at(minutes: i64) -> Millis {
+    T0 + minutes * MINUTE
+}
+
+/// Start and length as set in the editor or on the timeline.
+fn times(id: i64, from: i64, minutes: i64) -> EntryEdit {
+    EntryEdit {
+        id,
+        start: Some(at(from)),
+        billable_ms: minutes * MINUTE,
+        note: String::new(),
+        billable: None,
+    }
+}
+
+fn manual(task: TaskId, from: i64, minutes: i64) -> ManualEntry {
+    ManualEntry {
+        task_id: task,
+        span: Span::new(at(from), minutes * MINUTE),
+        note: "By hand".into(),
+        billable: None,
+    }
+}
+
+fn recording(s: &SessionRecord) -> (Millis, Millis, Millis, Millis) {
+    (s.started_at, s.ended_at, s.actual_ms, s.rounded_ms)
+}
+
+#[test]
+fn setting_times_keeps_the_recording() {
+    let (mut store, t1, _) = seeded();
+    let id = record(&mut store, t1, 52, NewSessions { align_ms: 15 * MINUTE, ..DRAFTS });
+    let before = record_of(&store, id);
+    assert!(!before.placed);
+    assert_eq!(before.span(), Span::new(T0, 52 * MINUTE), "recorded time counts");
+
+    // Neither the length nor the start is rounded or aligned.
+    assert_eq!(store.edit_entries(&[times(id, 67, 38)], false).unwrap(), None);
+    let after = record_of(&store, id);
+    assert_eq!(recording(&after), recording(&before));
+    assert_eq!(after.submitted(), Span::new(at(67), 38 * MINUTE));
+    assert!(after.placed && !after.manual());
+    assert_eq!(after.span(), after.submitted(), "times set by hand count");
+
+    store.queue(&[id]).unwrap();
+    let sub = store.next_submission("mock", at(600)).unwrap().unwrap();
+    assert_eq!((sub.entry.started_at, sub.entry.minutes), (at(67), 38));
+
+    // Later changes to the rest leave the times alone.
+    assert!(edit_entry(&mut store, id, 38 * MINUTE, "note", None, false));
+    assert_eq!(record_of(&store, id).submitted(), after.submitted());
+}
+
+#[test]
+fn several_changes_are_saved_together_or_not_at_all() {
+    let (mut store, t1, _) = seeded();
+    let a = record(&mut store, t1, 30, DRAFTS);
+    let b = record(&mut store, t1, 30, DRAFTS);
+    store.queue(&[b]).unwrap();
+    store.mark_sending(b).unwrap();
+    let before = record_of(&store, a);
+    let edits = [times(a, 60, 30), times(b, 90, 30)];
+    assert_eq!(store.edit_entries(&edits, false).unwrap(), Some(b), "being sent");
+    assert_eq!(record_of(&store, a), before);
+
+    store.mark_sent(b, "r1", "acct", T0).unwrap();
+    assert_eq!(store.edit_entries(&edits, false).unwrap(), None);
+    assert_eq!(record_of(&store, a).submit_start, at(60));
+    assert_eq!(status(&store, b), SubmitStatus::Edited);
+}
+
+#[test]
+fn moving_a_sent_entry_updates_it_under_its_id() {
+    let (mut store, t1, _) = seeded();
+    let id = sent(&mut store, t1, 30);
+    let rid = remote_id(&store, id);
+    assert_eq!(store.edit_entries(&[times(id, 45, 30)], false).unwrap(), None);
+    assert_eq!(status(&store, id), SubmitStatus::Edited);
+    assert!(store.next_submission("mock", at(600)).unwrap().is_none(), "staged only");
+
+    // Moved back: nothing to send. And again, then submitted.
+    store.edit_entries(&[times(id, 0, 30)], false).unwrap();
+    assert_eq!(status(&store, id), SubmitStatus::Sent);
+    store.edit_entries(&[times(id, 45, 30)], false).unwrap();
+    store.queue(&[id]).unwrap();
+    let sub = store.next_submission("mock", at(600)).unwrap().unwrap();
+    assert_eq!(sub.action, SubmitAction::Update(rid.clone().unwrap()));
+    assert_eq!(sub.entry.started_at, at(45));
+
+    // Offline: the update is retried as an update.
+    store.mark_sending(id).unwrap();
+    store.mark_retry(id, "offline", at(601), true).unwrap();
+    let sub = store.next_submission("mock", at(602)).unwrap().unwrap();
+    assert_eq!(sub.action, SubmitAction::Update(rid.clone().unwrap()));
+    store.mark_sending(id).unwrap();
+    store.mark_updated(id, at(603)).unwrap();
+    assert_eq!(status(&store, id), SubmitStatus::Sent);
+    assert_eq!(remote_id(&store, id), rid);
+}
+
+#[test]
+fn reverting_a_moved_entry_restores_the_submitted_time() {
+    let (mut store, t1, _) = seeded();
+    let id = sent(&mut store, t1, 30);
+    let before = record_of(&store, id);
+    store.edit_entries(&[times(id, 45, 60)], false).unwrap();
+    assert!(store.revert(id).unwrap());
+    let after = record_of(&store, id);
+    assert_eq!(after.submitted(), before.submitted());
+    assert_eq!(recording(&after), recording(&before));
+    assert_eq!(after.status, SubmitStatus::Sent);
+}
+
+#[test]
+fn a_move_is_noticed_when_the_submitted_start_was_never_recorded() {
+    let (mut store, t1, _) = seeded();
+    let id = sent(&mut store, t1, 30);
+    store.conn.execute("UPDATE sessions SET sent_start = NULL", []).unwrap();
+    store.edit_entries(&[times(id, 45, 30)], false).unwrap();
+    assert_eq!(status(&store, id), SubmitStatus::Edited);
+    assert!(edit_entry(&mut store, id, 30 * MINUTE, "", None, false));
+    assert_eq!(status(&store, id), SubmitStatus::Edited, "still elsewhere");
+    assert!(store.revert(id).unwrap());
+    assert_eq!(record_of(&store, id).submit_start, T0);
+}
+
+#[test]
+fn a_manual_entry_is_filed_like_any_other_but_not_as_recorded() {
+    let (mut store, t1, _) = seeded();
+    let aligned = NewSessions { align_ms: 30 * MINUTE, ..DRAFTS };
+    let id = store.add_entry(&manual(t1, 7, 22), label(TaskId(1)), aligned).unwrap();
+    let s = record_of(&store, id);
+    assert!(s.manual() && s.placed && !s.edited && !s.from_edit);
+    assert_eq!(s.submitted(), Span::new(at(7), 22 * MINUTE), "as entered");
+    assert_eq!((s.task_name.as_str(), s.note.as_str()), ("Design hero", "By hand"));
+    assert_eq!((s.status, s.billable), (SubmitStatus::Draft, true));
+
+    // It has no recording for an edit to preserve.
+    assert_eq!(store.edit_entries(&[times(id, 60, 45)], false).unwrap(), None);
+    let s = record_of(&store, id);
+    assert_eq!(recording(&s), (at(60), at(105), 45 * MINUTE, 45 * MINUTE));
+    assert_eq!(store.edit_entries(&[times(id, 60, 0)], false).unwrap(), Some(id));
+
+    // Tracking is not affected: not learned from, and a timer may start in it.
+    assert_eq!(store.last_tracked_end(at(600)).unwrap(), None);
+    assert!(store.context_tracked_sessions("mock", 0).unwrap().is_empty());
+}
+
+#[test]
+fn a_manual_entry_is_submitted_once() {
+    let (mut store, t1, _) = seeded();
+    let id = store.add_entry(&manual(t1, 0, 30), label(TaskId(1)), AUTO).unwrap();
+    assert_eq!(status(&store, id), SubmitStatus::Queued);
+    let sub = store.next_submission("mock", at(600)).unwrap().unwrap();
+    assert_eq!(sub.action, SubmitAction::Log { uncertain: false });
+    assert_eq!((sub.entry.started_at, sub.entry.minutes), (T0, 30));
+    // The connection drops after the request: looked up before it is resent.
+    store.mark_sending(id).unwrap();
+    store.mark_retry(id, "timeout", at(601), true).unwrap();
+    let sub = store.next_submission("mock", at(602)).unwrap().unwrap();
+    assert!(sub.uncertain());
+    store.mark_sent(id, "r9", "acct", at(603)).unwrap();
+
+    // Moved and reverted: back to what the provider has.
+    store.edit_entries(&[times(id, 60, 15)], false).unwrap();
+    assert_eq!(status(&store, id), SubmitStatus::Edited);
+    assert!(store.revert(id).unwrap());
+    assert_eq!(recording(&record_of(&store, id)), (T0, at(30), 30 * MINUTE, 30 * MINUTE));
+    assert_eq!(remote_id(&store, id).as_deref(), Some("r9"));
+}
+
+#[test]
+fn a_manual_entry_can_be_local_and_non_billable() {
+    let mut store = Store::open_in_memory().unwrap();
+    let project = store.create_local_project("Operations").unwrap();
+    let task = store.create_local_task(LOCAL_PROVIDER, project, "Standup").unwrap();
+    let entry = ManualEntry { billable: Some(false), ..manual(task, 5, 30) };
+    let id = store.add_entry(&entry, None, AUTO).unwrap();
+    let s = record_of(&store, id);
+    assert_eq!((s.provider.as_str(), s.status), (LOCAL_PROVIDER, SubmitStatus::Draft));
+    assert_eq!((s.submit_start, s.billable), (at(5), false));
+}
+
+#[test]
+fn entries_set_by_hand_are_never_consolidated() {
+    let rule = quarter_core::MergeRule {
+        rounding: quarter_core::RoundingPolicy::minutes(15, quarter_core::RoundingMode::Up),
+        align_ms: 0,
+        utc_offset_ms: &|_| 0,
+    };
+    let (mut store, t1, _) = seeded();
+    store.add_entry(&manual(t1, -5, 5), label(TaskId(1)), DRAFTS).unwrap();
+    let id = record(&mut store, t1, 5, DRAFTS);
+    assert_eq!(store.consolidate(id, &rule, at(5)).unwrap(), Consolidation::None);
+
+    // Set to exactly what rounding gives, so there is no override to see.
+    let (mut store, t1, _) = seeded();
+    let a = record(&mut store, t1, 5, DRAFTS);
+    let rounded = record_of(&store, a).rounded_ms / MINUTE;
+    store.edit_entries(&[times(a, 0, rounded.max(1))], false).unwrap();
+    let mut t = Tracker::new(TrackerConfig::default(), TimerState::Idle);
+    store.apply(&t.start(t1, at(5)).unwrap(), label, DRAFTS).unwrap();
+    let b = store.apply(&t.stop(at(9)).unwrap(), label, DRAFTS).unwrap().unwrap();
+    assert_eq!(store.consolidate(b, &rule, at(9)).unwrap(), Consolidation::None);
+}
+
+#[test]
+fn a_switch_is_not_undone_over_times_set_by_hand() {
+    let (mut store, t1, _) = seeded();
+    let id = record(&mut store, t1, 30, DRAFTS);
+    store.edit_entries(&[times(id, 10, 30)], false).unwrap();
+    let from = ActiveTimer { task_id: t1, started_at: T0 };
+    assert_eq!(store.undo_switch(Some(id), from, at(30)).unwrap().started_at, at(30));
+    assert!(store.session(id).unwrap().is_some());
+}
+
+#[test]
+fn time_edits_leave_times_set_by_hand_exact() {
+    use quarter_core::timeedit::NewEntry;
+    let (mut store, t1, _) = seeded();
+    let id = record(&mut store, t1, 52, DRAFTS);
+    let recorded = recording(&record_of(&store, id));
+    store.edit_entries(&[times(id, 7, 38)], false).unwrap();
+    let piece = |from: i64, to: i64, note: &str, sources: Vec<i64>| NewEntry {
+        task_id: t1,
+        started_at: at(from),
+        ended_at: at(to),
+        note: note.into(),
+        billable_ms: Some((to - from) * MINUTE),
+        placed: true,
+        sources,
+    };
+    let apply = |store: &mut Store, old: i64, created: &[NewEntry]| {
+        let old = [old];
+        let input = EditInput { align_ms: 15 * MINUTE, ..edit_input(&old, created) };
+        store.apply_edit(&input).unwrap().unwrap();
+        store.sessions_between(at(-60), at(600)).unwrap()
+    };
+    // Only the note changes: the recording comes along.
+    let rows = apply(&mut store, id, &[piece(7, 45, "x", vec![id])]);
+    let [s] = &rows[..] else { panic!("one entry") };
+    assert_eq!(recording(s), recorded);
+    assert_eq!((s.submitted(), s.placed), (Span::new(at(7), 38 * MINUTE), true));
+    // Split: both parts exactly as long as they are.
+    let old = s.id;
+    let rows = apply(&mut store, old, &[piece(7, 20, "", vec![old]), piece(20, 45, "", vec![old])]);
+    let spans: Vec<_> = rows.iter().map(|s| s.submitted()).collect();
+    assert_eq!(spans, [Span::new(at(20), 25 * MINUTE), Span::new(at(7), 13 * MINUTE)]);
+    assert!(rows.iter().all(|s| s.placed));
+}
+
+#[test]
+fn listed_by_the_time_that_counts() {
+    let (mut store, t1, _) = seeded();
+    let a = record(&mut store, t1, 30, DRAFTS);
+    let b = store.add_entry(&manual(t1, 60, 30), None, DRAFTS).unwrap();
+    let ids = |rows: Vec<SessionRecord>| rows.iter().map(|s| s.id).collect::<Vec<_>>();
+    assert_eq!(ids(store.recent_sessions(9).unwrap()), [b, a]);
+    store.edit_entries(&[times(a, 120, 30)], false).unwrap();
+    assert_eq!(ids(store.recent_sessions(9).unwrap()), [a, b]);
+    assert_eq!(ids(store.sessions_between(at(60), at(120)).unwrap()), [b]);
+    // By submitted time, also when only part of it falls in the range.
+    assert_eq!(ids(store.sessions_on(at(75), at(121)).unwrap()), [b, a]);
+    assert_eq!(ids(store.sessions_on(at(90), at(120)).unwrap()), Vec::<i64>::new());
+}
+
+#[test]
+fn a_database_from_a_released_build_gains_the_column_and_stays_openable() {
+    let dir = temp_db("placed");
+    let mut store = Store::open(&dir).unwrap();
+    let id = record(&mut store, TaskId(1), 30, DRAFTS);
+    store
+        .conn
+        .execute_batch("DROP INDEX sessions_placed; ALTER TABLE sessions DROP COLUMN placed")
+        .unwrap();
+    drop(store);
+    let mut store = Store::open(&dir).unwrap();
+    assert!(!record_of(&store, id).placed);
+    assert_eq!(store.edit_entries(&[times(id, 5, 30)], false).unwrap(), None);
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    assert!(record_of(&store, id).placed);
+    let version: i32 = store.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
+}
+
+/// What is submitted and recorded for every entry, to compare across a reopen
+/// or a refused change.
+fn everything(store: &Store) -> Vec<SessionRecord> {
+    store.recent_sessions(50).unwrap()
+}
+
+#[test]
+fn a_manual_entry_survives_a_crash_while_sending_and_is_logged_once() {
+    let path = temp_db("manual-crash");
+    let (id, task) = {
+        let mut store = Store::open(&path).unwrap();
+        store.sync_projects("mock", &[rp("p1", "Website", "Acme")]).unwrap();
+        store.sync_my_tasks("mock", &[rt("t1", "p1", "Design hero", true)]).unwrap();
+        let task = store.load_catalog("mock").unwrap().tasks[0].id;
+        let entry = ManualEntry { billable: Some(false), ..manual(task, 7, 22) };
+        let id = store.add_entry(&entry, label(TaskId(1)), DRAFTS).unwrap();
+        assert_eq!(status(&store, id), SubmitStatus::Draft);
+        assert_eq!(store.next_submission("mock", at(600)).unwrap(), None);
+        assert_eq!(store.queue(&[id]).unwrap(), 1);
+        assert_eq!(status(&store, id), SubmitStatus::Queued);
+        assert!(store.mark_sending(id).unwrap());
+        (id, task)
+    }; // quit with the request out
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(status(&store, id), SubmitStatus::Sending);
+    assert_eq!(store.session_count().unwrap(), 1);
+    assert_eq!(store.queue(&[id]).unwrap(), 0, "not queued as a second log");
+    assert_eq!(store.edit_entries(&[times(id, 60, 30)], false).unwrap(), Some(id));
+    let sub = store.next_submission("mock", at(600)).unwrap().unwrap();
+    assert_eq!((sub.session_id, &sub.action), (id, &SubmitAction::Log { uncertain: true }));
+    assert_eq!((sub.entry.started_at, sub.entry.minutes), (at(7), 22));
+    assert_eq!((sub.entry.description.as_str(), sub.entry.billable), ("By hand", false));
+
+    assert!(store.mark_sending(id).unwrap());
+    store.mark_sent(id, "r1", "acct", at(601)).unwrap();
+    let s = record_of(&store, id);
+    assert_eq!(
+        (s.status, s.task_id, s.remote_id.as_deref()),
+        (SubmitStatus::Sent, task, Some("r1"))
+    );
+    assert_eq!(s.submitted(), Span::new(at(7), 22 * MINUTE));
+    assert_eq!(store.next_submission("mock", at(700)).unwrap(), None);
+    assert_eq!(store.outbox_len("mock").unwrap(), 0);
+    drop(store);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn a_moved_entry_ends_with_the_latest_times_after_rejections_and_edits_in_flight() {
+    let (mut store, t1, _) = seeded();
+    let id = sent(&mut store, t1, 30);
+
+    store.edit_entries(&[times(id, 45, 30)], true).unwrap();
+    assert!(store.mark_sending(id).unwrap());
+    // Moved again while the update is out: refused, nothing half applied.
+    let in_flight = record_of(&store, id);
+    assert_eq!(store.edit_entries(&[times(id, 90, 40)], true).unwrap(), Some(id));
+    assert_eq!(record_of(&store, id), in_flight);
+
+    // The provider rejects it; retrying is still an update of the same entry.
+    store.mark_failed(id, "locked period").unwrap();
+    assert_eq!(status(&store, id), SubmitStatus::UpdateFailed);
+    assert_eq!(store.next_submission("mock", at(600)).unwrap(), None);
+    store.queue(&[id]).unwrap();
+    let sub = store.next_submission("mock", at(600)).unwrap().unwrap();
+    assert_eq!(sub.action, SubmitAction::Update("r1".into()));
+    assert_eq!((sub.entry.started_at, sub.entry.minutes), (at(45), 30));
+
+    // A transient failure, then moved again before the retry goes out.
+    store.mark_sending(id).unwrap();
+    store.mark_retry(id, "offline", at(601), true).unwrap();
+    assert_eq!(store.edit_entries(&[times(id, 90, 40)], false).unwrap(), None);
+    assert_eq!(status(&store, id), SubmitStatus::Resync);
+    let sub = store.next_submission("mock", at(600)).unwrap().unwrap();
+    assert_eq!(sub.action, SubmitAction::Update("r1".into()));
+    assert_eq!((sub.entry.started_at, sub.entry.minutes), (at(90), 40));
+    store.mark_sending(id).unwrap();
+    store.mark_updated(id, at(602)).unwrap();
+
+    let s = record_of(&store, id);
+    assert_eq!((s.status, s.remote_id.as_deref()), (SubmitStatus::Sent, Some("r1")));
+    assert_eq!(
+        s.remote_values,
+        Some(RemoteValues {
+            billable_ms: 40 * MINUTE,
+            note: String::new(),
+            started_at: Some(at(90))
+        })
+    );
+    assert_eq!(store.session_count().unwrap(), 1);
+    assert_eq!(store.next_submission("mock", at(700)).unwrap(), None);
+}
+
+#[test]
+fn offline_edits_and_manual_entries_are_still_queued_after_reopening() {
+    let path = temp_db("offline");
+    let (recorded, added, moved, before) = {
+        let mut store = Store::open(&path).unwrap();
+        store.sync_projects("mock", &[rp("p1", "Website", "Acme")]).unwrap();
+        store.sync_my_tasks("mock", &[rt("t1", "p1", "Design hero", true)]).unwrap();
+        let t1 = store.load_catalog("mock").unwrap().tasks[0].id;
+        let moved = sent(&mut store, t1, 30);
+        let recorded = record(&mut store, t1, 52, AUTO);
+        store.edit_entries(&[times(recorded, 120, 38)], false).unwrap();
+        let added = store.add_entry(&manual(t1, 200, 15), label(TaskId(1)), AUTO).unwrap();
+        store.edit_entries(&[times(moved, 300, 45)], true).unwrap();
+        // The first attempt never left the machine.
+        assert!(store.mark_sending(recorded).unwrap());
+        store.mark_retry(recorded, "offline", at(10), false).unwrap();
+        (recorded, added, moved, everything(&store))
+    };
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(everything(&store), before);
+    assert_eq!(status(&store, recorded), SubmitStatus::Queued);
+    assert_eq!(status(&store, added), SubmitStatus::Queued);
+    assert_eq!(status(&store, moved), SubmitStatus::Resync);
+    assert_eq!(store.outbox_len("mock").unwrap(), 3);
+
+    let mut out = Vec::new();
+    while let Some(sub) = store.next_submission("mock", at(600)).unwrap() {
+        assert!(store.mark_sending(sub.session_id).unwrap());
+        match &sub.action {
+            SubmitAction::Log { uncertain: false } => {
+                let rid = format!("new-{}", sub.session_id);
+                store.mark_sent(sub.session_id, &rid, "acct", at(600)).unwrap();
+            }
+            SubmitAction::Update(rid) => {
+                assert_eq!(rid, "r1");
+                store.mark_updated(sub.session_id, at(600)).unwrap();
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        out.push((sub.session_id, sub.entry.started_at, sub.entry.minutes));
+        assert!(out.len() <= 3, "something is sent twice");
+    }
+    out.sort_unstable();
+    assert_eq!(out, [(moved, at(300), 45), (recorded, at(120), 38), (added, at(200), 15)]);
+    drop(store);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn moving_a_sent_entry_loses_neither_its_note_nor_billable_task_or_recording() {
+    let (mut store, t1, _) = seeded();
+    let id = record(&mut store, t1, 52, DRAFTS);
+    assert!(store.set_note(id, "client call").unwrap());
+    assert!(store.set_billable(id, false, false).unwrap());
+    store.queue(&[id]).unwrap();
+    store.mark_sending(id).unwrap();
+    store.mark_sent(id, "r1", "acct", at(60)).unwrap();
+    let before = record_of(&store, id);
+    let kept = |s: &SessionRecord| {
+        assert_eq!((s.task_id, s.task_name.as_str()), (t1, "Design hero"));
+        assert_eq!((s.note.as_str(), s.billable), ("client call", false));
+        assert_eq!(recording(s), recording(&before));
+        assert_eq!(s.remote_id.as_deref(), Some("r1"));
+    };
+
+    // As the editor saves it: the note unchanged, billable left alone.
+    let edit = EntryEdit { note: "client call".into(), ..times(id, 70, 40) };
+    assert_eq!(store.edit_entries(&[edit], true).unwrap(), None);
+    kept(&record_of(&store, id));
+    let sub = store.next_submission("mock", at(600)).unwrap().unwrap();
+    assert_eq!(sub.action, SubmitAction::Update("r1".into()));
+    assert_eq!((sub.entry.description.as_str(), sub.entry.billable), ("client call", false));
+    assert_eq!(sub.entry.task_id, "t1");
+    store.mark_sending(id).unwrap();
+    store.mark_updated(id, at(601)).unwrap();
+    let s = record_of(&store, id);
+    kept(&s);
+    assert_eq!((s.status, s.submitted()), (SubmitStatus::Sent, Span::new(at(70), 40 * MINUTE)));
+
+    // A staged move and its revert keep them too.
+    let edit = EntryEdit { note: "client call".into(), ..times(id, 200, 10) };
+    store.edit_entries(&[edit], false).unwrap();
+    assert!(store.revert(id).unwrap());
+    let s = record_of(&store, id);
+    kept(&s);
+    assert_eq!((s.status, s.submitted()), (SubmitStatus::Sent, Span::new(at(70), 40 * MINUTE)));
+}
+
+#[test]
+fn a_refused_entry_rolls_back_billable_and_notes_of_the_others() {
+    let mut store = Store::open_in_memory().unwrap();
+    let project = store.create_local_project("Operations").unwrap();
+    let local = store.create_local_task(LOCAL_PROVIDER, project, "Standup").unwrap();
+    let a = store.add_entry(&manual(local, 0, 30), None, DRAFTS).unwrap();
+    let b = store.add_entry(&manual(local, 60, 30), None, DRAFTS).unwrap();
+    let sent_one = sent(&mut store, TaskId(99), 30); // a provider task
+    let before = everything(&store);
+
+    let change = EntryEdit { note: "changed".into(), billable: Some(false), ..times(a, 120, 45) };
+    // Emptying a manual or a sent entry is a deletion, and one that is gone
+    // can't be saved.
+    for refused in [times(b, 60, 0), times(sent_one, 0, 0), times(9999, 0, 30)] {
+        let id = refused.id;
+        let edits = [change.clone(), EntryEdit { billable: Some(false), ..refused }];
+        assert_eq!(store.edit_entries(&edits, true).unwrap(), Some(id));
+        assert_eq!(everything(&store), before);
+        // Nor was the choice remembered for the local task.
+        assert!(store.task_billable(local).unwrap());
+    }
+}
+
+#[test]
+fn every_row_of_a_database_without_the_placed_column_is_kept_and_usable() {
+    let path = temp_db("placed-rows");
+    let before = {
+        let mut store = Store::open(&path).unwrap();
+        store.sync_projects("mock", &[rp("p1", "Website", "Acme")]).unwrap();
+        store.sync_my_tasks("mock", &[rt("t1", "p1", "Design hero", true)]).unwrap();
+        let t1 = store.load_catalog("mock").unwrap().tasks[0].id;
+        sent(&mut store, t1, 30);
+        record(&mut store, t1, 45, AUTO);
+        let noted = record(&mut store, t1, 52, DRAFTS);
+        store.set_note(noted, "keep me").unwrap();
+        let gone = record(&mut store, t1, 15, DRAFTS);
+        store.discard(&[gone], false).unwrap();
+        let before = everything(&store);
+        store
+            .conn
+            .execute_batch("DROP INDEX sessions_placed; ALTER TABLE sessions DROP COLUMN placed")
+            .unwrap();
+        before
+    };
+    assert_eq!(before.len(), 4);
+    // Opened twice with nothing done in between.
+    for _ in 0..2 {
+        let store = Store::open(&path).unwrap();
+        assert_eq!(everything(&store), before);
+        assert_eq!(store.session_count().unwrap(), 4);
+    }
+    let mut store = Store::open(&path).unwrap();
+    let t1 = before[0].task_id;
+    let added = store.add_entry(&manual(t1, 500, 30), label(TaskId(1)), AUTO).unwrap();
+    assert!(record_of(&store, added).placed);
+    assert_eq!(store.outbox_len("mock").unwrap(), 2);
+    drop(store);
+    assert_eq!(Store::open(&path).unwrap().session_count().unwrap(), 5);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn hand_set_entries_across_midnight_and_a_clock_change_stay_exact() {
+    use quarter_core::timeedit::NewEntry;
+    // UTC-5 until 07:00 UTC on the second day, UTC-4 from then on.
+    const DAY: Millis = 24 * HOUR;
+    let first_utc_midnight = T0 - T0.rem_euclid(DAY) + DAY;
+    let change = first_utc_midnight + 7 * HOUR;
+    let offset = move |t: Millis| if t < change { -5 * HOUR } else { -4 * HOUR };
+    // Local midnight starting that day; the day is 23 hours long.
+    let midnight = first_utc_midnight + 5 * HOUR;
+    let next_midnight = midnight + 23 * HOUR;
+    let new = NewSessions { align_ms: 15 * MINUTE, utc_offset_ms: -5 * HOUR, ..DRAFTS };
+
+    let (mut store, t1, _) = seeded();
+    let overnight = Span::new(midnight - 23 * MINUTE, 67 * MINUTE);
+    let over_change = Span::new(change - 37 * MINUTE, 97 * MINUTE);
+    let add = |store: &mut Store, span: Span| {
+        let entry = ManualEntry { span, ..manual(t1, 0, 1) };
+        store.add_entry(&entry, label(TaskId(1)), new).unwrap()
+    };
+    let a = add(&mut store, overnight);
+    let b = add(&mut store, over_change);
+    assert_eq!(record_of(&store, a).submitted(), overnight);
+    assert_eq!(record_of(&store, b).submitted(), over_change);
+
+    // Each is listed once by its start, and on every day it takes part of.
+    let ids = |rows: Vec<SessionRecord>| rows.iter().map(|s| s.id).collect::<Vec<_>>();
+    assert_eq!(ids(store.sessions_between(midnight, next_midnight).unwrap()), [b]);
+    assert_eq!(ids(store.sessions_on(midnight, next_midnight).unwrap()), [a, b]);
+    assert_eq!(ids(store.sessions_on(midnight - DAY, midnight).unwrap()), [a]);
+
+    store.queue(&[a, b]).unwrap();
+    for (id, span) in [(a, overnight), (b, over_change)] {
+        let sub = store.next_submission("mock", change + DAY).unwrap().unwrap();
+        assert_eq!((sub.session_id, sub.entry.started_at), (id, span.start));
+        assert_eq!(sub.entry.minutes, span.ms / MINUTE);
+        store.mark_sending(id).unwrap();
+        store.mark_sent(id, &format!("r{id}"), "acct", change + DAY).unwrap();
+    }
+
+    // Split at the clock change, with alignment on: both parts stay exact.
+    let part = |from: Millis, to: Millis| NewEntry {
+        task_id: t1,
+        started_at: from,
+        ended_at: to,
+        note: String::new(),
+        billable_ms: Some(to - from),
+        placed: true,
+        sources: vec![b],
+    };
+    let created = [part(over_change.start, change), part(change, over_change.end())];
+    let old = [b];
+    let input =
+        EditInput { align_ms: 15 * MINUTE, utc_offset_ms: &offset, ..edit_input(&old, &created) };
+    store.apply_edit(&input).unwrap().unwrap();
+    let parts: Vec<Span> = store
+        .sessions_on(midnight, next_midnight)
+        .unwrap()
+        .iter()
+        .filter(|s| s.id != a)
+        .map(SessionRecord::submitted)
+        .collect();
+    assert_eq!(parts, [Span::new(over_change.start, 37 * MINUTE), Span::new(change, 60 * MINUTE)]);
+}
+
+#[test]
+fn stopping_after_an_entry_set_by_hand_leaves_it_as_it_is() {
+    let (mut store, t1, t2, _) = two_projects();
+    // A manual entry is the newer of the two.
+    let first = short(&mut store, t1, 0, 6, DRAFTS);
+    let added = store.add_entry(&manual(t2, 8, 6), None, DRAFTS).unwrap();
+    let before = everything(&store);
+    assert_eq!(store.consolidate(added, &UP_15, at(20)).unwrap(), Consolidation::None);
+    assert_eq!(everything(&store), before);
+    assert_eq!(visible_ids(&store), [added, first]);
+
+    // Already at the provider and moved by hand, then a short timer stops.
+    let (mut store, t1, t2, _) = two_projects();
+    let a = short(&mut store, t1, 0, 6, AUTO);
+    send(&mut store, a, "r1");
+    store.edit_entries(&[times(a, 1, 6)], false).unwrap();
+    let placed = record_of(&store, a);
+    let b = short(&mut store, t2, 8, 6, AUTO);
+    assert_eq!(store.consolidate(b, &UP_15, at(20)).unwrap(), Consolidation::None);
+    assert_eq!(record_of(&store, a), placed);
+    assert_eq!(visible_ids(&store), [b, a]);
+
+    // The newer one was moved by hand.
+    let (mut store, t1, t2, _) = two_projects();
+    short(&mut store, t1, 0, 6, DRAFTS);
+    let b = short(&mut store, t2, 8, 6, DRAFTS);
+    store.edit_entries(&[times(b, 9, 6)], false).unwrap();
+    let before = everything(&store);
+    assert_eq!(store.consolidate(b, &UP_15, at(20)).unwrap(), Consolidation::None);
+    assert_eq!(everything(&store), before);
+}
+
+// ---- Updates that may have landed --------------------------------------------------
+
+#[test]
+fn an_update_that_may_have_landed_is_sent_again_after_moving_back() {
+    // A timeout, and an update found in flight after a crash and then retried offline.
+    for crashed in [false, true] {
+        let (mut store, t1, _) = seeded();
+        let id = sent(&mut store, t1, 30);
+        let original = record_of(&store, id).submitted();
+        store.edit_entries(&[times(id, 45, 30)], true).unwrap();
+        assert!(store.mark_sending(id).unwrap());
+        if crashed {
+            assert!(store.mark_sending(id).unwrap(), "sent again");
+        }
+        store.mark_retry(id, "timeout", at(601), !crashed).unwrap();
+
+        // Moved back: the provider may hold the other time.
+        let back = EntryEdit { start: Some(original.start), ..times(id, 0, 30) };
+        store.edit_entries(std::slice::from_ref(&back), false).unwrap();
+        assert_eq!(status(&store, id), SubmitStatus::Resync);
+        // Reverting restores the values, and they go out again.
+        store.edit_entries(&[times(id, 90, 40)], false).unwrap();
+        assert!(store.revert(id).unwrap());
+        let s = record_of(&store, id);
+        assert_eq!((s.status, s.submitted()), (SubmitStatus::Resync, original));
+        // Neither staging nor toggling billable makes it look in sync.
+        store.unqueue(&[id]).unwrap();
+        store.set_billable(id, false, false).unwrap();
+        store.set_billable(id, true, false).unwrap();
+        assert_eq!(status(&store, id), SubmitStatus::Edited);
+
+        store.queue(&[id]).unwrap();
+        store.mark_sending(id).unwrap();
+        store.mark_updated(id, at(602)).unwrap();
+        store.edit_entries(&[times(id, 45, 30)], false).unwrap();
+        store.edit_entries(&[back], false).unwrap();
+        assert_eq!(status(&store, id), SubmitStatus::Sent, "known again");
+    }
+}
+
+#[test]
+fn a_rejected_update_leaves_an_earlier_one_in_doubt() {
+    let (mut store, t1, _) = seeded();
+    let id = sent(&mut store, t1, 30);
+    store.edit_entries(&[times(id, 45, 30)], true).unwrap();
+    store.mark_sending(id).unwrap();
+    store.mark_retry(id, "timeout", at(601), true).unwrap();
+    store.mark_sending(id).unwrap();
+    store.mark_failed(id, "locked period").unwrap();
+    assert!(store.revert(id).unwrap());
+    // The update that timed out may have landed: the values go out again.
+    assert_eq!(status(&store, id), SubmitStatus::Resync);
+}
+
+// ---- Reverting entries moved by hand -----------------------------------------------
+
+#[test]
+fn an_entry_from_a_time_edit_reverts_once_sent_as_itself() {
+    let (mut store, t1, _) = seeded();
+    let old = record(&mut store, t1, 60, DRAFTS);
+    let created = [piece(t1, 0, 30, &[old])];
+    store.apply_edit(&edit_input(&[old], &created)).unwrap().unwrap();
+    let id = visible_ids(&store)[0];
+    store.queue(&[id]).unwrap();
+    store.mark_sending(id).unwrap();
+    store.mark_sent(id, "r1", "acct", at(700)).unwrap(); // after the edit
+    let sent_as = record_of(&store, id).submitted();
+    store.edit_entries(&[times(id, 90, 40)], false).unwrap();
+    assert!(store.revert(id).unwrap());
+    assert_eq!(record_of(&store, id).submitted(), sent_as);
+}
+
+#[test]
+fn a_remote_entry_taken_over_by_an_edit_is_not_reverted_to() {
+    let (mut store, t1, _) = seeded();
+    let old = record(&mut store, t1, 60, DRAFTS);
+    store.queue(&[old]).unwrap();
+    store.mark_sending(old).unwrap();
+    store.mark_sent(old, "r1", "acct", at(700)).unwrap(); // later than the edit's time
+    let created = [piece(t1, 15, 45, &[old])];
+    store.apply_edit(&edit_input(&[old], &created)).unwrap().unwrap();
+    let id = visible_ids(&store)[0];
+    store.edit_entries(&[times(id, 90, 40)], false).unwrap();
+    assert!(!store.revert(id).unwrap(), "the provider has the replaced entry");
+    // Nor after the edit is undone and applied again.
+    store.undo_last_edit(at(701)).unwrap();
+    store.redo_last_edit().unwrap();
+    store.edit_entries(&[times(id, 90, 40)], false).unwrap();
+    assert!(!store.revert(id).unwrap());
+}
+
+#[test]
+fn reverting_restores_whether_the_times_were_set_by_hand() {
+    let (mut store, t1, _) = seeded();
+    let id = sent(&mut store, t1, 30);
+    let before = record_of(&store, id);
+    store.edit_entries(&[times(id, 45, 40)], false).unwrap();
+    assert!(store.revert(id).unwrap());
+    assert_eq!(record_of(&store, id), before);
+
+    // Sent with times set by hand: that stays.
+    store.edit_entries(&[times(id, 45, 40)], true).unwrap();
+    store.mark_sending(id).unwrap();
+    store.mark_updated(id, at(600)).unwrap();
+    store.edit_entries(&[times(id, 90, 30)], false).unwrap();
+    assert!(store.revert(id).unwrap());
+    let s = record_of(&store, id);
+    assert_eq!((s.placed, s.submitted()), (true, Span::new(at(45), 40 * MINUTE)));
+}
+
+// ---- Edits of entries set by hand --------------------------------------------------
+
+/// One piece replacing `old`, `minutes` long from `from`, as the planner makes it.
+fn exact(task: TaskId, from: i64, minutes: i64, old: i64) -> quarter_core::timeedit::NewEntry {
+    quarter_core::timeedit::NewEntry {
+        billable_ms: Some(minutes * MINUTE),
+        placed: true,
+        ..piece(task, from, from + minutes, &[old])
+    }
+}
+
+/// Applies `created` in place of `old` and returns the newest entry made.
+fn replace(store: &mut Store, old: i64, created: &[quarter_core::timeedit::NewEntry]) -> i64 {
+    store.apply_edit(&edit_input(&[old], created)).unwrap().unwrap();
+    store.conn.query_row("SELECT MAX(id) FROM sessions", [], |r| r.get(0)).unwrap()
+}
+
+fn learned(store: &Store) -> usize {
+    store.context_tracked_sessions("mock", 0).unwrap().len()
+}
+
+#[test]
+fn editing_an_entry_set_by_hand_keeps_its_recording() {
+    let (mut store, t1, _) = seeded();
+    let id = record(&mut store, t1, 52, DRAFTS);
+    let recorded = recording(&record_of(&store, id));
+    store.edit_entries(&[times(id, 67, 38)], false).unwrap();
+    assert_eq!(learned(&store), 1, "the recording itself still counts");
+    let new = replace(&mut store, id, &[exact(t1, 120, 20, id)]);
+    let s = record_of(&store, new);
+    assert_eq!(recording(&s), recorded);
+    assert_eq!((s.placed, s.submitted()), (true, Span::new(at(120), 20 * MINUTE)));
+    assert_eq!(learned(&store), 0);
+    // Nor does anything made from it later.
+    let again = replace(&mut store, new, &[piece(t1, 120, 140, &[new])]);
+    assert!(!record_of(&store, again).placed);
+    replace(&mut store, again, &[piece(t1, 120, 130, &[again])]);
+    assert_eq!(learned(&store), 0);
+}
+
+#[test]
+fn an_entry_with_nothing_billable_keeps_its_recording() {
+    let (mut store, t1, _) = seeded();
+    let id = record(&mut store, t1, 52, DRAFTS);
+    let recorded = recording(&record_of(&store, id));
+    store.edit_entries(&[times(id, 67, 0)], false).unwrap();
+    let span = record_of(&store, id).span();
+    let note = quarter_core::timeedit::NewEntry {
+        started_at: span.start,
+        ended_at: span.end(),
+        billable_ms: Some(0),
+        note: "x".into(),
+        ..exact(t1, 0, 0, id)
+    };
+    let new = replace(&mut store, id, &[note]);
+    assert_eq!(recording(&record_of(&store, new)), recorded);
+}
+
+#[test]
+fn an_edit_is_saved_as_it_was_previewed() {
+    // Removed and added at another time: the added piece takes the remote
+    // entry over, but its time was not set by hand.
+    let (mut store, t1, _) = seeded();
+    let id = sent(&mut store, t1, 30);
+    store.edit_entries(&[times(id, 0, 38)], false).unwrap();
+    let new = replace(&mut store, id, &[piece(t1, 100, 152, &[id])]);
+    let s = record_of(&store, new);
+    assert_eq!((s.placed, s.billable_ms), (false, 45 * MINUTE));
+}
+
+#[test]
+fn a_short_exact_piece_is_queued() {
+    let (mut store, t1, _) = seeded();
+    let id = sent(&mut store, t1, 30);
+    let created = [exact(t1, 0, 30, id), {
+        let mut p = exact(t1, 60, 5, id);
+        p.sources.clear();
+        p
+    }];
+    let old = [id];
+    let input = EditInput { release: true, ..edit_input(&old, &created) };
+    store.apply_edit(&input).unwrap().unwrap();
+    let five = store
+        .recent_sessions(9)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.billable_ms == 5 * MINUTE)
+        .unwrap();
+    assert_eq!(five.status, SubmitStatus::Queued);
+}
+
+/// Released builds consolidate any entry without `billable_ms`.
+#[test]
+fn entries_set_by_hand_always_store_their_billable_time() {
+    let (mut store, t1, _) = seeded();
+    let stored = |store: &Store, id: i64| -> Option<Millis> {
+        let sql = "SELECT billable_ms FROM sessions WHERE id = ?1";
+        store.conn.query_row(sql, [id], |r| r.get(0)).unwrap()
+    };
+    let added = store.add_entry(&manual(t1, 100, 30), None, DRAFTS).unwrap();
+    assert_eq!(stored(&store, added), Some(30 * MINUTE));
+    store.edit_entries(&[times(added, 100, 45)], false).unwrap();
+    assert_eq!(stored(&store, added), Some(45 * MINUTE));
+    assert!(!record_of(&store, added).edited);
+
+    let id = record(&mut store, t1, 30, DRAFTS);
+    store.edit_entries(&[times(id, 5, 30)], false).unwrap();
+    assert_eq!(stored(&store, id), Some(30 * MINUTE));
+    assert!(!record_of(&store, id).edited);
+    // A piece exactly as long as its rounded time.
+    let new = replace(&mut store, id, &[exact(t1, 5, 15, id), exact(t1, 30, 15, id)]);
+    assert_eq!(stored(&store, new), Some(15 * MINUTE));
+}
+
+#[test]
+fn entries_added_by_hand_are_not_task_usage() {
+    let (mut store, t1, _) = seeded();
+    store.add_entry(&manual(t1, 100, 30), None, DRAFTS).unwrap();
+    assert!(store.task_usage("mock", 0).unwrap().is_empty());
+}
+
+#[test]
+fn a_task_is_named_also_when_it_is_hidden() {
+    let (mut store, t1, _) = seeded();
+    let named = store.task_label(t1).unwrap().unwrap();
+    store.deactivate_task(t1).unwrap();
+    assert!(store.load_catalog("mock").unwrap().task(t1).is_none());
+    assert_eq!(store.task_label(t1).unwrap(), Some(named));
+    assert_eq!(store.task_label(TaskId(9999)).unwrap(), None);
+}
+
+#[test]
+fn a_refusal_leaves_what_is_known_of_the_provider() {
+    let (mut store, t1, _) = seeded();
+    let id = sent(&mut store, t1, 30);
+    let unsure = |store: &Store| -> bool {
+        let sql = "SELECT sent_unsure FROM sessions WHERE id = ?1";
+        store.conn.query_row(sql, [id], |r| r.get(0)).unwrap()
+    };
+    let claim_edit = |store: &mut Store, note: &str| {
+        assert!(store.edit_session(id, 30 * MINUTE, note, true).unwrap());
+        assert!(store.mark_sending(id).unwrap());
+    };
+    let refuse = |store: &mut Store| {
+        store.mark_failed(id, "no").unwrap();
+        assert_eq!(status(store, id), SubmitStatus::UpdateFailed);
+    };
+
+    claim_edit(&mut store, "certain");
+    refuse(&mut store);
+    assert!(!unsure(&store), "a certain one stays so");
+
+    // An update with no answer, then a refusal.
+    claim_edit(&mut store, "maybe");
+    store.mark_retry(id, "cut off", T0, true).unwrap();
+    assert!(store.mark_sending(id).unwrap());
+    refuse(&mut store);
+    assert!(unsure(&store));
+
+    // Cut off by quitting: claiming it again says so.
+    store.conn.execute("UPDATE sessions SET sent_unsure = 0, status = 'updating'", []).unwrap();
+    assert!(store.mark_sending(id).unwrap());
+    refuse(&mut store);
+    assert!(unsure(&store));
+
+    store.discard(&[id], true).unwrap();
+    assert!(store.mark_sending(id).unwrap());
+    store.mark_failed(id, "no").unwrap();
+    assert_eq!(status(&store, id), SubmitStatus::DeleteFailed);
 }

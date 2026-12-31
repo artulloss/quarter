@@ -40,6 +40,15 @@ pub struct RemoteTask {
     pub billable: Option<bool>,
 }
 
+/// What [`Provider::find_task`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskLookup {
+    Open(RemoteTask),
+    Completed,
+    /// Deleted, never existed, or not visible to the user.
+    Unavailable,
+}
+
 /// A time entry to be logged against a task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimeEntry {
@@ -48,6 +57,23 @@ pub struct TimeEntry {
     /// Start of the work, UTC.
     pub started_at: Millis,
     /// Billable (rounded or edited) duration in whole minutes, > 0.
+    pub minutes: i64,
+    pub description: String,
+    pub billable: bool,
+}
+
+/// A time entry as the provider has it now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTime {
+    pub id: String,
+    /// Empty: logged on a project without a task.
+    pub task_id: String,
+    pub task_name: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub client: String,
+    /// `None`: logged without a start time.
+    pub started_at: Option<Millis>,
     pub minutes: i64,
     pub description: String,
     pub billable: bool,
@@ -176,6 +202,18 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// The id of the task whose own page `url` is, for providers that have
+    /// such pages: the inverse of [`Provider::task_url`]. Must accept only
+    /// addresses on the configured account's site, and must not do any I/O.
+    fn task_id_from_url(&self, _url: &str) -> Option<String> {
+        None
+    }
+
+    /// Looks up one task by id, whoever it is assigned to.
+    fn find_task(&self, _task_id: &str) -> ProviderResult<TaskLookup> {
+        Err(ProviderError::unsupported("Looking up a task"))
+    }
+
     /// Verifies the credentials and returns the signed-in user.
     fn identity(&self) -> ProviderResult<Identity>;
 
@@ -211,6 +249,25 @@ pub trait Provider: Send + Sync {
     /// as deleted, so a resent deletion succeeds.
     fn delete_time(&self, _remote_id: &str) -> ProviderResult<()> {
         Err(ProviderError::unsupported("Deleting submitted time"))
+    }
+
+    // ---- Optional: reading time entries back ------------------------------
+
+    /// Names the signed-in account: entries of one are never looked for in
+    /// another.
+    fn account(&self) -> ProviderResult<String> {
+        Ok(format!("{}:{}", self.key(), self.identity()?.user_id))
+    }
+
+    /// The user's entries that started in `[from, to)`, and any without a
+    /// start time the provider returns with them.
+    fn time_entries(&self, _from: Millis, _to: Millis) -> ProviderResult<Vec<RemoteTime>> {
+        Err(ProviderError::unsupported("Reading time entries"))
+    }
+
+    /// One entry; `None` if it was deleted.
+    fn time_entry(&self, _remote_id: &str) -> ProviderResult<Option<RemoteTime>> {
+        Err(ProviderError::unsupported("Reading time entries"))
     }
 
     // ---- Optional: working with a task (comments, files, completion) -------

@@ -10,6 +10,7 @@
 //! promotes the project's recently used tasks, ordered by recency and frequency. When none of them
 //! has been used, the project itself is suggested instead. A non-App pinned project suggestion
 //! stays above learned task promotions unless a task with a non-App pinned match was promoted.
+//! A task whose own page was open goes above even those.
 
 use std::collections::HashMap;
 
@@ -91,10 +92,10 @@ impl Reason {
     /// Short text for the row, e.g. "wsp.local".
     pub fn label(&self) -> String {
         if self.source == GuessSource::Carry {
-            return format!("just now: {}", self.key.value);
+            return format!("just now: {}", self.key.label());
         }
         let pin = if self.pinned { "Pinned · " } else { "" };
-        format!("{pin}{}", self.key.value)
+        format!("{pin}{}", self.key.label())
     }
 }
 
@@ -157,6 +158,12 @@ fn priority_pinned(m: &Match) -> bool {
     m.pinned && m.key.kind != ContextKind::App
 }
 
+/// What goes above anything learned: a non-App pin, and above that the task's
+/// own page.
+fn priority(m: &Match) -> u8 {
+    if m.is_page() { 2 } else { u8::from(priority_pinned(m)) }
+}
+
 /// Orders `tasks` (given in Most Recent order) for the current context.
 pub fn smart_order(
     tasks: &[Task],
@@ -167,8 +174,8 @@ pub fn smart_order(
     if scores.is_empty() {
         return SmartOrder::most_recent(tasks);
     }
-    // (rank, index, reason, pinned match)
-    let mut picks: Vec<(f64, u32, Reason, bool)> = Vec::new();
+    // (rank, index, reason, priority)
+    let mut picks: Vec<(f64, u32, Reason, u8)> = Vec::new();
     for (i, task) in tasks.iter().enumerate() {
         let direct = scores.tasks.get(&task.id);
         let project = scores.projects.get(&task.project_id);
@@ -192,9 +199,8 @@ pub fn smart_order(
             (None, None) => continue,
         };
         let rank = 0.75 * ctx + 0.15 * recency(used, now) + 0.10 * frequency(used);
-        let pinned = direct.is_some_and(|s| priority_pinned(&s.best))
-            || project.is_some_and(|s| priority_pinned(&s.best));
-        picks.push((rank, i as u32, Reason { score: ctx, ..reason }, pinned));
+        let first = [direct, project].into_iter().flatten().map(|s| priority(&s.best)).max();
+        picks.push((rank, i as u32, Reason { score: ctx, ..reason }, first.unwrap_or(0)));
     }
     // Either match can carry a non-App pin, regardless of the displayed reason.
     picks.sort_by(|a, b| b.3.cmp(&a.3).then(b.0.total_cmp(&a.0)).then(a.1.cmp(&b.1)));
@@ -203,7 +209,7 @@ pub fn smart_order(
     let mut order: Vec<u32> = picks.iter().map(|p| p.1).collect();
     let promoted: std::collections::HashSet<u32> = order.iter().copied().collect();
     order.extend((0..tasks.len() as u32).filter(|i| !promoted.contains(i)));
-    let pinned_pick = picks.iter().any(|p| p.3);
+    let pinned_pick = picks.iter().any(|p| p.3 > 0);
     let reasons: HashMap<TaskId, Reason> =
         picks.into_iter().map(|(_, i, r, _)| (tasks[i as usize].id, r)).collect();
 
@@ -305,6 +311,30 @@ mod tests {
             source: GuessSource::Carry,
             key: ContextKey::new(ContextKind::Host, "wsp.local"),
         }
+    }
+
+    #[test]
+    fn a_task_page_seen_part_of_the_time_ranks_above_pins() {
+        let t = tasks();
+        let page = ContextKey::task_page("teamwork", "42");
+        let host = ContextKey::new(ContextKind::Host, "wsp.local");
+        let part = |target, score, key: &ContextKey, pinned| Scored {
+            target,
+            score,
+            best: Match { key: key.clone(), score, pinned },
+        };
+        let task = part(Target::Task(TaskId(5)), 0.5, &page, false);
+        let usage = used(&[(3, NOW, 50)]);
+        let order = |project| {
+            let scores = TargetScores::from_scored(vec![task.clone(), project]);
+            smart_order(&t, &usage, &scores, NOW)
+        };
+        let learned = order(part(Target::Project(ProjectId(7)), 0.9, &host, false));
+        assert_eq!(ids(&t, &learned)[0], 5, "above what was learned");
+        assert_eq!(learned.reasons[&TaskId(5)].label(), "task page");
+        let pinned = order(part(Target::Project(ProjectId(7)), 0.9, &host, true));
+        assert_eq!(ids(&t, &pinned)[0], 5, "above a pin");
+        assert!(pinned.project.is_none());
     }
 
     #[test]

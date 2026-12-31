@@ -53,6 +53,8 @@ pub(crate) enum Field {
     AutoSubmit,
     WeekStart,
     Clock,
+    ReviewView,
+    DiffView,
     OpenAtLogin,
     Updates,
     Ai,
@@ -107,7 +109,7 @@ pub(crate) fn other_time_fields(d: &Settings) -> Vec<Field> {
     if d.provider != ProviderKind::Local {
         f.push(Field::AutoSubmit);
     }
-    f.extend([Field::WeekStart, Field::Clock]);
+    f.extend([Field::WeekStart, Field::Clock, Field::ReviewView, Field::DiffView]);
     f
 }
 
@@ -225,7 +227,7 @@ pub(crate) struct SettingsForm {
     /// The first-sign-in notice (see [`Self::plan_notice`]).
     pub(crate) notice_focus: FocusHandle,
     /// Focus handles for the choice fields (text fields use their input's).
-    choice_focus: [(Field, FocusHandle); 30],
+    choice_focus: [(Field, FocusHandle); 32],
     /// Open at login as the system reports it, and as edited here. Kept by
     /// macOS (System Settings › Login Items), not in our database.
     login_status: LoginItemStatus,
@@ -274,6 +276,8 @@ impl SettingsForm {
             (Field::AutoSubmit, cx.focus_handle()),
             (Field::WeekStart, cx.focus_handle()),
             (Field::Clock, cx.focus_handle()),
+            (Field::ReviewView, cx.focus_handle()),
+            (Field::DiffView, cx.focus_handle()),
             (Field::OpenAtLogin, cx.focus_handle()),
             (Field::Updates, cx.focus_handle()),
             (Field::Ai, cx.focus_handle()),
@@ -442,6 +446,8 @@ impl SettingsForm {
             Field::AutoSubmit => Options::two(d.auto_submit, "Automatically", "After review"),
             Field::WeekStart => Options::two(d.week_starts_monday, "Monday", "Sunday"),
             Field::Clock => Options::two(d.twelve_hour, "12-hour (2:30 PM)", "24-hour (14:30)"),
+            Field::ReviewView => Options::two(d.review_timeline, "Timeline", "Table"),
+            Field::DiffView => Options::two(d.diff_timeline, "Timeline", "Table"),
             Field::OpenAtLogin => on_off(self.login),
             Field::Updates => on_off(d.auto_update),
             Field::Ai => Options::new(AiKind::ALL, d.ai, |k| k.label()),
@@ -506,6 +512,8 @@ impl SettingsForm {
             Field::AutoSubmit => d.auto_submit = yes,
             Field::WeekStart => d.week_starts_monday = yes,
             Field::Clock => d.twelve_hour = yes,
+            Field::ReviewView => d.review_timeline = yes,
+            Field::DiffView => d.diff_timeline = yes,
             Field::OpenAtLogin => self.login = yes,
             Field::Updates => d.auto_update = yes,
             Field::Ai => d.ai = AiKind::ALL[ix],
@@ -1155,7 +1163,7 @@ impl SettingsForm {
             Some(match d.task_ordering {
                 Ordering::MostRecent => "The picker lists recently tracked tasks first".into(),
                 Ordering::Smart => {
-                    "Tasks your current app, site or workspace points to come first (◆)".into()
+                    "Tasks your current app, site, task page or workspace points to come first (◆)".into()
                 }
             }),
         ));
@@ -1172,7 +1180,7 @@ impl SettingsForm {
                 Some(app) if d.context_browser => format!(
                     "{app} refused access: allow Quarter in System Settings › Privacy & Security › Automation"
                 ),
-                _ => "Site of the active tab in Safari and Chromium browsers (asks once per browser)"
+                _ => "Site of the active tab, or the task whose page it shows, in Safari and Chromium browsers (asks once per browser)"
                     .into(),
             }),
         ));
@@ -1238,7 +1246,7 @@ impl SettingsForm {
                     } else if denied && d.remind_switch_enabled {
                         "Notifications are off for Quarter in System Settings"
                     } else {
-                        "When you work on another project than the one being tracked"
+                        "When you work on another project, or open another task's page, while tracking"
                     }
                     .into(),
                 ),
@@ -1608,6 +1616,14 @@ impl SettingsForm {
                 }),
                 None,
             ));
+            let model = self.model.clone();
+            rows.push(self.row(
+                "What’s New",
+                self.button("whats-new", "View release notes", move |cx| {
+                    model.update(cx, |m, cx| m.open_whats_new(cx))
+                }),
+                None,
+            ));
         }
         rows
     }
@@ -1698,6 +1714,12 @@ impl SettingsForm {
             }),
         ));
         rows.push(self.clock_row(cx));
+        rows.push(self.row("Review View", self.choice("Review View", Field::ReviewView, cx), None));
+        rows.push(self.row(
+            "Diff View",
+            self.choice("Diff View", Field::DiffView, cx),
+            Some("Default for AI edits and conflict resolution".into()),
+        ));
         rows
     }
 

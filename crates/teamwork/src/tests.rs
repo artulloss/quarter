@@ -44,6 +44,49 @@ fn web_urls_point_at_the_site() {
 }
 
 #[test]
+fn task_pages_give_their_id_on_the_configured_site_only() {
+    let p = TeamworkProvider::new("solutionagency", "key").unwrap();
+    let id = |url: &str| p.task_id_from_url(url);
+    for url in [
+        "https://solutionagency.teamwork.com/app/tasks/46782083",
+        "https://SolutionAgency.teamwork.com/app/tasks/46782083/",
+        "https://solutionagency.teamwork.com/app/tasks/46782083?tab=comments#c1",
+        "https://solutionagency.teamwork.com/app/tasks/46782083/comments",
+        "https://solutionagency.teamwork.com/tasks/46782083",
+        &p.task_url("46782083").unwrap(),
+    ] {
+        assert_eq!(id(url).as_deref(), Some("46782083"), "{url}");
+    }
+    for url in [
+        // Other sites, and addresses made to look like this one.
+        "https://other.teamwork.com/app/tasks/46782083",
+        "https://teamwork.com/app/tasks/46782083",
+        "https://solutionagency.eu.teamwork.com/app/tasks/46782083",
+        "https://solutionagency.teamwork.com.evil.example/app/tasks/46782083",
+        "https://evil-solutionagency.teamwork.com/app/tasks/46782083",
+        "https://solutionagency.teamwork.com@evil.example/app/tasks/46782083",
+        "https://evil.example/?u=https://solutionagency.teamwork.com/app/tasks/46782083",
+        // Other pages.
+        "https://solutionagency.teamwork.com/app/tasks",
+        "https://solutionagency.teamwork.com/app/tasks/list",
+        "https://solutionagency.teamwork.com/app/tasks/46782083x",
+        "https://solutionagency.teamwork.com/app/tasks/0",
+        "https://solutionagency.teamwork.com/app/tasks/99999999999999999999",
+        "https://solutionagency.teamwork.com/app/projects/46782083",
+        "https://solutionagency.teamwork.com/app/projects/1/tasks/2",
+        "ftp://solutionagency.teamwork.com/app/tasks/46782083",
+        "/app/tasks/46782083",
+        "",
+    ] {
+        assert_eq!(id(url), None, "{url}");
+    }
+    let custom = TeamworkProvider::new("pm.example.com", "key").unwrap();
+    let url = "https://pm.example.com/app/tasks/7";
+    assert_eq!(custom.task_id_from_url(url).as_deref(), Some("7"));
+    assert_eq!(id(url), None);
+}
+
+#[test]
 fn status_codes_map_to_provider_errors() {
     assert!(classify(200, None, r#"{"a":1}"#).is_ok());
     assert_eq!(classify(204, None, "").unwrap(), Value::Null);
@@ -205,6 +248,174 @@ fn base64_matches_rfc4648_vectors() {
     }
 }
 
+// ---- Reading time entries -----------------------------------------------------
+
+/// A timelog of user 42 as `/time.json` gives it, with `more` set over it; a
+/// `null` there takes the field out.
+fn log(more: Value) -> Value {
+    let mut log = json!({
+        "id": 9001, "taskId": 555, "projectId": 10, "userId": 42, "minutes": 75,
+        "description": "Client call", "timeLogged": "2026-12-03T14:05:00Z",
+        "hasStartTime": true, "billable": true, "deleted": false, "dateDeleted": null,
+    });
+    let fields = log.as_object_mut().unwrap();
+    for (key, value) in more.as_object().unwrap() {
+        if value.is_null() {
+            fields.remove(key);
+        } else {
+            fields.insert(key.clone(), value.clone());
+        }
+    }
+    log
+}
+
+fn time_page(logs: Vec<Value>) -> Value {
+    json!({
+        "timelogs": logs,
+        "included": {
+            "tasks": {"555": {"id": 555, "name": "Design hero"}},
+            "projects": {"10": {"id": 10, "name": "Website", "company": {"id": 7}}},
+            "companies": {"7": {"id": 7, "name": "Acme"}},
+        },
+        "meta": {"page": {"hasMore": false}},
+    })
+}
+
+fn remote_time() -> RemoteTime {
+    RemoteTime {
+        id: "9001".into(),
+        task_id: "555".into(),
+        task_name: "Design hero".into(),
+        project_id: "10".into(),
+        project_name: "Website".into(),
+        client: "Acme".into(),
+        started_at: Some(T0),
+        minutes: 75,
+        description: "Client call".into(),
+        billable: true,
+    }
+}
+
+/// The page's entries for user 42 in a day around `T0`.
+fn read_logs(logs: Vec<Value>) -> ProviderResult<Vec<RemoteTime>> {
+    parse_times(&time_page(logs), "42", T0 - DAY, T0 + DAY)
+}
+
+#[test]
+fn time_requests_cover_a_day_either_side() {
+    assert_eq!(
+        time_entries_path("42", T0, T0 + DAY),
+        "/projects/api/v3/time.json?assignedToUserIds=42&startDate=2026-12-02&endDate=2026-12-05\
+         &include=tasks,projects,projects.companies\
+         &includeArchivedProjects=true&includeTentativeProjects=true&useFallbackMethod=true"
+    );
+    assert_eq!(
+        time_entry_path("9001"),
+        "/projects/api/v3/time/9001.json?include=tasks,projects,projects.companies\
+         &includeArchivedProjects=true&includeTentativeProjects=true&useFallbackMethod=true"
+    );
+    assert!(time_entry_path("1/../2").starts_with("/projects/api/v3/time/1%2F..%2F2.json?"));
+}
+
+#[test]
+fn parses_a_time_entry_with_names_from_included() {
+    assert_eq!(read_logs(vec![log(json!({}))]).unwrap(), [remote_time()]);
+    let one = json!({"timelog": log(json!({})), "included": time_page(vec![])["included"]});
+    assert_eq!(parse_time_entry(&one).unwrap(), Some(remote_time()));
+}
+
+#[test]
+fn parses_relations_and_is_billable() {
+    let relations = log(json!({
+        "taskId": null, "projectId": null, "userId": null, "billable": null,
+        "task": {"id": 555, "type": "tasks"}, "project": {"id": 10}, "user": {"id": 42},
+        "isBillable": true,
+    }));
+    assert_eq!(read_logs(vec![relations]).unwrap(), [remote_time()]);
+    assert!(!read_logs(vec![log(json!({"billable": false}))]).unwrap()[0].billable);
+}
+
+#[test]
+fn time_logged_on_a_project_has_no_task() {
+    for more in [json!({"taskId": null}), json!({"taskId": 0})] {
+        let t = read_logs(vec![log(more)]).unwrap().remove(0);
+        assert_eq!((t.task_id.as_str(), t.task_name.as_str()), ("", ""));
+        assert_eq!(t.project_name, "Website");
+    }
+}
+
+#[test]
+fn time_without_a_start_has_none_and_is_kept() {
+    for more in [
+        json!({"hasStartTime": false}),
+        json!({"hasStartTime": false, "timeLogged": "2026-11-01T00:00:00Z"}),
+        json!({"hasStartTime": false, "timeLogged": null}),
+    ] {
+        assert_eq!(read_logs(vec![log(more)]).unwrap()[0].started_at, None);
+    }
+    let absent = read_logs(vec![log(json!({"hasStartTime": null}))]).unwrap();
+    assert_eq!(absent[0].started_at, Some(T0));
+}
+
+#[test]
+fn deleted_and_other_users_entries_are_left_out() {
+    let logs = vec![
+        log(json!({"id": 1, "deleted": true, "minutes": null})),
+        log(json!({"id": 2, "deleted": null, "dateDeleted": "2026-12-03T15:00:00Z"})),
+        log(json!({"id": 3, "userId": 7, "minutes": null})),
+        log(json!({"id": 4})),
+        log(json!({"id": 5, "deleted": null, "deletedAt": "2026-12-03T15:00:00Z"})),
+    ];
+    let ids: Vec<_> = read_logs(logs).unwrap().into_iter().map(|t| t.id).collect();
+    assert_eq!(ids, ["4"]);
+    for more in [
+        json!({"deleted": true}),
+        json!({"deleted": null, "dateDeleted": "2026-12-03T15:00:00Z"}),
+        json!({"deleted": null, "deletedAt": "2026-12-03T15:00:00Z"}),
+    ] {
+        assert_eq!(parse_time_entry(&json!({"timelog": log(more)})), Ok(None));
+    }
+}
+
+#[test]
+fn a_deletion_date_counts_only_without_the_deleted_flag() {
+    let restored = log(json!({"deleted": false, "dateDeleted": "2026-12-03T15:00:00Z"}));
+    assert_eq!(read_logs(vec![restored.clone()]).unwrap().len(), 1);
+    let one = json!({"timelog": restored});
+    assert!(parse_time_entry(&one).unwrap().is_some());
+}
+
+#[test]
+fn time_range_includes_its_start_but_not_its_end() {
+    let ids =
+        |from, to| parse_times(&time_page(vec![log(json!({}))]), "42", from, to).unwrap().len();
+    assert_eq!(ids(T0, T0 + 1), 1);
+    assert_eq!(ids(T0 - DAY, T0), 0);
+    assert_eq!(ids(T0 + 1, T0 + DAY), 0);
+}
+
+#[test]
+fn unreadable_time_is_an_error_not_a_missing_entry() {
+    let server = |e: ProviderError| assert!(matches!(e, ProviderError::Server(_)), "{e:?}");
+    for more in [
+        json!({"id": null}),
+        json!({"minutes": null}),
+        json!({"minutes": "75"}),
+        json!({"billable": null}),
+        json!({"timeLogged": null}),
+        json!({"timeLogged": "yesterday"}),
+    ] {
+        server(read_logs(vec![log(json!({"id": 1})), log(more.clone())]).unwrap_err());
+        server(parse_time_entry(&json!({"timelog": log(more)})).unwrap_err());
+    }
+    // Whose it is matters only when the list is filtered.
+    server(read_logs(vec![log(json!({"userId": null}))]).unwrap_err());
+    for body in [Value::Null, json!({}), json!({"timelogs": null})] {
+        server(parse_times(&body, "42", 0, T0).unwrap_err());
+        server(parse_time_entry(&body).unwrap_err());
+    }
+}
+
 // ---- Over HTTP against a scripted local server ---------------------------------
 
 struct Req {
@@ -321,6 +532,58 @@ fn project_tasks_mark_mine_with_a_filtered_request() {
 }
 
 #[test]
+fn find_task_tells_open_completed_and_unavailable_apart() {
+    let (base, log) = serve(|_, path| {
+        if let Some(r) = me_route(path) {
+            return r;
+        }
+        let task = |id: u32, more: Value| {
+            let mut task = json!({"id": id, "name": "Design hero", "tasklistId": 90});
+            task.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let included = json!({
+                "tasklists": {"90": {"id": 90, "projectId": 10}},
+                "projects": {"10": {"id": 10, "isBillable": false}},
+            });
+            (200, json!({"task": task, "included": included}).to_string())
+        };
+        match path.split('?').next().unwrap().rsplit('/').next().unwrap() {
+            "1.json" => task(1, json!({"status": "new", "assigneeUserIds": [7, 42]})),
+            "2.json" => {
+                task(2, json!({"status": "reopened", "assigneeUserIds": [7], "completedAt": null}))
+            }
+            "3.json" => task(3, json!({"status": "completed"})),
+            "4.json" => task(4, json!({"status": "new", "deletedAt": "2026-12-03T14:05:00Z"})),
+            "5.json" => (403, json!({"errors": [{"detail": "No access"}]}).to_string()),
+            "6.json" => (503, String::new()),
+            "7.json" => (429, String::new()),
+            "8.json" => (200, "{}".into()),
+            _ => (404, "{}".into()),
+        }
+    });
+    let p = provider(&base);
+    let open = |id: &str, mine| {
+        TaskLookup::Open(RemoteTask {
+            id: id.into(),
+            project_id: "10".into(),
+            name: "Design hero".into(),
+            mine,
+            billable: Some(false),
+        })
+    };
+    assert_eq!(p.find_task("1").unwrap(), open("1", true));
+    assert_eq!(p.find_task("2").unwrap(), open("2", false));
+    assert_eq!(p.find_task("3").unwrap(), TaskLookup::Completed);
+    for gone in ["4", "5", "9"] {
+        assert_eq!(p.find_task(gone).unwrap(), TaskLookup::Unavailable, "{gone}");
+    }
+    for later in ["6", "7", "8"] {
+        assert!(p.find_task(later).unwrap_err().is_transient(), "{later}");
+    }
+    let log = log.lock().unwrap();
+    assert_eq!(log.iter().filter(|r| r.path.contains("/me.json")).count(), 1);
+}
+
+#[test]
 fn create_task_creates_a_tasklist_when_the_project_has_none() {
     let (base, log) = serve(|method, path| {
         if let Some(r) = me_route(path) {
@@ -414,6 +677,23 @@ fn update_time_puts_the_new_values_on_the_existing_entry() {
 }
 
 #[test]
+fn update_time_sends_the_new_date_of_a_moved_entry() {
+    let (base, log) = serve(|_, path| {
+        me_route(path).unwrap_or((200, json!({"timelog": {"id": 31337}}).to_string()))
+    });
+    let mut e = entry();
+    e.started_at += DAY;
+    provider(&base).update_time("31337", &e).unwrap();
+    let log = log.lock().unwrap();
+    let put = log.iter().find(|r| r.method == "PUT").unwrap();
+    assert_eq!(put.path, "/projects/api/v3/time/31337.json");
+    let body: Value = serde_json::from_str(&put.body).unwrap();
+    let t = &body["timelog"];
+    assert_eq!((t["date"].as_str(), t["time"].as_str()), (Some("2026-12-04"), Some("14:05:00")));
+    assert_eq!(t["isUtc"], true);
+}
+
+#[test]
 fn delete_time_deletes_and_treats_missing_as_deleted() {
     let (base, log) = serve(|method, path| match (method, path) {
         ("DELETE", "/projects/api/v3/time/31337.json") => (204, String::new()),
@@ -428,6 +708,83 @@ fn delete_time_deletes_and_treats_missing_as_deleted() {
     let invoiced = p.delete_time("7").unwrap_err();
     assert!(matches!(&invoiced, ProviderError::Rejected(m) if m.contains("invoiced")));
     assert!(log.lock().unwrap().iter().all(|r| r.method == "DELETE"));
+}
+
+#[test]
+fn account_is_the_site_and_the_user() {
+    let (base, _log) = serve(|_, path| me_route(path).unwrap_or((404, "{}".into())));
+    assert_eq!(provider(&base).account().unwrap(), format!("{base}#42"));
+}
+
+#[test]
+fn time_entries_read_every_page() {
+    let (base, log_) = serve(|_, path| {
+        if let Some(r) = me_route(path) {
+            return r;
+        }
+        let page2 = path.contains("page=2&");
+        let mut body = time_page(vec![log(json!({"id": if page2 { 2 } else { 1 }}))]);
+        body["meta"]["page"]["hasMore"] = json!(!page2);
+        (200, body.to_string())
+    });
+    let times = provider(&base).time_entries(T0, T0 + DAY).unwrap();
+    assert_eq!(times.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["1", "2"]);
+    let log = log_.lock().unwrap();
+    assert!(log[1].path.starts_with(&time_entries_path("42", T0, T0 + DAY)));
+}
+
+#[test]
+fn time_entries_that_may_be_incomplete_are_an_error() {
+    // More than the page limit, no word on whether there is more, and a failure
+    // on a later page.
+    for case in ["limit", "silent", "failed"] {
+        let (base, log_) = serve(move |_, path| {
+            if let Some(r) = me_route(path) {
+                return r;
+            }
+            let mut body = time_page(vec![log(json!({}))]);
+            match case {
+                "limit" => body["meta"]["page"]["hasMore"] = json!(true),
+                "silent" => body["meta"] = json!({}),
+                _ if path.contains("page=2&") => return (500, String::new()),
+                _ => body["meta"]["page"]["hasMore"] = json!(true),
+            }
+            (200, body.to_string())
+        });
+        let err = provider(&base).time_entries(T0, T0 + DAY).unwrap_err();
+        assert!(matches!(err, ProviderError::Server(_)), "{case}: {err:?}");
+        if case == "limit" {
+            assert_eq!(log_.lock().unwrap().len(), 1 + MAX_PAGES as usize);
+        }
+    }
+}
+
+#[test]
+fn time_entry_is_none_only_when_deleted() {
+    let (base, _log) = serve(|_, path| match path.split('?').next().unwrap() {
+        "/projects/api/v3/time/9001.json" => {
+            let mut body = time_page(vec![]);
+            body["timelog"] = log(json!({}));
+            (200, body.to_string())
+        }
+        "/projects/api/v3/time/1.json" => {
+            (200, json!({"timelog": log(json!({"deleted": true}))}).to_string())
+        }
+        "/projects/api/v3/time/403.json" => (403, "{}".into()),
+        "/projects/api/v3/time/410.json" => (410, "{}".into()),
+        "/projects/api/v3/time/500.json" => (500, String::new()),
+        "/projects/api/v3/time/200.json" => (200, String::new()),
+        _ => (404, "{}".into()),
+    });
+    let p = provider(&base);
+    assert_eq!(p.time_entry("9001").unwrap(), Some(remote_time()));
+    for gone in ["1", "404", "410"] {
+        assert_eq!(p.time_entry(gone).unwrap(), None, "{gone}");
+    }
+    assert!(matches!(p.time_entry("403"), Err(ProviderError::Rejected(_))));
+    for later in ["500", "200"] {
+        assert!(p.time_entry(later).unwrap_err().is_transient(), "{later}");
+    }
 }
 
 #[test]

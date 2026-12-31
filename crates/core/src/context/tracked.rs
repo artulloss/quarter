@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::{ActivityState, Association, ContextKey, Interval, Target, TrackedSpan};
+use super::{ActivityState, Association, ContextKey, ContextKind, Interval, Target, TrackedSpan};
 use crate::{MINUTE, Millis, ProjectId};
 
 const MIN_TRACKED: Millis = 10 * MINUTE;
@@ -85,7 +85,8 @@ pub fn derive_since(
             let start = iv.start.max(span.start);
             let end = iv.end.min(span.end).min(now);
             if end > start {
-                for key in &iv.context.keys {
+                // A task's page says what it is: nothing to learn.
+                for key in iv.context.keys.iter().filter(|k| k.kind != ContextKind::Task) {
                     let start = start.max(cutoffs.before(key, span.project));
                     if end > start {
                         pieces.entry((key.clone(), span.project)).or_default().push((start, end));

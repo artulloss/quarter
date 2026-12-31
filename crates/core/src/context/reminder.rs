@@ -4,7 +4,8 @@
 //! untracked time and says when one is worth a reminder: at most once per
 //! project, until something is tracked or the user takes a break. While a
 //! timer runs ([`Detector::tracking`]), its own project counts as already
-//! reminded of, so only a full stretch on another one is worth a reminder. [`blend`] and [`suggestion`] reduce a stretch to the task or
+//! reminded of, so only a full stretch on another one is worth a reminder, or
+//! on another task of the same project as told by its page ([`other_tasks`]). [`blend`] and [`suggestion`] reduce a stretch to the task or
 //! project it looks like, with the scores and the confidence threshold the
 //! picker uses.
 //!
@@ -14,6 +15,7 @@
 use std::collections::HashMap;
 
 use super::assoc::{Scored, TargetScores};
+use super::guess::{CARRY_FACTOR, CARRY_MS};
 use super::rank::MIN_CONFIDENCE;
 use super::{Context, SmartOrder, Target};
 use crate::{MINUTE, Millis, ProjectId, SECOND, Task, TaskId};
@@ -71,6 +73,21 @@ struct Last {
     active: bool,
 }
 
+/// What is reminded of once: a project, or while it is tracked, another task
+/// of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Topic {
+    pub project: ProjectId,
+    /// Only for another task of the tracked project.
+    pub other_task: Option<TaskId>,
+}
+
+impl From<ProjectId> for Topic {
+    fn from(project: ProjectId) -> Self {
+        Self { project, other_task: None }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Detector {
     last: Option<Last>,
@@ -81,8 +98,8 @@ pub struct Detector {
     segments: Vec<Segment>,
     /// There is a stretch, even if a reminder has used up its segments.
     open: bool,
-    /// The projects reminded of since the last tracking or break.
-    reminded: Vec<ProjectId>,
+    /// What was reminded of since the last tracking or break.
+    reminded: Vec<Topic>,
     /// A timer is running: breaks re-arm nothing.
     tracking: bool,
 }
@@ -90,7 +107,7 @@ pub struct Detector {
 impl Detector {
     /// For use while a task of `project` is tracked.
     pub fn tracking(project: ProjectId) -> Self {
-        Self { reminded: vec![project], tracking: true, ..Self::default() }
+        Self { reminded: vec![project.into()], tracking: true, ..Self::default() }
     }
 
     /// Takes an observation made at `at`, `idle` after the last input. True
@@ -199,9 +216,9 @@ impl Detector {
         self.segments.iter().map(|s| s.active).sum()
     }
 
-    /// The projects reminded of since the last tracking or break; while
-    /// tracking, the tracked project is the first.
-    pub fn reminded_projects(&self) -> &[ProjectId] {
+    /// What was reminded of since the last tracking or break; while tracking,
+    /// the tracked project is the first.
+    pub fn reminded_topics(&self) -> &[Topic] {
         &self.reminded
     }
 
@@ -220,30 +237,30 @@ impl Detector {
         self.segments.drain(..drop);
     }
 
-    /// A reminder was shown for `project`: what led to it is used up.
-    pub fn reminded(&mut self, project: ProjectId) {
-        self.reminded.push(project);
+    /// A reminder was shown for `topic`: what led to it is used up.
+    pub fn reminded(&mut self, topic: impl Into<Topic>) {
+        self.reminded.push(topic.into());
         self.segments.clear();
     }
 
-    /// Whether `project` was reminded of since the last tracking or break.
-    pub fn has_reminded(&self, project: ProjectId) -> bool {
-        self.reminded.contains(&project)
+    /// Whether `topic` was reminded of since the last tracking or break.
+    pub fn has_reminded(&self, topic: Topic) -> bool {
+        self.reminded.contains(&topic)
     }
 
-    /// Whether any project was.
+    /// Whether anything was.
     pub fn has_reminded_any(&self) -> bool {
         !self.reminded.is_empty()
     }
 
-    /// After a reminder, drops everything before the switch to another
-    /// recognized project, so that only time since then counts. `looks` has
-    /// the project each segment looks like on its own.
-    pub fn skip_reminded(&mut self, looks: &[Option<ProjectId>]) {
+    /// After a reminder, drops everything before the switch to something
+    /// else recognized, so that only time since then counts. `looks` has what
+    /// each segment looks like.
+    pub fn skip_reminded(&mut self, looks: &[Option<Topic>]) {
         if !self.has_reminded_any() {
             return;
         }
-        let known = |p: &Option<ProjectId>| p.is_some_and(|p| self.has_reminded(p));
+        let known = |t: &Option<Topic>| t.is_some_and(|t| self.has_reminded(t));
         let after = looks.iter().rposition(known).map_or(0, |i| i + 1);
         let switch = looks[after..].iter().position(Option::is_some);
         let drop = switch.map_or(looks.len(), |i| after + i);
@@ -257,6 +274,50 @@ pub struct Suggestion {
     /// `None` when only the project is recognized.
     pub task: Option<TaskId>,
     pub project: ProjectId,
+}
+
+/// A task's page says which task the work is about: where a later segment
+/// looks like the same project, that task counts there too, a little less.
+pub fn follow_pages(scores: &mut [TargetScores], project_of: impl Fn(TaskId) -> Option<ProjectId>) {
+    let mut last: Option<(Scored, ProjectId)> = None;
+    for s in scores {
+        if let Some(page) = s.page() {
+            let Target::Task(task) = page.target else { continue };
+            let carried = Scored { score: page.score * CARRY_FACTOR, ..page.clone() };
+            last = project_of(task).map(|project| (carried, project));
+        } else if let Some((page, project)) = &last {
+            s.follow_page(page, *project);
+        }
+    }
+}
+
+/// For each segment, the other task of the `tracked` project it is about: the
+/// one whose page is open, or was at most [`CARRY_MS`] ago if the segment looks
+/// like that project. After that, work on the project counts for the tracked
+/// task again, so a glance at another task's page does not.
+pub fn other_tasks(
+    segments: &[Segment],
+    scores: &[TargetScores],
+    (tracked, project): (TaskId, ProjectId),
+    project_of: impl Fn(TaskId) -> Option<ProjectId>,
+) -> Vec<Option<TaskId>> {
+    // The task of the last page, and when the page was left.
+    let mut last: Option<(TaskId, Option<Millis>)> = None;
+    let other = |(segment, scores): (&Segment, &TargetScores)| {
+        if let Some(page) = scores.page() {
+            let task = match page.target {
+                Target::Task(t) if t != tracked && project_of(t) == Some(project) => Some(t),
+                _ => None,
+            };
+            last = task.map(|t| (t, None));
+            return task;
+        }
+        let (task, left) = last.as_mut()?;
+        let left = *left.get_or_insert(segment.start);
+        let recent = segment.start - left < CARRY_MS;
+        (recent && supports(scores, tracked, project)).then_some(*task)
+    };
+    segments.iter().zip(scores).map(other).collect()
 }
 
 /// Combines the scores of each segment (one entry per segment, in order),
@@ -364,6 +425,141 @@ mod tests {
         d.due(at, DELAY).map(|s| s[0].start)
     }
 
+    fn page_of(task: u32) -> TargetScores {
+        let key = ContextKey::task_page("teamwork", "42");
+        let best = Match { key, score: 1.0, pinned: false };
+        let target = Target::Task(TaskId(task));
+        TargetScores::from_scored(vec![Scored { target, score: 1.0, best }])
+    }
+
+    fn learned(project: u32, score: f64) -> TargetScores {
+        let key = ContextKey::new(ContextKind::Workspace, "theme");
+        let best = Match { key, score, pinned: false };
+        let target = Target::Project(ProjectId(project));
+        TargetScores::from_scored(vec![Scored { target, score, best }])
+    }
+
+    #[test]
+    fn a_task_page_names_the_task_for_later_work_on_its_project() {
+        // Task 10 belongs to project 1.
+        let follow = |mut scores: Vec<TargetScores>| {
+            follow_pages(&mut scores, |t| (t == TaskId(10)).then_some(ProjectId(1)));
+            scores.iter().map(|s| s.tasks.get(&TaskId(10)).map(|s| s.score)).collect::<Vec<_>>()
+        };
+        let scores = vec![
+            learned(1, 0.9),
+            page_of(10),
+            learned(1, 0.9),
+            learned(2, 0.9),
+            learned(1, 0.1),
+            TargetScores::default(),
+        ];
+        assert_eq!(follow(scores), [None, Some(1.0), Some(CARRY_FACTOR), None, None, None]);
+        assert_eq!(follow(vec![page_of(11), learned(1, 0.9)]), [None, None]);
+    }
+
+    #[test]
+    fn a_task_page_reminds_after_the_delay_and_only_once() {
+        let page = Context {
+            app: "browser".into(),
+            keys: vec![ContextKey::task_page("teamwork", "42")],
+            ..Context::default()
+        };
+        let mut d = Detector::default();
+        work(&mut d, 0, DELAY - STEP, Seen::Active(&page));
+        assert_eq!(start(&d, DELAY - STEP), None, "not before the delay");
+        // The rest of the time in an app that says nothing.
+        work(&mut d, DELAY, DELAY, Seen::Active(&keyless()));
+        assert_eq!(start(&d, DELAY), Some(0), "from when the page was opened");
+        d.reminded(ProjectId(1));
+        work(&mut d, DELAY + STEP, 3 * DELAY, Seen::Active(&page));
+        let looks = vec![Some(ProjectId(1).into()); d.segments().len()];
+        d.skip_reminded(&looks);
+        assert_eq!(d.wait(3 * DELAY, DELAY), Some(Wait::NoStretch));
+        // The same while the task is tracked.
+        let mut d = Detector::tracking(ProjectId(1));
+        work(&mut d, 0, DELAY, Seen::Active(&page));
+        assert!(supports(&page_of(10), TaskId(10), ProjectId(1)));
+        d.skip_reminded(&vec![Some(ProjectId(1).into()); d.segments().len()]);
+        assert_eq!(d.wait(DELAY, DELAY), Some(Wait::NoStretch));
+    }
+
+    /// While task 10 of project 1 is tracked: what each segment is about, for
+    /// pages of tasks 10 and 11 (project 1) and 20 (project 2), and an editor
+    /// learned for project 1.
+    fn topics(d: &Detector) -> Vec<Option<Topic>> {
+        let scores: Vec<_> = d
+            .segments()
+            .iter()
+            .map(|s| match s.context.keys.first().map(|k| k.value.as_str()) {
+                Some("editor") => learned(1, 0.9),
+                Some(page) => page_of(page.parse().unwrap()),
+                None => TargetScores::default(),
+            })
+            .collect();
+        let project_of = |t: TaskId| Some(ProjectId(t.0 / 10));
+        let tracked = (TaskId(10), ProjectId(1));
+        let others = other_tasks(d.segments(), &scores, tracked, project_of);
+        let topic = |(scores, other): (&TargetScores, Option<TaskId>)| {
+            let page = scores.page().map(|p| p.target);
+            let project = match page {
+                Some(Target::Task(t)) => project_of(t)?,
+                _ if supports(scores, tracked.0, tracked.1) => ProjectId(1),
+                _ => return None,
+            };
+            Some(Topic { project, other_task: other })
+        };
+        scores.iter().zip(others).map(topic).collect()
+    }
+
+    /// As [`watch`], while task 10 is tracked.
+    fn watch_pages(d: &mut Detector, from: Millis, length: Millis, on: &Context) -> Option<Millis> {
+        (from..=from + length).step_by(STEP as usize).find_map(|at| {
+            d.observe(at, 0, Seen::Active(on));
+            d.due(at, DELAY)?;
+            d.skip_reminded(&topics(d));
+            start(d, at)
+        })
+    }
+
+    #[test]
+    fn another_task_of_the_tracked_project_is_due_after_the_delay_and_once() {
+        let mut d = Detector::tracking(ProjectId(1));
+        let (own, other, third) = (ctx("10"), ctx("11"), ctx("12"));
+        assert_eq!(watch_pages(&mut d, 0, HOUR, &own), None, "the tracked task's page");
+        let from = HOUR + STEP;
+        assert_eq!(watch_pages(&mut d, from, DELAY - STEP, &other), None, "not before the delay");
+        assert_eq!(watch_pages(&mut d, from + DELAY, 0, &other), Some(from));
+        d.reminded(Topic { project: ProjectId(1), other_task: Some(TaskId(11)) });
+        let from = from + DELAY + STEP;
+        assert_eq!(watch_pages(&mut d, from, HOUR, &other), None, "only once");
+        let from = from + HOUR + STEP;
+        assert_eq!(watch_pages(&mut d, from, DELAY, &third), Some(from));
+    }
+
+    #[test]
+    fn work_right_after_another_tasks_page_counts_for_it_but_a_glance_does_not() {
+        const LONG: Millis = 5 * MINUTE;
+        let (page, editor) = (ctx("11"), ctx("editor"));
+        let due = |on_page: Millis| {
+            let mut d = Detector::tracking(ProjectId(1));
+            work(&mut d, 0, on_page, Seen::Active(&page));
+            (on_page + STEP..=HOUR).step_by(STEP as usize).find_map(|at| {
+                d.observe(at, 0, Seen::Active(&editor));
+                d.due(at, LONG)?;
+                d.skip_reminded(&topics(&d));
+                d.due(at, LONG).map(|s| s[0].start)
+            })
+        };
+        assert_eq!(due(3 * MINUTE), Some(0), "from when the page was opened");
+        assert_eq!(due(MINUTE), None);
+        // Back on the tracked task's page, the editor is about that one.
+        let mut d = Detector::tracking(ProjectId(1));
+        work(&mut d, 0, MINUTE, Seen::Active(&page));
+        work(&mut d, MINUTE + STEP, 2 * MINUTE, Seen::Active(&ctx("10")));
+        assert_eq!(watch_pages(&mut d, 2 * MINUTE + STEP, HOUR, &editor), None);
+    }
+
     #[test]
     fn wait_says_why_a_stretch_is_not_due() {
         let (mut d, a) = (Detector::default(), ctx("a"));
@@ -383,7 +579,7 @@ mod tests {
         d.observe(DELAY + 2 * STEP, 0, Seen::Active(&a));
         d.reminded(ProjectId(1));
         check(&d, DELAY + 2 * STEP, Some(Wait::NoStretch));
-        assert_eq!(d.reminded_projects(), [ProjectId(1)]);
+        assert_eq!(d.reminded_topics(), [ProjectId(1).into()]);
     }
 
     #[test]
@@ -488,17 +684,17 @@ mod tests {
     }
 
     /// What hosts a and b look like; anything else is unrecognized.
-    fn project(context: &Context) -> Option<ProjectId> {
+    fn topic(context: &Context) -> Option<Topic> {
         match context.keys.first()?.value.as_str() {
-            "a" => Some(ProjectId(1)),
-            "b" => Some(ProjectId(2)),
+            "a" => Some(ProjectId(1).into()),
+            "b" => Some(ProjectId(2).into()),
             _ => None,
         }
     }
 
     /// Where a reminder would start from, not repeating a project.
     fn ready(d: &mut Detector, at: Millis) -> Option<Millis> {
-        let looks: Vec<_> = d.due(at, DELAY)?.iter().map(|s| project(&s.context)).collect();
+        let looks: Vec<_> = d.due(at, DELAY)?.iter().map(|s| topic(&s.context)).collect();
         d.skip_reminded(&looks);
         start(d, at)
     }

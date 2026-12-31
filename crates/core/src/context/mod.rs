@@ -8,6 +8,10 @@
 //! id-like path segments already stripped. Only normalized contexts are ever
 //! stored.
 //!
+//! A task's own web page is the exception to learning: the provider reads the
+//! task from the address ([`crate::Provider::task_id_from_url`]), so it needs
+//! no association and outweighs all of them ([`ContextKind::Task`]).
+//!
 //! * [`assoc`] scores remembered context → project/task associations.
 //! * [`guess`] picks what a context points at, or carries the last project over.
 //! * [`rank`] orders the picker's tasks ("Smart" ordering).
@@ -46,6 +50,10 @@ pub use timeline::{Activity, ActivityState, Consolidator, Interval};
 /// What kind of identifier a [`ContextKey`] holds, from most to least specific.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ContextKind {
+    /// A task's own page at the provider, as `provider:task id`. Says which
+    /// task it is by itself, so nothing is learned about it (except "Not
+    /// this").
+    Task,
     /// `host/first-segment`, or `github.com/owner/repo` on code hosts.
     Path,
     /// `owner/repo` from a code host.
@@ -61,11 +69,19 @@ pub enum ContextKind {
 }
 
 impl ContextKind {
-    pub const ALL: [ContextKind; 6] =
-        [Self::Path, Self::Repository, Self::Workspace, Self::Host, Self::Title, Self::App];
+    pub const ALL: [ContextKind; 7] = [
+        Self::Task,
+        Self::Path,
+        Self::Repository,
+        Self::Workspace,
+        Self::Host,
+        Self::Title,
+        Self::App,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Task => "task",
             Self::Path => "path",
             Self::Repository => "repo",
             Self::Workspace => "workspace",
@@ -82,6 +98,7 @@ impl ContextKind {
     /// Word for the UI ("site", "workspace", …).
     pub fn label(self) -> &'static str {
         match self {
+            Self::Task => "task page",
             Self::Path => "page",
             Self::Repository => "repository",
             Self::Workspace => "workspace",
@@ -103,6 +120,22 @@ pub struct ContextKey {
 impl ContextKey {
     pub fn new(kind: ContextKind, value: impl Into<String>) -> Self {
         Self { kind, value: value.into() }
+    }
+
+    /// The key of a task's own page: the provider's key and its task id.
+    pub fn task_page(provider: &str, task_id: &str) -> Self {
+        Self::new(ContextKind::Task, format!("{provider}:{task_id}"))
+    }
+
+    /// The provider's task id, if this is a task page of `provider`.
+    pub fn task_id(&self, provider: &str) -> Option<&str> {
+        let (key, id) = self.value.split_once(':')?;
+        (self.kind == ContextKind::Task && key == provider).then_some(id)
+    }
+
+    /// Short text for the UI. A task's id would say nothing.
+    pub fn label(&self) -> &str {
+        if self.kind == ContextKind::Task { self.kind.label() } else { &self.value }
     }
 
     /// `kind:value`; the inverse of [`ContextKey::parse`].
@@ -173,6 +206,8 @@ pub struct RawObservation {
     pub window_title: Option<String>,
     /// The active tab's URL, for browsers the provider supports.
     pub url: Option<String>,
+    /// The task whose own page `url` is, as the provider recognized it.
+    pub task: Option<ContextKey>,
     /// The front browser window is private / incognito (where detectable).
     pub private: bool,
     /// A workspace reported directly by an integration (future: editor or

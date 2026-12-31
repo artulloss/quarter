@@ -23,16 +23,20 @@ mod reveal;
 mod review_ai;
 mod review_list;
 mod review_suggestions;
+mod scroll;
 mod settings;
 mod settings_form;
 mod settings_view;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 mod sync;
+mod task_page;
 mod task_view;
 mod text_input;
 mod theme;
+mod time_sync;
 mod update;
+mod whats_new;
 
 use std::sync::Arc;
 
@@ -211,6 +215,22 @@ fn open_startup_windows(cx: &mut App) {
     };
     if onboarding {
         crate::model::model(cx).update(cx, |m, cx| m.open_onboarding(cx));
+    }
+    let scripted = demo::enabled()
+        || ["QUARTER_BENCH_LOG", "QUARTER_AUTOPILOT"].iter().any(|v| std::env::var_os(v).is_some());
+    if !scripted {
+        crate::model::model(cx).update(cx, |m, cx| {
+            let previous = m.store.setting(whats_new::LAST_VERSION).ok().flatten();
+            if !onboarding && whats_new::should_open(previous.as_deref()) {
+                m.open_whats_new(cx);
+            } else if onboarding {
+                // Setup introduces the app to new users; no release window afterward.
+                let _ = m.store.set_setting(whats_new::LAST_VERSION, env!("CARGO_PKG_VERSION"));
+            }
+        });
+    }
+    if std::env::var_os("QUARTER_OPEN_WHATS_NEW").is_some() {
+        crate::model::model(cx).update(cx, |m, cx| m.open_whats_new(cx));
     }
     // Without a menu bar item the picker is the way in, so show it (after
     // setup, if that is open).

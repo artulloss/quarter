@@ -108,7 +108,8 @@
     </div>
     <!-- AV1 where the browser decodes it, else H.264 (codecs from ffprobe).
          Shown instead of the Mac on small screens and where Quarter can't run.
-         page.mjs plays it, unless the visitor prefers reduced motion. -->
+         page.mjs plays it and hides the controls, unless the visitor prefers
+         reduced motion. -->
     <video id="reel" controls muted loop playsinline preload="none" width="2000" height="1520" poster="media/demo.webp"
            aria-label="Recording of Quarter without sound: open the Task Picker, start a timer, then review and submit the day">
       <source src="media/demo.av1.mp4" type='video/mp4; codecs="av01.0.12M.08"'>

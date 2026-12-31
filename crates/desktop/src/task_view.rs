@@ -478,16 +478,18 @@ impl Render for TaskView {
             Comments::Loading => centered("Loading comments…", theme.muted),
             Comments::Failed(e) => centered(&crate::keymap::resolve(e, cx), theme.danger),
             Comments::Loaded(c) if c.is_empty() => centered("No comments yet", theme.faint),
-            Comments::Loaded(c) => div()
-                .id("comments")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .flex()
-                .flex_col()
-                .children(c.iter().map(|c| self.render_comment(c, cx)))
-                .into_any_element(),
+            Comments::Loaded(c) => {
+                let list = div()
+                    .id("comments")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .flex()
+                    .flex_col()
+                    .children(c.iter().map(|c| self.render_comment(c, cx)));
+                crate::scroll::with_bar(list, &self.scroll, window, cx).into_any_element()
+            }
         };
         let focused = self.composer.focus_handle(cx).is_focused(window);
         let (status, status_color) = match (&self.busy, &self.message) {

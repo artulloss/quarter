@@ -178,6 +178,7 @@ impl Store {
     /// Applies feedback for `target` to the associations of each key.
     /// Observations only reinforce existing rows. Choices and rejections
     /// create rows, including feedback on suggestions learned only from time.
+    /// A task's own page needs no learning: only "Not this" is kept for it.
     pub fn context_feedback(
         &mut self,
         provider: &str,
@@ -202,6 +203,9 @@ impl Store {
         let mut changes = Vec::new();
         let tx = self.conn.transaction()?;
         for (key, target) in links {
+            if key.kind == ContextKind::Task && feedback != Feedback::Wrong {
+                continue;
+            }
             let before = read_assoc(&tx, provider, key, *target)?;
             let mut assoc = match &before {
                 Some(assoc) => assoc.clone(),
@@ -479,6 +483,22 @@ impl Store {
         tx.commit()
     }
 
+    /// Deletes activity on `provider`'s task pages, and "Not this" for them:
+    /// its site was excluded, which these identifiers don't name.
+    pub fn forget_task_pages(&mut self, provider: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM context_associations WHERE provider = ?1 AND kind = 'task'",
+            [provider],
+        )?;
+        // Always the first key, being the most specific.
+        tx.execute(
+            "DELETE FROM activity_intervals WHERE keys LIKE 'task:' || ?1 || ':%'",
+            [provider],
+        )?;
+        tx.commit()
+    }
+
     pub fn remove_exclusion(&mut self, kind: ExclusionKind, value: &str) -> Result<bool> {
         Ok(self.conn.execute(
             "DELETE FROM context_exclusions WHERE kind = ?1 AND value = ?2",
@@ -646,7 +666,9 @@ impl Store {
         self.conn.query_row("SELECT COUNT(*) FROM activity_intervals", [], |r| r.get(0))
     }
 
-    /// Live tracked spans, resolving even inactive tasks through the stored catalog.
+    /// Live tracked spans, resolving even inactive tasks through the stored
+    /// catalog. Left out: entries added by hand, and everything that came of a
+    /// time edit of such an entry or of one whose times were set by hand.
     pub fn context_tracked_sessions(
         &self,
         provider: &str,
@@ -654,10 +676,19 @@ impl Store {
     ) -> Result<Vec<(TaskId, ProjectId, Millis, Millis)>> {
         let gone = gone_statuses();
         let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT s.task_id, t.project_id, s.started_at, s.ended_at
+            "WITH RECURSIVE by_hand(edit) AS (
+                 SELECT superseded_by FROM sessions
+                 WHERE superseded_by IS NOT NULL AND (placed OR end_reason = 'manual')
+                 UNION
+                 SELECT s.superseded_by FROM by_hand JOIN sessions s ON s.edit_id = by_hand.edit
+                 WHERE s.superseded_by IS NOT NULL
+             )
+             SELECT s.task_id, t.project_id, s.started_at, s.ended_at
              FROM sessions s JOIN tasks t ON t.id = s.task_id
              WHERE s.provider IN (?1, 'local')
                AND status NOT IN ({gone})
+               AND end_reason != 'manual'
+               AND (s.edit_id IS NULL OR s.edit_id NOT IN (SELECT edit FROM by_hand))
                AND ended_at > ?2",
         ))?;
         stmt.query_map(params![provider, since], |r| {
@@ -671,7 +702,10 @@ impl Store {
     pub fn last_tracked_end(&self, now: Millis) -> Result<Option<Millis>> {
         let gone = gone_statuses();
         let end: Option<Millis> = self.conn.query_row(
-            &format!("SELECT MAX(ended_at) FROM sessions WHERE status NOT IN ({gone})"),
+            &format!(
+                "SELECT MAX(ended_at) FROM sessions
+                 WHERE status NOT IN ({gone}) AND end_reason != 'manual'"
+            ),
             [],
             |r| r.get(0),
         )?;
@@ -680,13 +714,15 @@ impl Store {
 
     // ---- Usage ----------------------------------------------------------------------
 
-    /// Per task of `provider`: last tracked, and sessions since `since`.
+    /// Per task of `provider`: last tracked, and sessions since `since`. Entries
+    /// added by hand were not tracked.
     pub fn task_usage(&self, provider: &str, since: Millis) -> Result<HashMap<TaskId, Usage>> {
         let gone = gone_statuses();
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT task_id, MAX(started_at), SUM(started_at >= ?2) FROM sessions
              WHERE provider IN (?1, 'local')
                AND status NOT IN ({gone})
+               AND end_reason != 'manual'
              GROUP BY task_id",
         ))?;
         let rows = stmt.query_map(params![provider, since], |r| {

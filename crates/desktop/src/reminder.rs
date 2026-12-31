@@ -18,9 +18,10 @@ use futures::StreamExt;
 use gpui::{Context as Cx, Task};
 use quarter_core::context::assoc::TargetScores;
 use quarter_core::context::reminder::{
-    Detector, Seen, Segment, Suggestion, Wait, blend, dominant, suggestion, supports,
+    Detector, Seen, Segment, Suggestion, Topic, Wait, blend, dominant, follow_pages, other_tasks,
+    suggestion, supports,
 };
-use quarter_core::context::{Context, ContextKey, score};
+use quarter_core::context::{Context, ContextKey, Target, score};
 use quarter_core::{ActiveTimer, MINUTE, Millis, ProjectId, TaskId, TimerState, now_ms};
 use quarter_platform::notify::{self, Choice, NotifyEvent, Permission, Reminder};
 
@@ -95,7 +96,7 @@ impl Hold {
             Hold::Unrecognized => "nothing recognized with enough confidence",
             Hold::Tracked => "it looks like what is being tracked",
             Hold::Covered => "it looks like what is tracked or was already reminded of",
-            Hold::AlreadyReminded => "already reminded of this project",
+            Hold::AlreadyReminded => "already reminded of this",
             Hold::JustTracked => "too little time since the last tracked session",
             Hold::PickerOpen => "the picker is open",
             Hold::ProjectGone => "the suggested project is no longer available",
@@ -160,10 +161,19 @@ fn segments_now(
 /// project.
 fn after_tracked<'a>(
     segments: &'a [Segment],
-    looks: &[Option<ProjectId>],
+    looks: &[Option<Topic>],
     tracked: ProjectId,
 ) -> &'a [Segment] {
-    &segments[looks.iter().rposition(|p| *p == Some(tracked)).map_or(0, |i| i + 1)..]
+    &segments[looks.iter().rposition(|t| *t == Some(tracked.into())).map_or(0, |i| i + 1)..]
+}
+
+/// What a suggestion is about, for reminding of it once.
+fn topic(tracked: Option<(TaskId, ProjectId)>, suggestion: Suggestion) -> Topic {
+    let Suggestion { task, project } = suggestion;
+    let other_task = tracked
+        .filter(|(_, tracked)| *tracked == project)
+        .and_then(|(tracked, _)| task.filter(|t| *t != tracked));
+    Topic { project, other_task }
 }
 
 /// A start time in the past.
@@ -190,15 +200,34 @@ struct Pending {
     context: Option<Context>,
     /// Keys of everything seen in the stretch.
     keys: Vec<ContextKey>,
-    /// The association button offers to unpin, not to forget.
-    pinned: bool,
+    link: Link,
 }
 
-/// Opens the picker for a reminder: what is chosen starts from `backdate`.
-pub struct PickerRequest {
-    pub scope: Option<ProjectId>,
-    pub backdate: Backdate,
-    pub picked: PickerContext,
+/// What led to a suggestion, and so what the association button offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Link {
+    Learned,
+    Pinned,
+    /// The task's own page. Nothing was learned that could be forgotten.
+    Page(ContextKey),
+}
+
+impl Link {
+    fn button(&self) -> &'static str {
+        match self {
+            Link::Learned => "Forget This Association",
+            Link::Pinned => "Unpin Association",
+            Link::Page(_) => "Don't Suggest This Task",
+        }
+    }
+}
+
+/// What the picker is opened for, other than to start a task.
+pub enum PickerRequest {
+    /// A reminder: what is chosen starts from `backdate`.
+    Start { scope: Option<ProjectId>, backdate: Backdate, picked: Box<PickerContext> },
+    /// Review Time: the task of an entry added by hand. Starts nothing.
+    Entry,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -206,7 +235,7 @@ enum Action {
     Ignore,
     Start(TaskId),
     Pick(Option<ProjectId>),
-    /// Unpin or forget the association; also once the timer has changed.
+    /// Unpin, forget or block the association; also once the timer has changed.
     DropAssociation,
 }
 
@@ -242,7 +271,7 @@ fn notice(
     task: Option<&str>,
     project: &str,
     client: &str,
-    pinned: bool,
+    link: &Link,
 ) -> Reminder {
     let place =
         if client.is_empty() { project.to_string() } else { format!("{project} ({client})") };
@@ -263,7 +292,7 @@ fn notice(
             "Pick in {}…",
             truncate(project, BUTTON_PROJECT_CHARS).trim_end_matches('…')
         ),
-        association: if pinned { "Unpin Association" } else { "Forget This Association" }.into(),
+        association: link.button().into(),
     }
 }
 
@@ -342,7 +371,7 @@ impl AppModel {
             self.reminder.tracked = tracked;
             self.context.carry.clear();
             self.debug_log(|| match tracked {
-                Some(_) => "timer changed: watching for other projects".into(),
+                Some(_) => "timer changed: watching for other work".into(),
                 None => "timer stopped: watching for untracked work".into(),
             });
             self.reminder.detector =
@@ -351,9 +380,11 @@ impl AppModel {
         }
     }
 
-    /// Stays quiet about `project` as if it had been reminded of.
-    pub(crate) fn reminder_declined(&mut self, project: ProjectId) {
-        self.reminder.detector.reminded(project);
+    /// Stays quiet about `task`, or its project if that is not the tracked
+    /// one, as if it had been reminded of.
+    pub(crate) fn reminder_declined(&mut self, task: TaskId, project: ProjectId) {
+        let topic = topic(self.reminder.tracked, Suggestion { task: Some(task), project });
+        self.reminder.detector.reminded(topic);
     }
 
     pub(crate) fn withdraw_reminder(&mut self) {
@@ -381,10 +412,10 @@ impl AppModel {
         }
         match self.decide(now, delay, cx) {
             Ok((pending, reminder)) => {
-                let project = pending.suggestion.project;
+                let topic = topic(self.reminder.tracked, pending.suggestion);
                 self.set_hold(None);
                 self.present(pending, &reminder);
-                self.reminder.detector.reminded(project);
+                self.reminder.detector.reminded(topic);
             }
             Err(hold) => self.set_hold(Some(hold)),
         }
@@ -429,8 +460,7 @@ impl AppModel {
         }
         if self.reminder.detector.has_reminded_any() {
             let segments = self.reminder.detector.segments();
-            let looks: Vec<_> =
-                segments.iter().map(|s| self.looks_like(&self.scores_for(s, now), now)).collect();
+            let looks = self.looks_like(segments, now);
             self.reminder.detector.skip_reminded(&looks);
         }
         match self.reminder.detector.wait(now, delay) {
@@ -440,8 +470,9 @@ impl AppModel {
         }
         let segments = self.reminder.detector.segments().to_vec();
         let found = self.recognize_stretch(&segments, now);
-        let Some(suggestion) = found.filter(|s| !self.reminder.detector.has_reminded(s.project))
-        else {
+        let reminded =
+            |s: &Suggestion| self.reminder.detector.has_reminded(topic(self.reminder.tracked, *s));
+        let Some(suggestion) = found.filter(|s| !reminded(s)) else {
             self.reminder.detector.trim(delay);
             return Err(found.map_or(Hold::Unrecognized, |_| Hold::AlreadyReminded));
         };
@@ -457,7 +488,8 @@ impl AppModel {
     }
 
     fn recognize_stretch(&self, segments: &[Segment], now: Millis) -> Option<Suggestion> {
-        let scores: Vec<_> = segments.iter().map(|s| self.scores_for(s, now)).collect();
+        let mut scores: Vec<_> = segments.iter().map(|s| self.scores_for(s, now)).collect();
+        follow_pages(&mut scores, |t| self.catalog.task(t).map(|t| t.project_id));
         self.recognize(&blend(segments, &scores), now)
     }
 
@@ -483,7 +515,15 @@ impl AppModel {
             .task
             .filter(|t| !self.catalog.is_project_timer(*t))
             .and_then(|t| self.catalog.task(t));
-        let pinned = self.suggestion_pinned(&keys, suggestion);
+        let page = suggestion.task.and_then(|t| {
+            let is_page = |k: &&ContextKey| self.page_task(k) == Some(t);
+            keys.iter().find(is_page).cloned()
+        });
+        let link = match page {
+            Some(key) => Link::Page(key),
+            None if self.suggestion_pinned(&keys, suggestion) => Link::Pinned,
+            None => Link::Learned,
+        };
         let id = format!("reminder-{now}");
         let Backdate { since, from } = backdate;
         let mut reminder = notice(
@@ -493,14 +533,14 @@ impl AppModel {
             task.map(|t| t.name.as_str()),
             &project.name,
             &project.client,
-            pinned,
+            &link,
         );
         if suggestion.task.is_some() {
             // A local project's own timer has no task name to show.
             reminder.start = Some(start_label(&self.settings.time(since), from.is_some()));
         }
         let context = dominant(segments).cloned();
-        Some((Pending { id, backdate, suggestion, context, keys, pinned }, reminder))
+        Some((Pending { id, backdate, suggestion, context, keys, link }, reminder))
     }
 
     /// Shows the reminder in place of any other notification.
@@ -538,15 +578,14 @@ impl AppModel {
         }
         let mut segments = &all[..];
         if let Some((_, project)) = tracked {
-            let looks: Vec<_> =
-                all.iter().map(|s| self.looks_like(&self.scores_for(s, now), now)).collect();
+            let looks = self.looks_like(&all, now);
             segments = after_tracked(&all, &looks, project);
             if segments.is_empty() {
                 return Err(Hold::Tracked);
             }
         }
         let suggestion = self.recognize_stretch(segments, now).ok_or(Hold::Unrecognized)?;
-        if tracked.is_some_and(|(_, p)| p == suggestion.project) {
+        if tracked.is_some_and(|(_, p)| topic(tracked, suggestion) == p.into()) {
             return Err(Hold::Tracked);
         }
         let backdate = self.backdate_to(segments[0].start, now);
@@ -572,7 +611,7 @@ impl AppModel {
         let id = format!("sample-{now}");
         let since = self.settings.time(now - self.settings.remind_delay(false));
         let (name, project, client) = (Some(task.name.as_str()), &task.project, &task.client);
-        let mut sample = notice(id.clone(), &since, None, name, project, client, false);
+        let mut sample = notice(id.clone(), &since, None, name, project, client, &Link::Learned);
         sample.title = format!("Sample · {}", sample.title);
         self.withdraw_reminder();
         self.withdraw_sample();
@@ -611,13 +650,23 @@ impl AppModel {
         TargetScores::from_scored(score(keys, &assocs, now))
     }
 
-    /// The project a context looks like: the tracked one if it may well be
-    /// that, else the recognized one.
-    fn looks_like(&self, scores: &TargetScores, now: Millis) -> Option<ProjectId> {
-        match self.reminder.tracked {
-            Some((task, project)) if supports(scores, task, project) => Some(project),
-            _ => self.recognize(scores, now).map(|s| s.project),
-        }
+    /// What each segment looks like: another task of the tracked project if its
+    /// page says so, the tracked project if it may well be that, else the
+    /// recognized one.
+    fn looks_like(&self, segments: &[Segment], now: Millis) -> Vec<Option<Topic>> {
+        let scores: Vec<_> = segments.iter().map(|s| self.scores_for(s, now)).collect();
+        let recognized = |s: &TargetScores| self.recognize(s, now).map(|s| s.project.into());
+        let Some((task, project)) = self.reminder.tracked else {
+            return scores.iter().map(recognized).collect();
+        };
+        let project_of = |t| self.catalog.task(t).map(|t| t.project_id);
+        let others = other_tasks(segments, &scores, (task, project), project_of);
+        let look = |(scores, other): (&TargetScores, Option<TaskId>)| match other {
+            Some(_) => Some(Topic { project, other_task: other }),
+            None if supports(scores, task, project) => Some(project.into()),
+            None => recognized(scores),
+        };
+        scores.iter().zip(others).map(look).collect()
     }
 
     /// The task or project the scores point to, if confident.
@@ -652,7 +701,17 @@ impl AppModel {
                 match action {
                     Action::Ignore => {}
                     Action::DropAssociation => {
-                        self.drop_suggestion(&pending.keys, pending.suggestion, pending.pinned, cx);
+                        let Pending { keys, suggestion, link, .. } = pending;
+                        match (link, suggestion.task) {
+                            (Link::Page(key), Some(task)) => {
+                                self.context_not_this(Target::Task(task), &key);
+                                self.end_stretch();
+                                cx.notify();
+                            }
+                            (link, _) => {
+                                self.drop_suggestion(&keys, suggestion, link == Link::Pinned, cx);
+                            }
+                        }
                     }
                     Action::Start(task) => {
                         let picked = PickerContext { context: pending.context, order: None };
@@ -660,7 +719,10 @@ impl AppModel {
                     }
                     Action::Pick(scope) => {
                         let picked = self.picker_context_for(pending.context);
-                        self.open_palette_for(PickerRequest { scope, backdate, picked }, cx);
+                        self.open_palette_for(
+                            PickerRequest::Start { scope, backdate, picked: Box::new(picked) },
+                            cx,
+                        );
                     }
                 }
             }
@@ -719,10 +781,22 @@ mod tests {
     #[test]
     fn remind_now_ignores_work_up_to_the_tracked_project() {
         let s = [segment("a", 0, 5), segment("b", 5, 5), segment("c", 10, 5)];
-        let (t, o) = (Some(PROJECT), Some(ProjectId(8)));
+        let (t, o) = (Some(PROJECT.into()), Some(ProjectId(8).into()));
         assert_eq!(after_tracked(&s, &[o, t, o], PROJECT), &s[2..]);
         assert_eq!(after_tracked(&s, &[o, None, o], PROJECT), &s[..]);
         assert!(after_tracked(&s, &[o, o, t], PROJECT).is_empty());
+    }
+
+    #[test]
+    fn a_task_is_a_topic_of_its_own_only_within_the_tracked_project() {
+        let on = |tracked, task, project| topic(tracked, Suggestion { task, project });
+        let tracked = Some((TASK, PROJECT));
+        let other = Some(TaskId(99));
+        assert_eq!(on(tracked, other, PROJECT), Topic { project: PROJECT, other_task: other });
+        assert_eq!(on(tracked, Some(TASK), PROJECT), PROJECT.into());
+        assert_eq!(on(tracked, None, PROJECT), PROJECT.into());
+        assert_eq!(on(tracked, other, ProjectId(8)), ProjectId(8).into());
+        assert_eq!(on(None, other, PROJECT), PROJECT.into());
     }
 
     fn pending() -> Pending {
@@ -732,7 +806,7 @@ mod tests {
             suggestion: Suggestion { task: Some(TASK), project: PROJECT },
             context: None,
             keys: Vec::new(),
-            pinned: false,
+            link: Link::Learned,
         }
     }
 
@@ -766,7 +840,8 @@ mod tests {
     #[test]
     fn remind_text_to_switch_names_the_running_task() {
         let task = Some("Payment plans");
-        let r = notice("r1".into(), "11:44", Some("Build Website"), task, "EMDR", "", false);
+        let r =
+            notice("r1".into(), "11:44", Some("Build Website"), task, "EMDR", "", &Link::Learned);
         assert_eq!(r.title, "Tracking Build Website · elsewhere since 11:44");
         assert_eq!(r.body, "Looks like \"Payment plans\" · EMDR");
         assert_eq!(r.start.as_deref(), Some("Switch from 11:44"));
@@ -789,7 +864,15 @@ mod tests {
 
     #[test]
     fn remind_text_names_the_task_and_project() {
-        let r = notice("r1".into(), "10:42", None, Some("Design hero"), "Website", "Acme", false);
+        let r = notice(
+            "r1".into(),
+            "10:42",
+            None,
+            Some("Design hero"),
+            "Website",
+            "Acme",
+            &Link::Learned,
+        );
         assert_eq!(r.title, "Not tracking · active since 10:42");
         assert_eq!(r.body, "Looks like \"Design hero\" · Website (Acme)");
         assert_eq!(r.start.as_deref(), Some("Start from 10:42"));
@@ -798,12 +881,27 @@ mod tests {
     }
 
     #[test]
+    fn remind_button_for_a_task_page_does_not_speak_of_associations() {
+        let link = Link::Page(ContextKey::task_page("teamwork", "42"));
+        let r = notice("r1".into(), "10:42", None, Some("Hero"), "Website", "", &link);
+        assert_eq!(r.start.as_deref(), Some("Start from 10:42"));
+        assert_eq!(r.association, "Don't Suggest This Task");
+    }
+
+    #[test]
     fn remind_text_without_a_task_or_client() {
-        let r = notice("r1".into(), "10:42", None, None, "Website", "Acme", false);
+        let r = notice("r1".into(), "10:42", None, None, "Website", "Acme", &Link::Learned);
         assert_eq!(r.body, "Looks like Website (Acme)");
         assert_eq!(r.start, None);
-        let r =
-            notice("r1".into(), "10:42", None, None, "An extraordinarily long project", "", true);
+        let r = notice(
+            "r1".into(),
+            "10:42",
+            None,
+            None,
+            "An extraordinarily long project",
+            "",
+            &Link::Pinned,
+        );
         assert_eq!(r.body, "Looks like An extraordinarily long project");
         assert_eq!(r.project, "Pick in An extraordinarily lo…");
         assert_eq!(r.association, "Unpin Association");

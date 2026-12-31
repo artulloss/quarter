@@ -40,13 +40,13 @@ use quarter_platform::PlatformEvent;
 
 use crate::a11y::Spoken as _;
 use crate::keymap::{self, GLOBAL_DEFAULT, GLOBAL_NAME, GLOBAL_PALETTE, Group, Keymap};
+use crate::kit::Tip;
 use crate::model::{AppModel, SyncState};
 use crate::settings::{AiKind, ProviderKind, Settings};
 use crate::settings_form::{
     Field, SettingsForm, ai_fields, context_choice_fields, other_time_fields, provider_fields,
     rounding_fields,
 };
-use crate::theme::Theme;
 
 actions!(
     settings_view,
@@ -227,27 +227,6 @@ struct ShortcutState {
     key: String,
     default: &'static str,
     overridden: bool,
-}
-
-/// Hover text of the revert button.
-struct Tip {
-    text: SharedString,
-    theme: Theme,
-}
-
-impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_2()
-            .py_1()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(self.theme.border)
-            .bg(self.theme.surface)
-            .text_color(self.theme.text)
-            .text_size(px(12.))
-            .child(self.text.clone())
-    }
 }
 
 pub struct SettingsView {
@@ -1216,7 +1195,9 @@ mod tests {
                 Field::AskDescription,
                 Field::AutoSubmit,
                 Field::WeekStart,
-                Field::Clock
+                Field::Clock,
+                Field::ReviewView,
+                Field::DiffView
             ]
         );
     }
@@ -1245,7 +1226,9 @@ mod tests {
                 Field::Mode,
                 Field::AskDescription,
                 Field::WeekStart,
-                Field::Clock
+                Field::Clock,
+                Field::ReviewView,
+                Field::DiffView
             ]
         );
     }

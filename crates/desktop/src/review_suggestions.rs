@@ -25,11 +25,14 @@ use quarter_core::context::{
     SuggestionKind, Target, TrackedSpan, evidence, reguess, suggest, without_settled,
 };
 use quarter_core::timeedit::{self, NewEntry, Op, Plan, TaskRef};
-use quarter_core::{MergeRule, Millis, ProjectId, RoundingPolicy, TaskId, format, now_ms};
-use quarter_storage::{LinkChange, Store, Undo};
+use quarter_core::{MergeRule, Millis, ProjectId, RoundingPolicy, Span, TaskId, format, now_ms};
+use quarter_storage::{LinkChange, SessionRecord, Store, Undo};
 
 use crate::model::AppModel;
-use crate::review_ai::{Day, day_start, locked};
+use crate::review_ai::{Reviewed, day_start, locked};
+
+/// The project of a task the catalog no longer has.
+const UNKNOWN: ProjectId = ProjectId(u32::MAX);
 
 /// A suggestion as Review Time shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,8 +78,8 @@ struct CacheKey {
 struct SessionKey {
     id: i64,
     task: TaskId,
-    start: Millis,
-    end: Millis,
+    span: Span,
+    moved_from: Option<(Millis, Millis)>,
     gone: bool,
     locked: bool,
 }
@@ -100,6 +103,12 @@ impl Links {
             links.0.entry(a.key.clone()).or_default().push(a);
         }
         links
+    }
+
+    fn add(&mut self, key: &ContextKey, more: Vec<Association>) {
+        if !more.is_empty() {
+            self.0.insert(key.clone(), more);
+        }
     }
 
     fn of(&self, keys: &[ContextKey]) -> Vec<Association> {
@@ -147,6 +156,9 @@ fn record_answer(
     let project = Target::Project(s.project);
     let mut links: Vec<(ContextKey, Target)> = Vec::new();
     let mut add = |key: &ContextKey, target| {
+        if key.kind == ContextKind::Task && target == project {
+            return; // a page is about its task only
+        }
         let link = (key.clone(), target);
         if !links.contains(&link) {
             links.push(link);
@@ -210,12 +222,58 @@ fn reject_summary(project: &str, links: &[LinkChange]) -> String {
     let app = (key.kind == ContextKind::App)
         .then(|| quarter_platform::context::installed_app_name(&key.value))
         .flatten();
-    format!("Won't suggest {project} for {} again", app.as_ref().unwrap_or(&key.value))
+    format!("Won't suggest {project} for {} again", app.as_deref().unwrap_or(key.label()))
+}
+
+/// Where an entry moved by hand was recorded: that time was worked and is
+/// logged, so it is not untracked.
+fn moved_from(s: &SessionRecord) -> Option<(Millis, Millis)> {
+    (s.placed && !s.manual()).then_some((s.started_at, s.ended_at))
+}
+
+/// [`suggest`] against the time the entries count for ([`SessionRecord::span`])
+/// and the `running` timer (task, start, now).
+fn suggest_unlogged(
+    intervals: &[Interval],
+    sessions: &[SessionRecord],
+    running: Option<(TaskId, Millis, Millis)>,
+    project_of: impl Fn(TaskId) -> Option<ProjectId>,
+) -> Vec<ReviewSuggestion> {
+    let span = |task, start, end| TrackedSpan {
+        start,
+        end,
+        task,
+        project: project_of(task).unwrap_or(UNKNOWN),
+    };
+    let live = || sessions.iter().filter(|s| !s.status.gone());
+    let mut tracked: Vec<TrackedSpan> =
+        live().map(|s| span(s.task_id, s.span().start, s.span().end())).collect();
+    tracked.extend(running.map(|(task, start, now)| span(task, start, now)));
+    let mut found = suggest(intervals, &tracked, &project_of, MIN_SUGGESTION);
+    found.retain(|s| s.kind != SuggestionKind::Untracked);
+    tracked.extend(
+        live().filter_map(|s| moved_from(s).map(|(start, end)| span(s.task_id, start, end))),
+    );
+    let untracked = suggest(intervals, &tracked, &project_of, MIN_SUGGESTION);
+    found.extend(untracked.into_iter().filter(|s| s.kind == SuggestionKind::Untracked));
+    found
+}
+
+/// The entry of `task` that `s` calls misfiled.
+fn misfiled_entry<'a>(
+    sessions: &'a [SessionRecord],
+    s: &ReviewSuggestion,
+    task: TaskId,
+) -> Option<&'a SessionRecord> {
+    sessions
+        .iter()
+        .filter(|e| !e.status.gone() && e.task_id == task)
+        .find(|e| e.span().start < s.end && e.span().end() > s.start)
 }
 
 /// Moves the suggested range of the entries tracked on `from` to `to`.
 fn plan_move(
-    day: &Day,
+    day: &Reviewed,
     s: &ReviewSuggestion,
     from: TaskId,
     to: TaskId,
@@ -235,7 +293,9 @@ fn plan_move(
         Op::MoveRange { start: s.start, end: s.end, entries, task: TaskRef::Id(to), note: None };
     let ctx = timeedit::Context {
         entries: &day.entries,
-        day_start: day.start,
+        neighbours: &day.neighbours,
+        day_start: day.scope.start(),
+        days: day.scope.days(),
         running: day.running,
         twelve_hour,
         // A move never merges.
@@ -256,7 +316,7 @@ fn plan_move(
 fn apply_target(
     to: Option<TaskId>,
     s: &ReviewSuggestion,
-    day: Option<&Day>,
+    day: Option<&Reviewed>,
     twelve_hour: bool,
 ) -> Option<TaskId> {
     let to = to?;
@@ -285,8 +345,8 @@ impl AppModel {
                 .map(|s| SessionKey {
                     id: s.id,
                     task: s.task_id,
-                    start: s.started_at,
-                    end: s.ended_at,
+                    span: s.span(),
+                    moved_from: moved_from(s),
                     gone: s.status.gone(),
                     locked: locked(s.status),
                 })
@@ -313,29 +373,20 @@ impl AppModel {
             return Review::default();
         }
         let now = now_ms();
-        let links = Links::new(self.associations().into_iter().map(|r| r.association));
+        let mut links = Links::new(self.associations().into_iter().map(|r| r.association));
+        for key in stored.iter().filter_map(|i| i.context.key(ContextKind::Task)) {
+            let key = std::slice::from_ref(key);
+            let mut assocs = links.of(key);
+            self.add_pages(&mut assocs, key, now);
+            links.add(&key[0], assocs);
+        }
         let project_of = |t| self.catalog.task(t).map(|t| t.project_id);
         let mut intervals =
             reguess(&stored, |k| links.of(k), project_of, self.settings.smart_matching, now);
         intervals.retain(|i| i.end > start);
 
-        const UNKNOWN: ProjectId = ProjectId(u32::MAX);
-        let span = |task, start, end| TrackedSpan {
-            start,
-            end,
-            task,
-            project: project_of(task).unwrap_or(UNKNOWN),
-        };
-        let mut tracked: Vec<TrackedSpan> = self
-            .sessions
-            .iter()
-            .filter(|s| !s.status.gone())
-            .map(|s| span(s.task_id, s.started_at, s.ended_at))
-            .collect();
-        if let Some(active) = self.state().running() {
-            tracked.push(span(active.task_id, active.started_at, now));
-        }
-        let mut found = suggest(&intervals, &tracked, project_of, MIN_SUGGESTION);
+        let running = self.state().running().map(|a| (a.task_id, a.started_at, now));
+        let mut found = suggest_unlogged(&intervals, &self.sessions, running, project_of);
         found.retain(|s| {
             !matches!(s.kind, SuggestionKind::Misclassified { tracked, .. } if tracked == UNKNOWN)
                 && self.catalog.project(s.project).is_some()
@@ -365,13 +416,9 @@ impl AppModel {
     }
 
     /// The day on which the entry that `s` calls misfiled starts.
-    fn misfiled_day(&self, s: &ReviewSuggestion) -> Option<Day> {
+    fn misfiled_day(&self, s: &ReviewSuggestion) -> Option<Reviewed> {
         let SuggestionKind::Misclassified { task, .. } = s.kind else { return None };
-        self.sessions
-            .iter()
-            .filter(|e| !e.status.gone() && e.task_id == task)
-            .find(|e| e.started_at < s.end && e.ended_at > s.start)
-            .map(|e| self.review_day(day_start(e.started_at)))
+        misfiled_entry(&self.sessions, s, task).map(|e| self.review_day(day_start(e.span().start)))
     }
 
     /// The links behind `s`.
@@ -398,6 +445,7 @@ impl AppModel {
                     ended_at: s.end,
                     note: String::new(),
                     billable_ms: None,
+                    placed: false,
                     sources: Vec::new(),
                 };
                 ("Added", Plan { created: vec![entry], ..Plan::default() })
@@ -472,43 +520,48 @@ impl AppModel {
     }
 
     /// ⌘Z in Review Time: takes back the latest answer or time edit. Returns
-    /// a message for the footer.
-    pub fn undo_review(&mut self, cx: &mut Cx<Self>) -> String {
+    /// what happened to the time (`None`: no time edit was touched), and a
+    /// message for the footer.
+    pub fn undo_review(&mut self, cx: &mut Cx<Self>) -> (Option<Undo>, String) {
         let last = self.review.answers.last();
         if undo_next(last, self.last_edit()) == UndoNext::Edit {
-            return self.undo_time_edit(cx).1;
+            return self.undo_time_edit(cx);
         }
+        let mut edit_undone = None;
         if last.is_some_and(|a| a.edit.is_some()) {
             let (undo, message) = self.undo_time_edit(cx);
             if !matches!(undo, Some(Undo::Undone(_))) {
-                return message; // the time stays, and so does what it taught
+                return (undo, message); // the time stays, and so does what it taught
             }
+            edit_undone = undo;
         }
-        let Some(answer) = self.review.answers.pop() else { return "Nothing to undo".into() };
+        let Some(answer) = self.review.answers.pop() else {
+            return (edit_undone, "Nothing to undo".into());
+        };
         let result = take_back(&mut self.store, self.settings.provider.key(), &answer);
         self.review.refresh();
         self.end_stretch();
         cx.notify();
         let message = match result {
             Ok(()) => format!("Undid: {}", answer.summary),
-            Err(e) => return e,
+            Err(e) => return (edit_undone, e),
         };
         if answer.edit.is_some() {
             self.review.undone.push(answer);
         }
-        message
+        (edit_undone, message)
     }
 
     /// ⇧⌘Z in Review Time: applies the latest undone time edit again, with
-    /// the answer that made it. Returns a message for the footer.
-    pub fn redo_review(&mut self, cx: &mut Cx<Self>) -> String {
+    /// the answer that made it. Returns as [`Self::undo_review`].
+    pub fn redo_review(&mut self, cx: &mut Cx<Self>) -> (Option<Undo>, String) {
         let (redo, message) = self.redo_time_edit(cx);
         if !matches!(redo, Some(Undo::Redone(_))) {
-            return message;
+            return (redo, message);
         }
         let edit = self.last_edit();
         let Some(i) = self.review.undone.iter().position(|a| a.edit == edit) else {
-            return message;
+            return (redo, message);
         };
         let mut answer = self.review.undone.remove(i);
         let result = give_again(&mut self.store, self.settings.provider.key(), &mut answer);
@@ -516,7 +569,7 @@ impl AppModel {
         self.review.refresh();
         self.end_stretch();
         cx.notify();
-        result.err().unwrap_or(message)
+        (redo, result.err().unwrap_or(message))
     }
 }
 
@@ -524,9 +577,11 @@ impl AppModel {
 mod tests {
     use quarter_core::context::{ActivityState, Context, GuessSource};
     use quarter_core::timeedit::Entry;
-    use quarter_core::{HOUR, MINUTE};
+    use quarter_core::{HOUR, MINUTE, TimerState, Tracker, TrackerConfig};
+    use quarter_storage::{EntryEdit, NewSessions};
 
     use super::*;
+    use crate::review_ai::Scope;
 
     const P: &str = "mock";
     const NOW: Millis = 24 * HOUR;
@@ -727,10 +782,45 @@ mod tests {
         assert_eq!(text(&[folder, path]), "Won't suggest WSP for wsp.local/admin again");
     }
 
+    /// An entry of task 10 recorded from minute 0 to 30, then moved to 60.
+    fn moved_entry() -> Vec<SessionRecord> {
+        let mut store = Store::open_in_memory().unwrap();
+        let span = Span::new(0, 30 * MINUTE);
+        let mut timer = Tracker::new(TrackerConfig::default(), TimerState::Idle);
+        let new = NewSessions::drafts(P);
+        store.apply(&timer.start(TaskId(10), span.start).unwrap(), |_| None, new).unwrap();
+        let id = store.apply(&timer.stop(span.end()).unwrap(), |_| None, new).unwrap().unwrap();
+        let edit = EntryEdit {
+            id,
+            start: Some(60 * MINUTE),
+            billable_ms: span.ms,
+            note: String::new(),
+            billable: None,
+        };
+        store.edit_entries(&[edit], false).unwrap();
+        store.recent_sessions(9).unwrap()
+    }
+
+    #[test]
+    fn a_moved_entry_covers_both_where_it_is_and_where_it_was() {
+        let sessions = moved_entry();
+        let site = host("wsp.local");
+        let intervals = [active(0, 30, &site), active(60, 90, &site)];
+        assert_eq!(suggest_unlogged(&intervals, &sessions, None, project_of), []);
+    }
+
+    #[test]
+    fn time_is_misfiled_where_the_entry_counts() {
+        let sessions = moved_entry();
+        let at = |from, to| suggestion(from, to, SuggestionKind::Untracked);
+        assert!(misfiled_entry(&sessions, &at(60, 90), TaskId(10)).is_some());
+        assert_eq!(misfiled_entry(&sessions, &at(0, 30), TaskId(10)), None);
+    }
+
     const TRACKED: TaskId = TaskId(20);
 
     /// 12:46–13:36 on EMDR, with the suggestion that 12:58–13:19 was WSP.
-    fn misfiled(locked: bool) -> (Day, ReviewSuggestion) {
+    fn misfiled(locked: bool) -> (Reviewed, ReviewSuggestion) {
         let entry = Entry {
             id: 1,
             task_id: TRACKED,
@@ -738,13 +828,20 @@ mod tests {
             ended_at: (13 * 60 + 36) * MINUTE,
             billable_ms: 0,
             edited: false,
+            placed: false,
             note: String::new(),
+            billable: true,
             locked,
             remote: false,
         };
         let kind = SuggestionKind::Misclassified { tracked: EMDR, task: TRACKED };
         (
-            Day { start: 0, entries: vec![entry], running: None },
+            Reviewed {
+                scope: Scope::Day(0),
+                entries: vec![entry],
+                running: None,
+                neighbours: Vec::new(),
+            },
             suggestion(12 * 60 + 58, 13 * 60 + 19, kind),
         )
     }
@@ -771,10 +868,11 @@ mod tests {
         assert_eq!(apply_target(None, &s, Some(&day), false), None);
         let (locked, _) = misfiled(true);
         assert_eq!(apply_target(to, &s, Some(&locked), false), None);
-        let running = Day {
-            start: 0,
+        let running = Reviewed {
+            scope: Scope::Day(0),
             entries: Vec::new(),
             running: Some((TRACKED, day.entries[0].started_at)),
+            neighbours: Vec::new(),
         };
         assert_eq!(apply_target(to, &s, Some(&running), false), None);
         assert_eq!(apply_target(to, &s, None, false), None);

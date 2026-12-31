@@ -14,6 +14,8 @@
 //! `(provider, remote_id)`. Their row ids are the local [`ProjectId`] /
 //! [`TaskId`] used everywhere else. A task created in the app is inserted with
 //! `remote_id = NULL` (pending) so it can be timed immediately, even offline.
+//! A sync that drops a task or project only hides it, and not while the timer
+//! (running or suspended) is on it.
 //!
 //! Submission outbox (see `docs/decisions.md`): each session has a `status`.
 //!
@@ -36,8 +38,35 @@
 //! `resync` / `delete`. Restoring a deletion, or editing an entry back to what
 //! the provider has, returns it to `sent` (or `edited` if it still differs).
 //!
+//! The provider is also read back (`remote.rs`). What changed there is merged
+//! into the entry, which stays or becomes `sent` once it matches:
+//!
+//! ```text
+//! sent ──deleted there──▶ discarded
+//! edited, resync, update_failed, marked_delete, delete, delete_failed
+//!     ──changed both ways──▶ conflict ──resolved, or no longer one──▶ …
+//! ```
+//!
+//! A `conflict` waits for the user: it is not edited, sent or discarded. An
+//! entry logged at the provider is added as `sent`.
+//!
+//! A deletion that a time edit led to waits for its current results to be
+//! confirmed (`sent`) or deliberately discarded. Old replaced entries do not
+//! hold their replacements. Submitted deletions of current results go first,
+//! so discarding the whole edit can finish without a cycle. The outbox, badge
+//! and Waiting explanation share this rule in `remote.rs`.
+//!
+//! Where an entry may not come to hold that time after all, the deletions of
+//! its chain not gone out are staged again (`marked_delete`): when its change
+//! is taken back ([`Store::revert`], or an edit back to what was sent), a
+//! conflict over its time or deletion is resolved with the provider's version,
+//! or another edit replaces it after an undo.
+//!
 //! A row left in `sending` (crash, timeout, 5xx) is never re-sent blindly: the
 //! submitter first asks the provider whether the entry already exists.
+//! Only the account it was sent to can say so: that is recorded before the
+//! first request ([`Store::set_log_account`]), and from another one the row
+//! waits.
 //! `(provider, remote_id)` is unique. Once a row has a `remote_id` it never
 //! goes back to `queued`: an edit of a sent entry updates the existing remote
 //! entry (`resync`) and a discard deletes it (`delete`). Both are idempotent
@@ -45,15 +74,30 @@
 //! reconciliation. Only a completed deletion clears the remote id; a restored
 //! entry is then a draft again and would be logged as a new entry.
 //!
-//! `sent_ms` / `sent_note` record what the provider has (the values of the
-//! last successful log or update). A sent entry whose local values match them
-//! is `sent`, otherwise `resync`; [`Store::revert`] puts them back.
+//! `sent_ms`, `sent_note` and the other `sent_*` columns record what the
+//! provider has (the values of the last successful log or update, or read back
+//! since). A sent entry whose local values match them
+//! is `sent`, otherwise `resync`; [`Store::revert`] puts them back. While
+//! `sent_unsure` is set (an update may or may not have landed) nothing counts
+//! as matching, and reverting sends the values again. Only a read, an absorb
+//! or a successful request settles it; a rejection does not.
+//!
+//! Reverting is refused where only undoing loses no time (an edit merged in
+//! time that was never sent), and what a revert takes back of an edit is not
+//! redone after that edit is undone.
+//!
+//! Times set by hand change what is submitted (`submit_start` and
+//! `billable_ms`) and set `placed`; `started_at`, `ended_at`, `actual_ms` and
+//! `rounded_ms` stay as recorded. An entry added by hand has no recording:
+//! its end reason is `manual`, and those columns, which may not be empty,
+//! repeat the submitted time ([`SessionRecord::manual`]).
 
 use std::path::Path;
 
+use quarter_core::timesync::Values;
 use quarter_core::{
     ActiveTimer, Catalog, ClosedSession, EndReason, Millis, Project, ProjectId, RemoteProject,
-    RemoteTask, Session, Task, TaskId, TimeEntry, TimerChange, TimerState,
+    RemoteTask, Session, Span, Task, TaskId, TimeEntry, TimerChange, TimerState,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -68,7 +112,19 @@ pub enum LocalItem {
     Task(TaskId),
 }
 
-const SCHEMA_VERSION: i32 = 14;
+const SCHEMA_VERSION: i32 = 15;
+/// v15: reading entries back from the provider. The bump makes older builds
+/// refuse the database: they would read `conflict` as a draft and log the time
+/// again. Its columns are in [`ADDED`].
+const MIGRATE_V15: &str = "
+CREATE TABLE IF NOT EXISTS time_conflicts (
+    session_id INTEGER PRIMARY KEY REFERENCES sessions (id) ON DELETE CASCADE,
+    was        TEXT    NOT NULL,   -- status before
+    fields     TEXT    NOT NULL,   -- 'task time note billable'; '' if one side deleted it
+    gone       INTEGER NOT NULL,   -- deleted at the provider; the rest is then NULL
+    task_id    INTEGER, start INTEGER, ms INTEGER, note TEXT, billable INTEGER
+);
+";
 /// v14: ranges answered in Review Time, per project (deleted along with the
 /// activity they concern).
 const MIGRATE_V14: &str = "
@@ -291,20 +347,83 @@ CREATE TABLE context_exclusions (
 );
 "#;
 
+/// Start and end were set by hand: the submitted time counts wherever times
+/// are compared, and is never rounded, aligned or consolidated again. Added
+/// without a new schema version, because older builds can ignore it: they
+/// submit the same times. Such entries always store `billable_ms`, without
+/// which 0.6.0 would consolidate them.
+const ADD_PLACED: &str = "ALTER TABLE sessions ADD COLUMN placed INTEGER NOT NULL DEFAULT 0;";
+
+/// An update may or may not have reached the provider, so what it has is
+/// unknown until an update succeeds or a read settles it.
+const ADD_SENT_UNSURE: &str =
+    "ALTER TABLE sessions ADD COLUMN sent_unsure INTEGER NOT NULL DEFAULT 0;";
+
+/// `placed` as last sent (NULL = not recorded).
+const ADD_SENT_PLACED: &str = "
+ALTER TABLE sessions ADD COLUMN sent_placed INTEGER;
+UPDATE sessions SET sent_placed = placed WHERE status = 'sent';
+";
+
+/// The provider's task id last sent (NULL = the session's own).
+const ADD_SENT_TASK: &str = "ALTER TABLE sessions ADD COLUMN sent_task TEXT;";
+
+/// The account it was sent to (NULL = not known).
+const ADD_SENT_ACCOUNT: &str = "ALTER TABLE sessions ADD COLUMN sent_account TEXT;";
+
+/// When it last took something from the provider or came into conflict.
+const ADD_PULLED_AT: &str = "ALTER TABLE sessions ADD COLUMN pulled_at INTEGER;";
+
+/// A canceled deletion may already have landed, independently of any update.
+/// Older staged rows used their error as this marker; preserve that on upgrade.
+const ADD_DELETE_UNSURE: &str = "
+ALTER TABLE sessions ADD COLUMN delete_unsure INTEGER NOT NULL DEFAULT 0;
+UPDATE sessions SET delete_unsure = 1
+WHERE status IN ('marked_delete', 'delete', 'deleting', 'delete_failed') AND error IS NOT NULL;
+";
+
+/// Columns added when missing, in order.
+const ADDED: [(&str, &str); 7] = [
+    ("placed", ADD_PLACED),
+    ("sent_unsure", ADD_SENT_UNSURE),
+    ("delete_unsure", ADD_DELETE_UNSURE),
+    ("sent_placed", ADD_SENT_PLACED),
+    ("sent_task", ADD_SENT_TASK),
+    ("sent_account", ADD_SENT_ACCOUNT),
+    ("pulled_at", ADD_PULLED_AT),
+];
+
+/// When a session (the row in scope) is submitted as having started.
+const START: &str = "COALESCE(submit_start, started_at)";
+
+/// When a session (the row in scope) starts wherever entries are listed: see
+/// [`SessionRecord::span`].
+const LISTED_START: &str =
+    "CASE WHEN placed THEN COALESCE(submit_start, started_at) ELSE started_at END";
+
 /// Whether a session (the `sessions` row in scope) is billable: the choice
 /// made in review, else its task's default, else billable.
 const BILLABLE: &str = "COALESCE(sessions.billable,
     (SELECT t.billable FROM tasks t WHERE t.id = sessions.task_id), 1)";
 
-/// A sent session's values match what the provider has. `ms`, `note` and
-/// `billable` are the SQL for the values to compare (current or new).
-fn in_sync(ms: &str, note: &str, billable: &str) -> String {
+/// A sent session's values match what the provider has. `start`, `ms`, `note`
+/// and `billable` are the SQL for the values to compare (current or new). An
+/// unknown `sent_start` is the current one: [`update_entry`] records it before
+/// changing that.
+fn in_sync(start: &str, ms: &str, note: &str, billable: &str) -> String {
+    format!("(NOT sent_unsure AND {})", as_sent(start, ms, note, billable))
+}
+
+/// [`in_sync`] with the values last sent, whether or not they are certain.
+fn as_sent(start: &str, ms: &str, note: &str, billable: &str) -> String {
     format!(
         "(sent_ms IS NOT NULL
           AND (sent_ms + 30000) / 60000 = ({ms} + 30000) / 60000
           AND sent_note = {note}
           AND COALESCE(sent_billable, 1) = {billable}
-          AND (sent_start IS NULL OR sent_start = COALESCE(submit_start, started_at)))"
+          AND (sent_task IS NULL
+               OR sent_task IS (SELECT t.remote_id FROM tasks t WHERE t.id = sessions.task_id))
+          AND COALESCE(sent_start, {START}) = {start})"
     )
 }
 
@@ -363,10 +482,13 @@ pub enum SubmitStatus {
     /// The provider refused the deletion; the remote entry still exists.
     /// Discarding or submitting again retries; restoring keeps it.
     DeleteFailed,
+    /// Changed here and at the provider in ways that can't be combined; waits
+    /// for the user ([`Store::resolve_conflict`]).
+    Conflict,
 }
 
 impl SubmitStatus {
-    pub const ALL: [SubmitStatus; 15] = [
+    pub const ALL: [SubmitStatus; 16] = [
         SubmitStatus::Draft,
         SubmitStatus::Queued,
         SubmitStatus::Sending,
@@ -382,6 +504,7 @@ impl SubmitStatus {
         SubmitStatus::Delete,
         SubmitStatus::Deleting,
         SubmitStatus::DeleteFailed,
+        SubmitStatus::Conflict,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -401,6 +524,7 @@ impl SubmitStatus {
             SubmitStatus::Delete => "delete",
             SubmitStatus::Deleting => "deleting",
             SubmitStatus::DeleteFailed => "delete_failed",
+            SubmitStatus::Conflict => "conflict",
         }
     }
 
@@ -421,6 +545,7 @@ impl SubmitStatus {
             "delete" => SubmitStatus::Delete,
             "deleting" => SubmitStatus::Deleting,
             "delete_failed" => SubmitStatus::DeleteFailed,
+            "conflict" => SubmitStatus::Conflict,
             _ => return None,
         })
     }
@@ -462,6 +587,7 @@ impl SubmitStatus {
                 | SubmitStatus::Delete
                 | SubmitStatus::Deleting
                 | SubmitStatus::DeleteFailed
+                | SubmitStatus::Conflict
         )
     }
 
@@ -518,11 +644,50 @@ pub struct SessionRecord {
     pub error: Option<String>,
     pub remote_id: Option<String>,
     pub end_reason: Option<EndReason>,
+    /// Start and end were set by hand.
+    pub placed: bool,
     /// Created by a time edit (split, merged, moved, …).
     pub from_edit: bool,
     /// What the provider has, for a session that exists there (unknown for
     /// sessions that had a pending change when this was first recorded).
     pub remote_values: Option<RemoteValues>,
+    /// Set for a deletion that is not sent yet: see [`Held`].
+    pub held: Option<Held>,
+}
+
+/// Why [`Store::next_submission`] holds a deletion back: its time edit has an
+/// entry the provider doesn't have yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// One is in conflict.
+    Conflict,
+    /// One has to be submitted or fixed by the user.
+    Stuck,
+    /// They are on their way.
+    Unsent,
+}
+
+impl SessionRecord {
+    /// Added by hand: there is no recording, and `started_at`, `ended_at` and
+    /// `actual_ms` only repeat the submitted time.
+    pub fn manual(&self) -> bool {
+        self.end_reason == Some(EndReason::Manual)
+    }
+
+    /// The submitted time.
+    pub fn submitted(&self) -> Span {
+        Span::new(self.submit_start, self.billable_ms)
+    }
+
+    /// The time that counts next to other entries: the submitted one if it
+    /// was set by hand, else the recorded one.
+    pub fn span(&self) -> Span {
+        if self.placed && self.billable_ms > 0 {
+            self.submitted()
+        } else {
+            Span::new(if self.placed { self.submit_start } else { self.started_at }, self.actual_ms)
+        }
+    }
 }
 
 /// The values a sent session has at the provider.
@@ -532,6 +697,28 @@ pub struct RemoteValues {
     pub note: String,
     /// Submitted start; unknown for entries recorded before schema v9.
     pub started_at: Option<Millis>,
+}
+
+/// New values for an entry; see [`Store::edit_entries`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryEdit {
+    pub id: i64,
+    /// Submitted start. `Some` if the start or the duration was set by hand:
+    /// both are then taken literally from here on.
+    pub start: Option<Millis>,
+    pub billable_ms: Millis,
+    pub note: String,
+    /// `None` keeps following the task's default.
+    pub billable: Option<bool>,
+}
+
+/// An entry the user adds; see [`Store::add_entry`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManualEntry {
+    pub task_id: TaskId,
+    pub span: Span,
+    pub note: String,
+    pub billable: Option<bool>,
 }
 
 /// Outcome of [`Store::undo_last_edit`] and [`Store::redo_last_edit`], with
@@ -544,6 +731,9 @@ pub enum Undo {
     /// A request for one of its entries is in flight, or may have landed;
     /// nothing was changed. Works once the outcome is known.
     Blocked(String),
+    /// Its entries took something from the provider since, or are in conflict:
+    /// that would be overwritten. Nothing was changed.
+    Changed(String),
 }
 
 /// Outcome of [`Store::consolidate`].
@@ -583,7 +773,7 @@ struct EditRow {
     prev_remote: Option<String>,
     sent: SentValues,
     billable_ms: Millis,
-    error: bool,
+    delete_unsure: bool,
 }
 
 impl EditRow {
@@ -595,11 +785,11 @@ impl EditRow {
         )
     }
 
-    /// Its last request is unanswered or, for a deletion, may have landed. (An
-    /// update that may have landed is no problem: it is simply overwritten.)
+    /// Its last request is unanswered or, for a deletion, may have landed, also
+    /// one only staged since. (An update that may have landed doesn't count:
+    /// the check before sending overwrites it or raises a conflict.)
     fn uncertain(&self) -> bool {
-        matches!(self.status.as_str(), "sending" | "updating" | "deleting")
-            || (self.status == "delete" && self.error)
+        matches!(self.status.as_str(), "sending" | "updating" | "deleting") || self.delete_unsure
     }
 }
 
@@ -608,7 +798,7 @@ fn edit_rows(tx: &Transaction<'_>, side: &str, edit: i64) -> Result<Vec<EditRow>
     let mut stmt = tx.prepare(&format!(
         "SELECT id, task_id, provider, status, prev_status, remote_id, prev_remote_id,
                 sent_ms, sent_note, sent_start, sent_billable, sent_at,
-                COALESCE(billable_ms, rounded_ms), error IS NOT NULL
+                COALESCE(billable_ms, rounded_ms), delete_unsure
          FROM sessions WHERE {side} = ?1 ORDER BY started_at, id"
     ))?;
     stmt.query_map([edit], |r| {
@@ -622,10 +812,22 @@ fn edit_rows(tx: &Transaction<'_>, side: &str, edit: i64) -> Result<Vec<EditRow>
             prev_remote: r.get(6)?,
             sent: (r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?),
             billable_ms: r.get(12)?,
-            error: r.get(13)?,
+            delete_unsure: r.get(13)?,
         })
     })?
     .collect()
+}
+
+/// Whether an entry on either side of the edit is in conflict, or took
+/// something from the provider at `since` or later.
+fn changed_there(tx: &Transaction<'_>, edit: i64, since: Millis) -> Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sessions
+                        WHERE (superseded_by = ?1 OR edit_id = ?1)
+                          AND (status = 'conflict' OR pulled_at >= ?2))",
+        params![edit, since],
+        |r| r.get(0),
+    )
 }
 
 /// Statuses of a session that exists at the provider and is kept there.
@@ -710,9 +912,10 @@ fn swap_edit(tx: &Transaction<'_>, from: &[EditRow], to: &[EditRow], release: bo
         if let Some(f) = holder {
             tx.execute(
                 "UPDATE sessions SET (remote_id, sent_at, sent_ms, sent_note, sent_start,
-                                      sent_billable) =
+                                      sent_billable, sent_placed, sent_unsure, sent_task,
+                                      sent_account) =
                      (SELECT prev_remote_id, sent_at, sent_ms, sent_note, sent_start,
-                             sent_billable
+                             sent_billable, sent_placed, sent_unsure, sent_task, sent_account
                       FROM sessions WHERE id = ?2)
                  WHERE id = ?1",
                 params![t.id, f.id],
@@ -748,14 +951,16 @@ fn swap_edit(tx: &Transaction<'_>, from: &[EditRow], to: &[EditRow], release: bo
                      error = CASE WHEN ?4 THEN NULL ELSE error END,
                      next_attempt_at = NULL, prev_status = NULL, prev_remote_id = NULL
                  WHERE id = ?1",
-                in_sync = in_sync("COALESCE(billable_ms, rounded_ms)", "note", BILLABLE)
+                in_sync = in_sync(START, "COALESCE(billable_ms, rounded_ms)", "note", BILLABLE)
             ),
             params![t.id, status, certain, release],
         )?;
         if !linked {
             tx.execute(
                 "UPDATE sessions SET sent_at = NULL, sent_ms = NULL, sent_note = NULL,
-                                     sent_start = NULL, sent_billable = NULL
+                                     sent_start = NULL, sent_billable = NULL,
+                                     sent_placed = NULL, sent_unsure = 0,
+                                     sent_task = NULL, sent_account = NULL
                  WHERE id = ?1",
                 [t.id],
             )?;
@@ -776,7 +981,132 @@ fn join_notes(a: &str, b: &str) -> String {
     }
 }
 
-fn redo_stack(tx: &Transaction<'_>) -> Result<Vec<(i64, bool)>> {
+/// Edits whose entries gave up what they made of them (see [`forget_redo`]):
+/// undone, they can't be redone.
+const REVERTED: &str = "time_edits.reverted";
+
+/// The `sessions` row in scope was not sent since the edit that made it, so
+/// its record of what the provider has is still that of the entry it was
+/// taken from.
+const SENT_AS_ITSELF: &str = "edit_id IS NULL
+    OR (sent_at > (SELECT created_at FROM time_edits WHERE id = sessions.edit_id)
+        AND NOT EXISTS (SELECT 1 FROM sessions o
+                        WHERE o.prev_remote_id = sessions.remote_id
+                          AND o.provider = sessions.provider
+                          AND o.sent_at = sessions.sent_at))";
+
+/// The `sessions` row in scope was made by a time edit and was not sent since:
+/// going back to what the provider has gives up what the edit made of it.
+fn inherited() -> String {
+    format!("edit_id IS NOT NULL AND COALESCE(NOT ({SENT_AS_ITSELF}), 1)")
+}
+
+/// Whether going back to what the provider has for session `id` would drop
+/// time that was never sent: the edit that made it, or one before that,
+/// replaced an entry that only ever was here. Only undoing brings that back.
+fn drops_unsent_time(conn: &Connection, id: i64) -> Result<bool> {
+    let inherited = inherited();
+    let recoverable = conn
+        .prepare(
+            "SELECT 1 FROM sessions s JOIN time_edits e ON e.id = s.superseded_by
+         WHERE s.id = ?1 AND e.undone_at IS NOT NULL
+           AND COALESCE(s.billable_ms, s.rounded_ms) > s.sent_ms",
+        )?
+        .exists([id])?
+        && !redo_stack(conn)?.is_empty();
+    if recoverable {
+        return Ok(true);
+    }
+    conn.query_row(
+        &format!(
+            "WITH RECURSIVE held(edit) AS (
+                 SELECT edit_id FROM sessions WHERE id = ?1 AND {inherited}
+                 UNION
+                 SELECT sessions.edit_id FROM held, sessions
+                 WHERE sessions.superseded_by = held.edit AND {inherited}
+             )
+             SELECT EXISTS (
+                 SELECT 1 FROM held, sessions old
+                 WHERE old.superseded_by = held.edit AND old.status = 'superseded'
+                   AND old.remote_id IS NULL AND (old.prev_remote_id IS NULL
+                       OR NOT EXISTS (SELECT 1 FROM sessions holder WHERE holder.remote_id = old.prev_remote_id))
+                   AND COALESCE(old.billable_ms, old.rounded_ms) >= 30000)"
+        ),
+        [id],
+        |r| r.get(0),
+    )
+}
+
+/// Session `id` has a change the provider doesn't have yet.
+fn pending_change(conn: &Connection, id: i64) -> Result<bool> {
+    conn.prepare_cached(
+        "SELECT 1 FROM sessions
+         WHERE id = ?1 AND status IN ('edited', 'resync', 'update_failed', 'marked_delete', 'delete', 'delete_failed')",
+    )?
+    .exists([id])
+}
+
+/// The pending change of session `id` was dropped: deletions waiting for it
+/// are staged again, and what would now be wrong to redo is not.
+fn change_dropped(tx: &Transaction<'_>, id: i64) -> Result<()> {
+    remote::stage_deletions(tx, id)?;
+    forget_redo(tx, id)
+}
+
+/// [`change_dropped`] if an edit by hand brought session `id` back to what was
+/// sent: that is reverting it. `pending`: [`pending_change`] before the edit.
+fn stage_if_taken_back(tx: &Transaction<'_>, id: i64, pending: bool) -> Result<()> {
+    let back = format!(
+        "SELECT 1 FROM sessions
+         WHERE id = ?1 AND status IN ('sent', 'edited', 'resync') AND {}",
+        as_sent(START, "COALESCE(billable_ms, rounded_ms)", "note", BILLABLE)
+    );
+    if pending && tx.prepare(&back)?.exists([id])? {
+        change_dropped(tx, id)?;
+    }
+    Ok(())
+}
+
+/// Keeps redo from applying an edit with values that were reverted: it would
+/// delete what the entry no longer holds. An undone edit that had replaced
+/// session `id` can't be redone at once; the one that made it, once undone,
+/// can't either. Edits made after one that can't be redone go with it.
+fn forget_redo(tx: &Transaction<'_>, id: i64) -> Result<()> {
+    let inherited = inherited();
+    let (made, replaced, inherited): (Option<i64>, Option<i64>, bool) = tx.query_row(
+        &format!(
+            "SELECT edit_id, superseded_by, COALESCE({inherited}, 0)
+             FROM sessions WHERE id = ?1"
+        ),
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if redo_stack(tx)?.iter().any(|(edit, _)| Some(*edit) == replaced) {
+        forget_undone_edits(tx)?;
+    }
+    if let Some(edit) = made.filter(|_| inherited) {
+        let mut edits = reverted_edits(tx)?;
+        if !edits.contains(&edit) {
+            edits.push(edit);
+            let value: Vec<String> = edits.iter().map(i64::to_string).collect();
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![REVERTED, value.join(" ")],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn reverted_edits(tx: &Transaction<'_>) -> Result<Vec<i64>> {
+    let value: Option<String> = tx
+        .query_row("SELECT value FROM settings WHERE key = ?1", [REVERTED], |r| r.get(0))
+        .optional()?;
+    Ok(value.unwrap_or_default().split_whitespace().filter_map(|id| id.parse().ok()).collect())
+}
+
+fn redo_stack(tx: &Connection) -> Result<Vec<(i64, bool)>> {
     let value: Option<String> = tx
         .query_row("SELECT value FROM settings WHERE key = ?1", [REDO], |r| r.get(0))
         .optional()?;
@@ -808,7 +1138,14 @@ fn forget_undone_edits(tx: &Transaction<'_>) -> Result<()> {
              WHERE edit_id = ?1 AND status = 'superseded' AND remote_id IS NULL",
             [edit],
         )?;
-        tx.execute("UPDATE sessions SET superseded_by = NULL WHERE superseded_by = ?1", [edit])?;
+        // The link stays while something the edit made is left to delete: that
+        // waits for what undoing it sends ([`remote::waits`]).
+        tx.execute(
+            "UPDATE sessions SET superseded_by = NULL
+             WHERE superseded_by = ?1
+               AND NOT EXISTS (SELECT 1 FROM sessions WHERE edit_id = ?1)",
+            [edit],
+        )?;
     }
     set_redo_stack(tx, &[])
 }
@@ -853,6 +1190,14 @@ pub struct Submission {
     pub session_id: i64,
     pub entry: TimeEntry,
     pub action: SubmitAction,
+    /// What was last sent; `None`: not recorded.
+    pub base: Option<Values>,
+    /// `entry`, to compare with that and with what the provider has.
+    pub ours: Values,
+    /// An update may have landed since `base`.
+    pub unsure: bool,
+    /// The account it was sent to; `None`: not recorded.
+    pub account: Option<String>,
 }
 
 impl Submission {
@@ -955,6 +1300,19 @@ impl Store {
         if version < 14 {
             tx.execute_batch(MIGRATE_V14)?;
         }
+        if version < 15 {
+            tx.execute_batch(MIGRATE_V15)?;
+        }
+        for (column, add) in ADDED {
+            let find = "SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?1";
+            if !tx.prepare(find)?.exists([column])? {
+                tx.execute_batch(add)?;
+            }
+        }
+        // Entries whose time was set, found by the day they are on.
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS sessions_placed ON sessions (submit_start) WHERE placed;",
+        )?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS context_privacy_revision (revision INTEGER NOT NULL);
              INSERT INTO context_privacy_revision SELECT 0
@@ -1052,7 +1410,7 @@ impl Store {
                     "DELETE FROM sessions
                      WHERE id = ?1 AND status IN ('draft', 'queued') AND attempts = 0
                        AND remote_id IS NULL AND note = '' AND billable_ms IS NULL
-                       AND billable IS NULL AND edit_id IS NULL",
+                       AND billable IS NULL AND edit_id IS NULL AND NOT placed",
                     [id],
                 )? == 1
             }
@@ -1069,19 +1427,63 @@ impl Store {
     /// shows them dimmed so a discard can be undone).
     pub fn recent_sessions(&self, limit: usize) -> Result<Vec<SessionRecord>> {
         self.query_sessions(
-            "WHERE status != 'superseded' ORDER BY started_at DESC, id DESC LIMIT ?1",
+            &format!("WHERE status != 'superseded' ORDER BY {LISTED_START} DESC, id DESC LIMIT ?1"),
             [limit as i64],
         )
     }
 
-    /// Sessions that started in `[start, end)`, newest first. Discarded
-    /// sessions are included, as in [`Store::recent_sessions`].
+    /// Sessions that started in `[start, end)` ([`SessionRecord::span`]),
+    /// newest first. Discarded sessions are included, as in
+    /// [`Store::recent_sessions`].
     pub fn sessions_between(&self, start: Millis, end: Millis) -> Result<Vec<SessionRecord>> {
+        // Entries stay near their recorded start, unless their time was set
+        // (by hand or at the provider), where the index on that one finds them.
         self.query_sessions(
-            "WHERE status != 'superseded' AND started_at >= ?1 AND started_at < ?2
-             ORDER BY started_at DESC, id DESC",
+            &format!(
+                "WHERE status != 'superseded'
+                   AND (started_at >= ?1 - 172800000 AND started_at < ?2 + 172800000
+                        OR placed AND submit_start >= ?1 AND submit_start < ?2)
+                   AND {LISTED_START} >= ?1 AND {LISTED_START} < ?2
+                 ORDER BY {LISTED_START} DESC, id DESC"
+            ),
             [start, end],
         )
+    }
+
+    /// Live sessions whose time ([`SessionRecord::span`]) overlaps
+    /// `[start, end)`, however long before it they began.
+    pub fn sessions_overlapping(&self, start: Millis, end: Millis) -> Result<Vec<SessionRecord>> {
+        let mut found = self.query_sessions(
+            "WHERE status != 'superseded'
+               AND (started_at < ?2 AND ended_at > ?1 OR placed AND submit_start < ?2)",
+            [start, end],
+        )?;
+        found.retain(|s| {
+            let span = s.span();
+            !s.status.gone() && span.start < end && span.end() > start
+        });
+        Ok(found)
+    }
+
+    /// Sessions whose submitted time falls in `[start, end)`, also partly,
+    /// oldest first: what a day looks like at the provider. Discarded ones
+    /// are included.
+    pub fn sessions_on(&self, start: Millis, end: Millis) -> Result<Vec<SessionRecord>> {
+        self.query_sessions(
+            &format!(
+                "WHERE status != 'superseded'
+                   AND (started_at >= ?1 - 259200000 AND started_at < ?2 + 172800000
+                        OR placed AND submit_start >= ?1 - 259200000 AND submit_start < ?2)
+                   AND {START} < ?2
+                   AND ({START} >= ?1 OR {START} + COALESCE(billable_ms, rounded_ms) > ?1)
+                 ORDER BY {START}, id"
+            ),
+            [start, end],
+        )
+    }
+
+    pub fn session(&self, id: i64) -> Result<Option<SessionRecord>> {
+        Ok(self.query_sessions("WHERE id = ?1 AND status != 'superseded'", [id])?.pop())
     }
 
     fn query_sessions(
@@ -1089,11 +1491,20 @@ impl Store {
         tail: &str,
         params: impl rusqlite::Params,
     ) -> Result<Vec<SessionRecord>> {
+        // As `next_submission` holds them; a claimed one is going out. Only
+        // deletions cost a lookup.
+        let held = format!(
+            "CASE WHEN status != 'delete' THEN 0 WHEN {} THEN 1
+                  WHEN {} THEN 2 WHEN {} THEN 3 ELSE 0 END",
+            remote::waits("sessions", "other.status = 'conflict'"),
+            remote::waits("sessions", remote::STUCK),
+            remote::waits("sessions", remote::UNSETTLED),
+        );
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT id, task_id, provider, task_name, project, client, started_at, ended_at,
                     actual_ms, rounded_ms, billable_ms, note, status, error, remote_id, end_reason,
                     COALESCE(submit_start, started_at), edit_id IS NOT NULL, sent_ms, sent_note,
-                    sent_start, {BILLABLE}
+                    sent_start, {BILLABLE}, placed, {held}
              FROM sessions {tail}"
         ))?;
         let rows = stmt.query_map(params, |r| {
@@ -1120,6 +1531,7 @@ impl Store {
                 error: r.get(13)?,
                 remote_id: r.get(14)?,
                 end_reason: EndReason::parse(&r.get::<_, String>(15)?),
+                placed: r.get(22)?,
                 from_edit: r.get(17)?,
                 remote_values: match (r.get::<_, Option<Millis>>(18)?, r.get(19)?) {
                     (Some(billable_ms), Some(note)) => {
@@ -1127,9 +1539,29 @@ impl Store {
                     }
                     _ => None,
                 },
+                held: match r.get(23)? {
+                    1 => Some(Held::Conflict),
+                    2 => Some(Held::Stuck),
+                    3 => Some(Held::Unsent),
+                    _ => None,
+                },
             })
         })?;
         rows.collect()
+    }
+
+    /// Whether there is such a task, open or not.
+    pub fn task_exists(&self, task: TaskId) -> Result<bool> {
+        task_exists(&self.conn, task)
+    }
+
+    /// Whether time on the task is billable unless said otherwise.
+    pub fn task_billable(&self, task: TaskId) -> Result<bool> {
+        let set: Option<Option<bool>> = self
+            .conn
+            .query_row("SELECT billable FROM tasks WHERE id = ?1", [task.0], |r| r.get(0))
+            .optional()?;
+        Ok(set.flatten().unwrap_or(true))
     }
 
     pub fn session_count(&self) -> Result<i64> {
@@ -1140,7 +1572,9 @@ impl Store {
 
     /// Applies an approved edit in one transaction: supersedes the replaced
     /// sessions and inserts the new ones as drafts, rounded with `rounding`
-    /// and aligned like freshly recorded sessions.
+    /// and aligned like freshly recorded sessions. What comes only from
+    /// entries whose times were set by hand is not: it keeps the times it is
+    /// given, and its recording too if they are the ones it had.
     ///
     /// A replaced session that is already at the provider (sent, edited or
     /// with a rejected update) hands its remote entry to the earliest new
@@ -1153,169 +1587,95 @@ impl Store {
     /// edited — e.g. it was submitted while the edit was being reviewed.
     pub fn apply_edit(&mut self, input: &EditInput<'_>) -> Result<Option<i64>> {
         let tx = self.conn.transaction()?;
-        forget_undone_edits(&tx)?;
-        tx.execute(
-            "INSERT INTO time_edits (created_at, request, summary) VALUES (?1, ?2, ?3)",
-            params![input.now, input.request, input.summary],
+        let edit = apply_edit(&tx, input)?;
+        if edit.is_some() {
+            tx.commit()?;
+        }
+        Ok(edit) // `None`, dropped: rolls back
+    }
+
+    /// Moves an entry to another task and gives it `values`, as one time edit:
+    /// undone and redone like one, and with the same consequences for what is
+    /// at the provider (see [`Store::apply_edit`]). Unlike other time edits it
+    /// keeps the recording and the submitted times, whatever the rounding is
+    /// now; `values` change them as in [`Store::edit_entries`]. Without a
+    /// choice in `values` the new task says whether it is billable.
+    ///
+    /// Returns the id of the entry that takes its place, or `None` (and changes
+    /// nothing) if it can't be edited or the task is gone.
+    pub fn move_entry(
+        &mut self,
+        to: TaskId,
+        values: &EntryEdit,
+        summary: &str,
+        now: Millis,
+        release: bool,
+    ) -> Result<Option<i64>> {
+        let tx = self.conn.transaction()?;
+        let old = values.id;
+        let known = task_exists(&tx, to)?;
+        let times = tx
+            .query_row("SELECT started_at, ended_at FROM sessions WHERE id = ?1", [old], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let (true, Some((started_at, ended_at))) = (known, times) else { return Ok(None) };
+        let created = [quarter_core::timeedit::NewEntry {
+            task_id: to,
+            started_at,
+            ended_at,
+            note: values.note.clone(),
+            billable_ms: Some(values.billable_ms),
+            placed: false,
+            sources: vec![old],
+        }];
+        let edit = apply_edit(
+            &tx,
+            &EditInput {
+                request: "change task",
+                summary,
+                superseded: &[old],
+                created: &created,
+                provider: LOCAL_PROVIDER, // not used: the task says it
+                rounding: quarter_core::RoundingPolicy::default(),
+                align_ms: 0,
+                utc_offset_ms: &|_| 0,
+                now,
+                release,
+                expect_remote: None,
+            },
         )?;
-        let edit = tx.last_insert_rowid();
-        // Replaced sessions at the provider: (id, task, remote id).
-        let mut remote: Vec<(i64, u32, String)> = Vec::new();
-        for id in input.superseded {
-            let row: Option<(String, u32, Option<String>)> = tx
-                .query_row(
-                    "SELECT status, task_id, remote_id FROM sessions WHERE id = ?1",
-                    [id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            match row {
-                Some((st, ..)) if matches!(st.as_str(), "draft" | "queued" | "failed") => {}
-                Some((st, task, Some(rid)))
-                    if matches!(st.as_str(), "sent" | "edited" | "update_failed") =>
-                {
-                    remote.push((*id, task, rid));
-                }
-                _ => return Ok(None), // dropped: rolls back
-            }
-        }
-        if let Some(expected) = input.expect_remote {
-            let mut now: Vec<i64> = remote.iter().map(|(id, ..)| *id).collect();
-            let mut was = expected.to_vec();
-            now.sort_unstable();
-            was.sort_unstable();
-            if now != was {
-                return Ok(None); // submitted (or not) meanwhile: preview is stale
-            }
-        }
-        // Which new piece takes over each remote entry — the same mapping the
-        // preview showed.
-        let keys: Vec<(i64, quarter_core::TaskId)> =
-            remote.iter().map(|(id, task, _)| (*id, quarter_core::TaskId(*task))).collect();
-        let heir = quarter_core::timeedit::heirs(input.created, &keys);
-        let handed: Vec<bool> = (0..remote.len()).map(|r| heir.contains(&Some(r))).collect();
-        for id in input.superseded {
-            let r = remote.iter().position(|(rid, ..)| rid == id);
-            let n = match r {
-                None => tx.execute(
-                    "UPDATE sessions SET prev_status = status, status = 'superseded',
-                                         superseded_by = ?2
-                     WHERE id = ?1",
-                    params![id, edit],
-                )?,
-                // Hands its remote entry over: hidden, id kept for undo.
-                Some(r) if handed[r] => tx.execute(
-                    "UPDATE sessions SET prev_status = status, status = 'superseded',
-                                         superseded_by = ?2, prev_remote_id = remote_id,
-                                         remote_id = NULL
-                     WHERE id = ?1",
-                    params![id, edit],
-                )?,
-                // Nobody takes it: the remote entry has to be deleted.
-                Some(_) => tx.execute(
-                    "UPDATE sessions SET prev_status = status, superseded_by = ?2,
-                                         status = CASE WHEN ?3 THEN 'delete'
-                                                       ELSE 'marked_delete' END,
-                                         error = NULL, next_attempt_at = NULL
-                     WHERE id = ?1",
-                    params![id, edit, input.release],
-                )?,
+        let Some(edit) = edit else { return Ok(None) };
+        let new: i64 =
+            tx.query_row("SELECT id FROM sessions WHERE edit_id = ?1", [edit], |r| r.get(0))?;
+        tx.execute(
+            "UPDATE sessions
+             SET (actual_ms, rounded_ms, billable_ms, submit_start, placed, end_reason) =
+                     (SELECT actual_ms, rounded_ms, billable_ms, submit_start, placed, end_reason
+                      FROM sessions WHERE id = ?2),
+                 -- One that waited to go out still does.
+                 status = CASE WHEN provider != ?3 AND ?4 > 0
+                                    AND (SELECT prev_status FROM sessions WHERE id = ?2) = 'queued'
+                               THEN 'queued' ELSE status END
+             WHERE id = ?1",
+            params![new, old, LOCAL_PROVIDER, values.billable_ms],
+        )?;
+        let ok = update_entry(&tx, new, values.start, values.billable_ms, &values.note, release)?
+            && match values.billable {
+                Some(billable) => update_billable(&tx, new, billable, release)?,
+                None => true,
             };
-            if n != 1 {
-                return Ok(None);
-            }
-        }
-        for (i, e) in input.created.iter().enumerate() {
-            // Labels and provider come from the first source; added time is
-            // labelled from the task row.
-            let source = e.sources.first().copied().unwrap_or(-1);
-            let label: Option<(String, String, String, String)> = tx
-                .query_row(
-                    "SELECT t.name, p.name, p.client, t.provider FROM tasks t
-                     JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
-                    [e.task_id.0],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-            let fallback: Option<(String, String, String, String)> = tx
-                .query_row(
-                    "SELECT task_name, project, client, provider FROM sessions WHERE id = ?1",
-                    [source],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-            let (name, project, client, provider) = label.or(fallback).unwrap_or_else(|| {
-                (
-                    format!("Unknown task {}", e.task_id),
-                    String::new(),
-                    String::new(),
-                    input.provider.into(),
-                )
-            });
-            let actual = e.ended_at - e.started_at;
-            let rounded = input.rounding.apply(actual);
-            let submit_start = (provider != LOCAL_PROVIDER && input.align_ms > 0).then(|| {
-                quarter_core::align_start(
-                    e.started_at,
-                    input.align_ms,
-                    (input.utc_offset_ms)(e.started_at),
-                )
-            });
-            let status = match (heir[i], input.release) {
-                (Some(_), false) => "edited",
-                (Some(_), true) => "resync",
-                (None, true) if provider != LOCAL_PROVIDER && !remote.is_empty() && rounded > 0 => {
-                    "queued"
-                }
-                (None, _) => "draft",
-            };
-            tx.prepare_cached(
-                "INSERT INTO sessions (task_id, task_name, project, client, started_at, ended_at,
-                                       actual_ms, rounded_ms, billable_ms, note, end_reason,
-                                       provider, status, submit_start, edit_id, billable)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'edited', ?11, ?12, ?13, ?14,
-                         -- A piece of the same task keeps the billable choice.
-                         (SELECT billable FROM sessions WHERE id = ?15 AND task_id = ?1))",
-            )?
-            .execute(params![
-                e.task_id.0,
-                name,
-                project,
-                client,
-                e.started_at,
-                e.ended_at,
-                actual,
-                rounded,
-                e.billable_ms.filter(|b| *b != rounded),
-                e.note.trim(),
-                provider,
-                status,
-                submit_start,
-                edit,
-                source,
-            ])?;
-            if let Some(r) = heir[i] {
-                // Take over the remote entry and the record of what it holds.
-                let new_id = tx.last_insert_rowid();
-                tx.execute(
-                    "UPDATE sessions SET (remote_id, sent_at, sent_ms, sent_note, sent_start,
-                                          sent_billable) =
-                         (SELECT prev_remote_id, sent_at, sent_ms, sent_note, sent_start,
-                                 sent_billable
-                          FROM sessions WHERE id = ?2)
-                     WHERE id = ?1",
-                    params![new_id, remote[r].0],
-                )?;
-            }
+        if !ok {
+            return Ok(None); // dropped: rolls back
         }
         tx.commit()?;
-        Ok(Some(edit))
+        Ok(Some(new))
     }
 
     /// Replaces session `id` and the one just before it by one on `id`'s task,
     /// if both are in the same project and `rule` says they are billed as one
-    /// ([`quarter_core::MergeRule::consolidates`]). Entries whose billable
-    /// time was set by hand, or of which only one is billable, stay apart.
+    /// ([`quarter_core::MergeRule::consolidates`]). Entries whose time was
+    /// set by hand, or of which only one is billable, stay apart.
     /// An ordinary time edit: undone and redone like one.
     pub fn consolidate(
         &mut self,
@@ -1342,7 +1702,7 @@ impl Store {
                         "SELECT id, task_id, task_name,
                                 (SELECT project_id FROM tasks WHERE tasks.id = sessions.task_id),
                                 provider, started_at, ended_at, status, note,
-                                billable_ms IS NOT NULL, {BILLABLE}
+                                billable_ms IS NOT NULL OR placed, {BILLABLE}
                          FROM sessions WHERE {tail}"
                     ),
                     params,
@@ -1399,6 +1759,7 @@ impl Store {
             ended_at: next.span.1 - (next.span.0 - prev.span.1),
             note: join_notes(&prev.note, &next.note),
             billable_ms: None,
+            placed: false,
             // Newer first: the result keeps its billable choice.
             sources: vec![next.id, prev.id],
         }];
@@ -1472,6 +1833,11 @@ impl Store {
             return Ok(Undo::Nothing);
         };
         let tx = self.conn.transaction()?;
+        let made: Millis =
+            tx.query_row("SELECT created_at FROM time_edits WHERE id = ?1", [edit], |r| r.get(0))?;
+        if changed_there(&tx, edit, made)? {
+            return Ok(Undo::Changed(summary));
+        }
         let before = edit_rows(&tx, "superseded_by", edit)?;
         let after = edit_rows(&tx, "edit_id", edit)?;
         if before.iter().chain(&after).any(EditRow::uncertain) {
@@ -1483,6 +1849,9 @@ impl Store {
         let mut stack = redo_stack(&tx)?;
         stack.push((edit, submitted));
         set_redo_stack(&tx, &stack)?;
+        if reverted_edits(&tx)?.contains(&edit) {
+            forget_undone_edits(&tx)?;
+        }
         tx.commit()?;
         Ok(Undo::Undone(summary))
     }
@@ -1496,20 +1865,23 @@ impl Store {
         let Some((edit, submitted)) = stack.pop() else {
             return Ok(Undo::Nothing);
         };
-        let summary: Option<String> = tx
+        let found: Option<(String, Millis)> = tx
             .query_row(
-                "SELECT summary FROM time_edits
+                "SELECT summary, undone_at FROM time_edits
                  WHERE id = ?1 AND undone_at IS NOT NULL
                    -- An older version doesn't clear the list when it edits.
                    AND NOT EXISTS (SELECT 1 FROM time_edits
                                    WHERE id > ?1 AND undone_at IS NULL)",
                 [edit],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(summary) = summary else {
+        let Some((summary, undone)) = found else {
             return Ok(Undo::Nothing);
         };
+        if changed_there(&tx, edit, undone)? {
+            return Ok(Undo::Changed(summary));
+        }
         let before = edit_rows(&tx, "superseded_by", edit)?;
         let after = edit_rows(&tx, "edit_id", edit)?;
         if before.iter().chain(&after).any(EditRow::uncertain) {
@@ -1538,28 +1910,65 @@ impl Store {
         note: &str,
         release: bool,
     ) -> Result<bool> {
-        update_time_and_note(&self.conn, id, billable_ms, note, release)
+        let tx = self.conn.transaction()?;
+        let pending = pending_change(&tx, id)?;
+        let ok = update_entry(&tx, id, None, billable_ms, note, release)?;
+        stage_if_taken_back(&tx, id, pending)?;
+        tx.commit()?;
+        Ok(ok)
     }
 
-    /// [`Store::edit_session`] and, with `billable`, [`Store::set_billable`]:
-    /// all of it is saved, or none.
-    pub fn edit_entry(
-        &mut self,
-        id: i64,
-        billable_ms: Millis,
-        note: &str,
-        billable: Option<bool>,
-        release: bool,
-    ) -> Result<bool> {
+    /// Saves changes to any number of entries together: [`Store::edit_session`]
+    /// for each, plus its start and whether it is billable. The recording is
+    /// not touched. If one of them can't be saved nothing is, and its id is
+    /// returned.
+    pub fn edit_entries(&mut self, edits: &[EntryEdit], release: bool) -> Result<Option<i64>> {
         let tx = self.conn.transaction()?;
-        let ok = match billable {
-            Some(billable) => update_billable(&tx, id, billable, release)?,
-            None => true,
-        } && update_time_and_note(&tx, id, billable_ms, note, release)?;
-        if ok {
-            tx.commit()?;
+        for e in edits {
+            let pending = pending_change(&tx, e.id)?;
+            let ok = match e.billable {
+                Some(billable) => update_billable(&tx, e.id, billable, release)?,
+                None => true,
+            } && update_entry(&tx, e.id, e.start, e.billable_ms, &e.note, release)?;
+            if !ok {
+                return Ok(Some(e.id)); // dropped: rolls back
+            }
+            stage_if_taken_back(&tx, e.id, pending)?;
         }
-        Ok(ok)
+        tx.commit()?;
+        Ok(None)
+    }
+
+    /// Adds an entry that was not recorded, filed like a recorded one but with
+    /// exactly the times given. Returns its id.
+    pub fn add_entry(
+        &mut self,
+        entry: &ManualEntry,
+        label: Option<TaskLabel<'_>>,
+        new: NewSessions<'_>,
+    ) -> Result<i64> {
+        let Span { start, ms } = entry.span;
+        let session = Session {
+            task_id: entry.task_id,
+            started_at: start,
+            ended_at: entry.span.end(),
+            actual_ms: ms,
+            rounded_ms: ms,
+            end_reason: EndReason::Manual,
+        };
+        let tx = self.conn.transaction()?;
+        let id = insert_session(&tx, &session, label, NewSessions { align_ms: 0, ..new })?;
+        tx.execute(
+            "UPDATE sessions
+             SET note = ?2, submit_start = started_at, billable_ms = rounded_ms, placed = 1
+             WHERE id = ?1",
+            params![id, entry.note.trim()],
+        )?;
+        if let Some(billable) = entry.billable {
+            update_billable(&tx, id, billable, new.auto_submit)?;
+        }
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Logs the session as billable or not. Same status rules as
@@ -1568,7 +1977,9 @@ impl Store {
     /// remembers the choice for its next entries.
     pub fn set_billable(&mut self, id: i64, billable: bool, release: bool) -> Result<bool> {
         let tx = self.conn.transaction()?;
+        let pending = pending_change(&tx, id)?;
         let ok = update_billable(&tx, id, billable, release)?;
+        stage_if_taken_back(&tx, id, pending)?;
         tx.commit()?;
         Ok(ok)
     }
@@ -1619,7 +2030,9 @@ impl Store {
                                       WHEN 'marked_delete' THEN 'delete'
                                       WHEN 'delete_failed' THEN 'delete'
                                       ELSE 'queued' END,
-                 error = NULL, next_attempt_at = NULL
+                 -- A staged deletion's error says it may have landed.
+                 error = CASE WHEN status = 'marked_delete' THEN error END,
+                 next_attempt_at = NULL
              WHERE id = ?1 AND provider != 'local'
                AND status IN ('draft', 'failed', 'edited', 'update_failed', 'marked_delete',
                               'delete_failed')
@@ -1650,14 +2063,17 @@ impl Store {
             ids,
             release,
             "UPDATE sessions
-             SET status = CASE WHEN status IN ('draft', 'queued', 'failed') THEN 'discarded'
+             SET delete_unsure = 0, sent_unsure = sent_unsure OR status = 'sending',
+                 status = CASE WHEN status IN ('draft', 'queued', 'failed', 'sending') THEN 'discarded'
                                WHEN ?2 THEN 'delete'
                                ELSE 'marked_delete' END,
                  error = CASE WHEN status IN ('draft', 'queued', 'failed') THEN error END,
                  next_attempt_at = NULL
              WHERE id = ?1
                AND status IN ('draft', 'queued', 'failed', 'sent', 'edited', 'resync',
-                              'update_failed', 'delete_failed')",
+                              'update_failed', 'delete_failed')
+                    OR id = ?1 AND status = 'sending' AND error IS NOT NULL
+                       AND next_attempt_at IS NOT NULL",
         )
     }
 
@@ -1672,6 +2088,7 @@ impl Store {
             &format!(
                 "UPDATE sessions
              SET status = CASE
+                     WHEN status = 'discarded' AND sent_unsure AND remote_id IS NULL THEN 'sending'
                      WHEN status = 'discarded' THEN 'draft'
                      WHEN {} THEN 'sent'
                      WHEN ?2 THEN 'resync'
@@ -1680,28 +2097,73 @@ impl Store {
                  next_attempt_at = CASE WHEN status = 'discarded' THEN next_attempt_at END
              WHERE id = ?1
                AND status IN ('discarded', 'marked_delete', 'delete', 'delete_failed')",
-                in_sync("COALESCE(billable_ms, rounded_ms)", "note", BILLABLE)
+                in_sync(START, "COALESCE(billable_ms, rounded_ms)", "note", BILLABLE)
             ),
         )
     }
 
+    /// Whether [`Store::revert`] is refused because it would drop time that
+    /// was never sent. Undoing the edit brings that back.
+    pub fn revert_would_drop_time(&self, id: i64) -> Result<bool> {
+        drops_unsent_time(&self.conn, id)
+    }
+
     /// Drops a pending change to a sent session — an edit, a failed update or
     /// a deletion that has not gone out, staged or submitted — and puts back
-    /// what the provider has. No request is needed. Refused (`false`) while a
-    /// request is in flight, if the provider's values are unknown, or if a
-    /// time edit moved the entry (undo the edit instead).
+    /// what the provider has. No request is needed, unless an update may have
+    /// landed: then the values go out again (`resync`). Refused (`false`)
+    /// while a request is in flight, if the provider's values are unknown, or
+    /// if a time edit moved the entry (undo the edit instead). Dropping a
+    /// change stages the deletions of its edit chain that haven't gone out. An entry moved
+    /// by hand goes back to its submitted time, also one made by a time edit
+    /// if it was sent as itself afterwards.
+    ///
+    /// Also refused if the entry holds time that was never sent, merged in by
+    /// an edit ([`Store::revert_would_drop_time`]). What a revert takes back of
+    /// an edit can't be redone once that edit is undone.
     pub fn revert(&mut self, id: i64) -> Result<bool> {
-        let n = self.conn.execute(
-            "UPDATE sessions
-             SET billable_ms = CASE WHEN sent_ms = rounded_ms THEN NULL ELSE sent_ms END,
+        let start = format!("COALESCE(sent_start, {START})");
+        let placed = "COALESCE(sent_placed, placed)";
+        let tx = self.conn.transaction()?;
+        if drops_unsent_time(&tx, id)? {
+            return Ok(false);
+        }
+        let pending = pending_change(&tx, id)?;
+        let n = tx.execute(
+            &format!(
+                "UPDATE sessions
+             SET {}, placed = {placed},
                  note = sent_note, billable = COALESCE(sent_billable, billable),
-                 status = 'sent', error = NULL, next_attempt_at = NULL
+                 status = CASE WHEN sent_unsure THEN 'resync' ELSE 'sent' END,
+                 error = NULL, next_attempt_at = NULL
              WHERE id = ?1 AND sent_ms IS NOT NULL AND sent_note IS NOT NULL
-               AND (sent_start IS NULL OR sent_start = COALESCE(submit_start, started_at))
+               AND ({start} = {START}
+                    OR ((placed OR pulled_at IS NOT NULL) AND ({SENT_AS_ITSELF})))
                AND status IN ('edited', 'resync', 'update_failed', 'marked_delete', 'delete',
                               'delete_failed')",
+                set_time(&start, "sent_ms", placed)
+            ),
             [id],
         )?;
+        if n == 1 {
+            // Another task only if the provider has another one.
+            tx.execute(
+                "UPDATE sessions SET (task_id, task_name, project, client) =
+                     (SELECT t.id, t.name, p.name, p.client
+                      FROM tasks t JOIN projects p ON p.id = t.project_id
+                      WHERE t.provider = sessions.provider AND t.remote_id = sessions.sent_task)
+                 WHERE id = ?1
+                   AND EXISTS (SELECT 1 FROM tasks t
+                               WHERE t.provider = sessions.provider
+                                 AND t.remote_id = sessions.sent_task AND t.id != sessions.task_id)",
+                [id],
+            )?;
+            // The entry no longer holds what it was to take over.
+            if pending {
+                change_dropped(&tx, id)?;
+            }
+        }
+        tx.commit()?;
         Ok(n == 1)
     }
 
@@ -1734,14 +2196,17 @@ impl Store {
 
     // ---- Submission outbox --------------------------------------------------------
 
-    /// The oldest session due for submission (or an update or deletion) to
-    /// `provider`.
-    /// Skips sessions whose task has not been created remotely yet, and
-    /// backed-off rows.
+    /// The next session due for submission (or an update or deletion) to
+    /// `provider`: one not tried or longest due first, so those that keep
+    /// backing off don't starve the rest; then by age, deletions last.
+    /// Skips deletions that wait for the rest of their edit, sessions whose
+    /// task has not been created remotely yet, and backed-off rows.
     pub fn next_submission(&self, provider: &str, now: Millis) -> Result<Option<Submission>> {
-        self.conn
+        let next = self
+            .conn
             .query_row(
-                "SELECT s.id, t.remote_id, p.remote_id, COALESCE(s.submit_start, s.started_at),
+                &format!(
+                    "SELECT s.id, t.remote_id, p.remote_id, COALESCE(s.submit_start, s.started_at),
                         COALESCE(s.billable_ms, s.rounded_ms), s.note, s.status, s.remote_id,
                         COALESCE(s.billable, t.billable, 1)
                  FROM sessions s
@@ -1751,9 +2216,14 @@ impl Store {
                    AND s.provider = ?1
                    AND t.remote_id IS NOT NULL
                    AND (s.next_attempt_at IS NULL OR s.next_attempt_at <= ?2)
-                 -- Deletions last: if a time edit's changes only partly go
-                 -- out, time is briefly counted twice rather than lost.
-                 ORDER BY s.status IN ('delete', 'deleting'), s.started_at, s.id LIMIT 1",
+                   AND NOT {}
+                 -- Time an edit moved is kept by holding its deletions back
+                 -- (above), not by this order.
+                 ORDER BY COALESCE(s.next_attempt_at, 0), s.status IN ('delete', 'deleting'),
+                          s.started_at, s.id
+                 LIMIT 1",
+                    remote::waits("s", remote::UNSETTLED)
+                ),
                 params![provider, now],
                 |r| {
                     let ms: Millis = r.get(4)?;
@@ -1764,9 +2234,9 @@ impl Store {
                         ("delete" | "deleting", Some(id)) => SubmitAction::Delete(id),
                         (s, _) => SubmitAction::Log { uncertain: s == "sending" },
                     };
-                    Ok(Submission {
-                        session_id: r.get(0)?,
-                        entry: TimeEntry {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        TimeEntry {
                             task_id: r.get(1)?,
                             project_id: r.get(2)?,
                             started_at: r.get(3)?,
@@ -1775,19 +2245,38 @@ impl Store {
                             billable: r.get(8)?,
                         },
                         action,
-                    })
+                    ))
                 },
             )
-            .optional()
+            .optional()?;
+        let Some((session_id, entry, action)) = next else { return Ok(None) };
+        let Some(row) = remote::load_row(&self.conn, "id = ?1", [session_id])? else {
+            return Ok(None);
+        };
+        Ok(Some(Submission {
+            session_id,
+            entry,
+            action,
+            base: row.base(row.status),
+            ours: row.ours,
+            // Still `updating`: claiming it says so too (`mark_sending`).
+            unsure: row.unsure || row.status == SubmitStatus::Updating,
+            account: row.account,
+        }))
     }
 
     /// Sessions queued, waiting for an update or deletion, or in flight for
-    /// `provider` (for the UI badge).
+    /// `provider` (for the UI badge). A deletion waiting for something the user
+    /// has to fix is not counted: nothing is being sent for it.
     pub fn outbox_len(&self, provider: &str) -> Result<i64> {
         self.conn.query_row(
-            "SELECT COUNT(*) FROM sessions
+            &format!(
+                "SELECT COUNT(*) FROM sessions
              WHERE provider = ?1
-               AND status IN ('queued', 'sending', 'resync', 'updating', 'delete', 'deleting')",
+               AND status IN ('queued', 'sending', 'resync', 'updating', 'delete', 'deleting')
+               AND NOT {}",
+                remote::waits("sessions", remote::STUCK)
+            ),
             [provider],
             |r| r.get(0),
         )
@@ -1849,7 +2338,9 @@ impl Store {
              SET status = CASE WHEN status IN ('resync', 'updating') THEN 'updating'
                                WHEN status IN ('delete', 'deleting') THEN 'deleting'
                                ELSE 'sending' END,
-                 attempts = attempts + 1
+                 -- Still `updating`: the last attempt was cut off.
+                 sent_unsure = sent_unsure OR status = 'updating',
+                 attempts = attempts + 1, error = NULL
              WHERE id = ?1
                AND status IN ('queued', 'sending', 'resync', 'updating', 'delete', 'deleting')",
             [id],
@@ -1857,17 +2348,43 @@ impl Store {
         Ok(n == 1)
     }
 
-    pub fn mark_sent(&mut self, id: i64, remote_id: &str, now: Millis) -> Result<()> {
+    /// The account a claimed first log is about to be sent to, so that one
+    /// which may have landed is only retried there.
+    pub fn set_log_account(&mut self, id: i64, account: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET sent_account = ?2 WHERE id = ?1 AND status = 'sending'",
+            params![id, account],
+        )?;
+        Ok(())
+    }
+
+    /// Lets a backed-off session be tried at once.
+    pub fn retry_at_once(&mut self, id: i64) -> Result<()> {
+        self.conn.execute("UPDATE sessions SET next_attempt_at = NULL WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Logged as `remote_id` by `account` ([`quarter_core::Provider::account`]).
+    pub fn mark_sent(
+        &mut self,
+        id: i64,
+        remote_id: &str,
+        account: &str,
+        now: Millis,
+    ) -> Result<()> {
         self.conn.execute(
             &format!(
                 "UPDATE sessions SET status = 'sent', remote_id = ?2, sent_at = ?3, error = NULL,
                                  next_attempt_at = NULL,
                                  sent_ms = COALESCE(billable_ms, rounded_ms), sent_note = note,
                                  sent_start = COALESCE(submit_start, started_at),
-                                 billable = {BILLABLE}, sent_billable = {BILLABLE}
+                                 billable = {BILLABLE}, sent_billable = {BILLABLE},
+                                 sent_placed = placed, sent_unsure = 0, sent_account = ?4,
+                                 sent_task = (SELECT remote_id FROM tasks
+                                              WHERE tasks.id = sessions.task_id)
              WHERE id = ?1 AND status = 'sending'"
             ),
-            params![id, remote_id, now],
+            params![id, remote_id, now, account],
         )?;
         Ok(())
     }
@@ -1880,7 +2397,10 @@ impl Store {
                                  next_attempt_at = NULL,
                                  sent_ms = COALESCE(billable_ms, rounded_ms), sent_note = note,
                                  sent_start = COALESCE(submit_start, started_at),
-                                 billable = {BILLABLE}, sent_billable = {BILLABLE}
+                                 billable = {BILLABLE}, sent_billable = {BILLABLE},
+                                 sent_placed = placed, sent_unsure = 0, delete_unsure = 0,
+                                 sent_task = (SELECT remote_id FROM tasks
+                                              WHERE tasks.id = sessions.task_id)
              WHERE id = ?1 AND status = 'updating'"
             ),
             params![id, now],
@@ -1893,24 +2413,21 @@ impl Store {
     /// edit (or undoing it) replaced is hidden instead: its time is still
     /// there, in what replaced it, and undo or redo brings it back.
     pub fn mark_deleted(&mut self, id: i64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE sessions SET status = CASE WHEN EXISTS (
-                                     SELECT 1 FROM time_edits e
-                                     WHERE (e.id = superseded_by AND e.undone_at IS NULL)
-                                        OR (e.id = edit_id AND e.undone_at IS NOT NULL))
-                                 THEN 'superseded' ELSE 'discarded' END,
-                                 remote_id = NULL, sent_at = NULL,
-                                 sent_ms = NULL, sent_note = NULL, sent_start = NULL,
-                                 sent_billable = NULL,
-                                 error = NULL, next_attempt_at = NULL
-             WHERE id = ?1 AND status = 'deleting'",
-            [id],
-        )?;
-        Ok(())
+        let tx = self.conn.transaction()?;
+        // Also one staged again while its request was out
+        // ([`remote::stage_deletions`]): the entry is gone all the same.
+        let deleting = "SELECT 1 FROM sessions
+                        WHERE id = ?1 AND status IN ('deleting', 'marked_delete')";
+        if tx.prepare(deleting)?.exists([id])? {
+            unlink_deleted(&tx, id)?;
+        }
+        tx.commit()
     }
 
-    /// Definitive rejection: the user has to fix something and re-queue.
-    /// A rejected update or deletion keeps its remote id.
+    /// Definitive rejection, also of a request that was not made: the user
+    /// has to fix something and re-queue. A rejected update or deletion keeps
+    /// its remote id. Whether an earlier update may have landed stays as it
+    /// was: only a read of the entry settles that.
     pub fn mark_failed(&mut self, id: i64, error: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE sessions
@@ -1927,7 +2444,8 @@ impl Store {
     /// Transient failure. If the request may have been applied the row stays
     /// `sending` (so the next attempt reconciles first); otherwise it goes
     /// back to `queued`. An update or deletion goes back to `resync` /
-    /// `delete` either way: sending it again is harmless.
+    /// `delete` either way: sending it again is harmless. An update that may
+    /// have been applied leaves the provider's values unknown.
     pub fn mark_retry(
         &mut self,
         id: i64,
@@ -1941,11 +2459,32 @@ impl Store {
              SET status = CASE status WHEN 'updating' THEN 'resync'
                                       WHEN 'deleting' THEN 'delete'
                                       ELSE ?2 END,
-                 error = ?3, next_attempt_at = ?4
+                 sent_unsure = sent_unsure OR (status = 'updating' AND ?5),
+                 delete_unsure = delete_unsure OR (status = 'deleting' AND ?5),
+                 error = CASE WHEN status = 'deleting' AND NOT ?5 AND NOT delete_unsure THEN NULL ELSE ?3 END, next_attempt_at = ?4
              WHERE id = ?1 AND status IN ('sending', 'updating', 'deleting')",
-            params![id, status, error, retry_at],
+            params![id, status, error, retry_at, maybe_applied],
         )?;
         Ok(())
+    }
+
+    /// Puts deletions claimed by a run that ended before their answer back
+    /// to `delete`, as [`Store::mark_retry`] would: sending one again is
+    /// harmless, and it is then held like any other. The error says it may
+    /// have landed, so undo and redo leave it alone. Only with nothing in
+    /// flight: when the app starts.
+    pub fn requeue_cut_off_deletions(&mut self) -> Result<usize> {
+        self.conn.execute(
+            "UPDATE sessions SET status = 'delete', delete_unsure = 1, error = COALESCE(error, ?1)
+             WHERE status = 'deleting'",
+            ["Quarter quit while deleting this, so it may already be gone"],
+        )
+    }
+
+    /// The task and start of an entry the held deletion `id` waits for: one
+    /// in conflict first, then one the user has to deal with.
+    pub fn held_by(&self, id: i64) -> Result<Option<(String, Millis)>> {
+        self.conn.query_row(&remote::holding(), [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()
     }
 
     // ---- Catalog --------------------------------------------------------------------
@@ -1958,12 +2497,14 @@ impl Store {
         )
     }
 
-    /// Active projects and tasks of `provider`. Tasks come most recently
-    /// tracked first, then assigned-to-me, then by client/project/name.
+    /// Active projects and tasks of `provider`, plus the timer's task and its
+    /// project if a sync dropped them. Tasks come most recently tracked
+    /// first, then assigned-to-me, then by client/project/name.
     pub fn load_catalog(&self, provider: &str) -> Result<Catalog> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, name, client, provider FROM projects
-             WHERE provider = ?1 AND active = 1
+             WHERE provider = ?1 AND (active = 1 OR id IN
+                   (SELECT t.project_id FROM tasks t JOIN active_timer a ON a.task_id = t.id))
              ORDER BY client COLLATE NOCASE, name COLLATE NOCASE",
         )?;
         let mut projects = Vec::new();
@@ -1982,10 +2523,11 @@ impl Store {
                     t.remote_id IS NULL AND t.provider != 'local',
                     t.provider = 'local' AND t.name = ''
              FROM tasks t
-             JOIN projects p ON p.id = t.project_id AND p.active = 1
+             JOIN projects p ON p.id = t.project_id
              LEFT JOIN (SELECT task_id, MAX(started_at) AS last FROM sessions
                         WHERE provider = ?1 GROUP BY task_id) u ON u.task_id = t.id
-             WHERE t.provider = ?1 AND t.active = 1
+             WHERE t.provider = ?1 AND (t.active = 1 AND p.active = 1
+                   OR t.id IN (SELECT task_id FROM active_timer))
              ORDER BY u.last IS NULL, u.last DESC, t.mine DESC,
                       p.client COLLATE NOCASE, p.name COLLATE NOCASE, t.name COLLATE NOCASE",
         )?;
@@ -2096,6 +2638,27 @@ impl Store {
             .query_row("SELECT remote_id FROM tasks WHERE id = ?1", [task.0], |r| r.get(0))
             .optional()
             .map(Option::flatten)
+    }
+
+    /// The task's name and its project's, also if it is hidden.
+    pub fn task_label(&self, task: TaskId) -> Result<Option<(String, String)>> {
+        self.conn
+            .query_row(
+                "SELECT t.name, p.name FROM tasks t JOIN projects p ON p.id = t.project_id
+                 WHERE t.id = ?1",
+                [task.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+    }
+
+    /// The cached task with this provider id, also if it is hidden.
+    pub fn task_by_remote_id(&self, provider: &str, remote_id: &str) -> Result<Option<TaskId>> {
+        self.conn
+            .prepare_cached("SELECT id FROM tasks WHERE provider = ?1 AND remote_id = ?2")?
+            .query_row(params![provider, remote_id], |r| r.get(0))
+            .optional()
+            .map(|id| id.map(TaskId))
     }
 
     /// Adds (or refreshes) a task the provider just created, e.g. from an
@@ -2274,6 +2837,10 @@ impl Store {
                 params![task.0, dup],
             )?;
             tx.execute(
+                "UPDATE time_conflicts SET task_id = ?1 WHERE task_id = ?2",
+                params![task.0, dup],
+            )?;
+            tx.execute(
                 "UPDATE active_timer SET task_id = ?1 WHERE task_id = ?2",
                 params![task.0, dup],
             )?;
@@ -2323,6 +2890,27 @@ impl Store {
     }
 }
 
+/// The entry is gone at the provider: see [`Store::mark_deleted`].
+fn unlink_deleted(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute(
+        // `sent`: its deletion was taken back, though it had landed. It stays
+        // in view rather than going with the edit that replaced it.
+        "UPDATE sessions SET status = CASE WHEN status != 'sent' AND EXISTS (
+                                 SELECT 1 FROM time_edits e
+                                 WHERE (e.id = superseded_by AND e.undone_at IS NULL)
+                                    OR (e.id = edit_id AND e.undone_at IS NOT NULL))
+                             THEN 'superseded' ELSE 'discarded' END,
+                             remote_id = NULL, sent_at = NULL,
+                             sent_ms = NULL, sent_note = NULL, sent_start = NULL,
+                             sent_billable = NULL, sent_placed = NULL, sent_unsure = 0,
+                             sent_task = NULL, sent_account = NULL, delete_unsure = 0,
+                             error = NULL, next_attempt_at = NULL
+         WHERE id = ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
 fn project_row(tx: &Transaction<'_>, provider: &str, remote_id: &str) -> Result<Option<u32>> {
     tx.prepare_cached("SELECT id FROM projects WHERE provider = ?1 AND remote_id = ?2")?
         .query_row(params![provider, remote_id], |r| r.get(0))
@@ -2347,14 +2935,272 @@ fn upsert_tasks(tx: &Transaction<'_>, provider: &str, tasks: &[RemoteTask]) -> R
     Ok(())
 }
 
-/// See [`Store::edit_session`].
-fn update_time_and_note(
+fn task_exists(conn: &Connection, task: TaskId) -> Result<bool> {
+    conn.prepare_cached("SELECT 1 FROM tasks WHERE id = ?1")?.exists([task.0])
+}
+
+/// See [`Store::apply_edit`]. On `None` the transaction must be dropped.
+fn apply_edit(tx: &Transaction<'_>, input: &EditInput<'_>) -> Result<Option<i64>> {
+    forget_undone_edits(tx)?;
+    tx.execute(
+        "INSERT INTO time_edits (created_at, request, summary) VALUES (?1, ?2, ?3)",
+        params![input.now, input.request, input.summary],
+    )?;
+    let edit = tx.last_insert_rowid();
+    // Replaced sessions at the provider: (id, task, remote id).
+    let mut remote: Vec<(i64, u32, String)> = Vec::new();
+    for id in input.superseded {
+        let row: Option<(String, u32, Option<String>)> = tx
+            .query_row(
+                "SELECT status, task_id, remote_id FROM sessions WHERE id = ?1 AND NOT delete_unsure",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            Some((st, ..)) if matches!(st.as_str(), "draft" | "queued" | "failed") => {}
+            Some((st, task, Some(rid)))
+                if matches!(st.as_str(), "sent" | "edited" | "update_failed") =>
+            {
+                remote.push((*id, task, rid));
+            }
+            _ => return Ok(None), // dropped: rolls back
+        }
+    }
+    if let Some(expected) = input.expect_remote {
+        let mut now: Vec<i64> = remote.iter().map(|(id, ..)| *id).collect();
+        let mut was = expected.to_vec();
+        now.sort_unstable();
+        was.sort_unstable();
+        if now != was {
+            return Ok(None); // submitted (or not) meanwhile: preview is stale
+        }
+    }
+    // Which new piece takes over each remote entry — the same mapping the
+    // preview showed.
+    let keys: Vec<(i64, quarter_core::TaskId)> =
+        remote.iter().map(|(id, task, _)| (*id, quarter_core::TaskId(*task))).collect();
+    let heir = quarter_core::timeedit::heirs(input.created, &keys);
+    let handed: Vec<bool> = (0..remote.len()).map(|r| heir.contains(&Some(r))).collect();
+    for id in input.superseded {
+        // Replaced once more, it loses its link to the edit that last
+        // replaced it: deletions that one left can no longer wait for it.
+        let linked = "SELECT 1 FROM sessions WHERE id = ?1 AND superseded_by IS NOT NULL";
+        if tx.prepare(linked)?.exists([id])? {
+            remote::stage_deletions(tx, *id)?;
+        }
+        let r = remote.iter().position(|(rid, ..)| rid == id);
+        let n = match r {
+            None => tx.execute(
+                "UPDATE sessions SET prev_status = status, status = 'superseded',
+                                     superseded_by = ?2
+                 WHERE id = ?1",
+                params![id, edit],
+            )?,
+            // Hands its remote entry over: hidden, id kept for undo.
+            Some(r) if handed[r] => tx.execute(
+                "UPDATE sessions SET prev_status = status, status = 'superseded',
+                                     superseded_by = ?2, prev_remote_id = remote_id,
+                                     remote_id = NULL
+                 WHERE id = ?1",
+                params![id, edit],
+            )?,
+            // Nobody takes it: the remote entry has to be deleted.
+            Some(_) => tx.execute(
+                "UPDATE sessions SET prev_status = status, superseded_by = ?2,
+                                     status = CASE WHEN ?3 THEN 'delete'
+                                                   ELSE 'marked_delete' END,
+                                     error = NULL, next_attempt_at = NULL
+                 WHERE id = ?1",
+                params![id, edit, input.release],
+            )?,
+        };
+        if n != 1 {
+            return Ok(None);
+        }
+    }
+    for (i, e) in input.created.iter().enumerate() {
+        // Labels and provider come from the first source; added time is
+        // labelled from the task row.
+        let source = e.sources.first().copied().unwrap_or(-1);
+        let label: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT t.name, p.name, p.client, t.provider FROM tasks t
+                 JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
+                [e.task_id.0],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let fallback: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT task_name, project, client, provider FROM sessions WHERE id = ?1",
+                [source],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let (name, project, client, provider) = label.or(fallback).unwrap_or_else(|| {
+            (
+                format!("Unknown task {}", e.task_id),
+                String::new(),
+                String::new(),
+                input.provider.into(),
+            )
+        });
+        let sources = e
+            .sources
+            .iter()
+            .map(|id| source_times(tx, *id))
+            .collect::<Result<Vec<SourceTimes>>>()?;
+        let placed = e.placed;
+        let manual = placed && !sources.is_empty() && sources.iter().all(|s| s.manual);
+        // The recording of an entry set by hand stays with what comes of
+        // it, unless it was split: two copies would count it twice.
+        let kept = match (&e.sources[..], &sources[..]) {
+            ([id], [s])
+                if placed
+                    && s.placed
+                    && !s.manual
+                    && input.created.iter().filter(|c| c.sources.contains(id)).count() == 1 =>
+            {
+                Some(*s)
+            }
+            _ => None,
+        };
+        let length = e.billable_ms.unwrap_or(e.ended_at - e.started_at);
+        let (started_at, ended_at, actual, rounded) = match kept {
+            Some(s) => (s.started_at, s.ended_at, s.actual_ms, s.rounded_ms),
+            None => {
+                // A manual entry repeats the submitted time, as there is
+                // no recording.
+                let end = if manual && length > 0 { e.started_at + length } else { e.ended_at };
+                let actual = end - e.started_at;
+                let rounded = if manual { actual } else { input.rounding.apply(actual) };
+                (e.started_at, end, actual, rounded)
+            }
+        };
+        let billable_ms =
+            if placed { Some(length) } else { e.billable_ms.filter(|b| *b != rounded) };
+        let submit_start = if placed {
+            Some(e.started_at)
+        } else {
+            (provider != LOCAL_PROVIDER && input.align_ms > 0).then(|| {
+                quarter_core::align_start(
+                    e.started_at,
+                    input.align_ms,
+                    (input.utc_offset_ms)(e.started_at),
+                )
+            })
+        };
+        let status = match (heir[i], input.release) {
+            (Some(_), false) => "edited",
+            (Some(_), true) => "resync",
+            (None, true)
+                if provider != LOCAL_PROVIDER
+                    && !remote.is_empty()
+                    && billable_ms.unwrap_or(rounded) > 0 =>
+            {
+                "queued"
+            }
+            (None, _) => "draft",
+        };
+        tx.prepare_cached(
+            "INSERT INTO sessions (task_id, task_name, project, client, started_at, ended_at,
+                                   actual_ms, rounded_ms, billable_ms, note, end_reason,
+                                   provider, status, submit_start, edit_id, billable, placed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?16, ?11, ?12, ?13, ?14,
+                     -- A piece of the same task keeps the billable choice.
+                     (SELECT billable FROM sessions WHERE id = ?15 AND task_id = ?1), ?17)",
+        )?
+        .execute(params![
+            e.task_id.0,
+            name,
+            project,
+            client,
+            started_at,
+            ended_at,
+            actual,
+            rounded,
+            billable_ms,
+            e.note.trim(),
+            provider,
+            status,
+            submit_start,
+            edit,
+            source,
+            if manual { EndReason::Manual.as_str() } else { "edited" },
+            placed,
+        ])?;
+        if let Some(r) = heir[i] {
+            // Take over the remote entry and the record of what it holds.
+            let new_id = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE sessions SET (remote_id, sent_at, sent_ms, sent_note, sent_start,
+                                      sent_billable, sent_placed, sent_unsure, sent_task,
+                                      sent_account) =
+                     (SELECT prev_remote_id, sent_at, sent_ms, sent_note, sent_start,
+                             sent_billable, sent_placed, sent_unsure, sent_task, sent_account
+                      FROM sessions WHERE id = ?2)
+                 WHERE id = ?1",
+                params![new_id, remote[r].0],
+            )?;
+        }
+    }
+    Ok(Some(edit))
+}
+
+/// What an edit needs to know about the times of an entry it replaces.
+#[derive(Clone, Copy)]
+struct SourceTimes {
+    placed: bool,
+    manual: bool,
+    started_at: Millis,
+    ended_at: Millis,
+    actual_ms: Millis,
+    rounded_ms: Millis,
+}
+
+fn source_times(tx: &Transaction<'_>, id: i64) -> Result<SourceTimes> {
+    tx.prepare_cached(
+        "SELECT placed, end_reason = 'manual', started_at, ended_at, actual_ms, rounded_ms
+         FROM sessions WHERE id = ?1",
+    )?
+    .query_row([id], |r| {
+        Ok(SourceTimes {
+            placed: r.get(0)?,
+            manual: r.get(1)?,
+            started_at: r.get(2)?,
+            ended_at: r.get(3)?,
+            actual_ms: r.get(4)?,
+            rounded_ms: r.get(5)?,
+        })
+    })
+}
+
+/// SQL that sets a session's submitted time to `start` and `ms`. One added by
+/// hand has no recording to keep, so there the recorded columns follow.
+/// `placed` is the SQL for whether the times are set by hand afterwards.
+fn set_time(start: &str, ms: &str, placed: &str) -> String {
+    let manual = "end_reason = 'manual'";
+    format!(
+        "submit_start = CASE WHEN {start} = {START} THEN submit_start ELSE {start} END,
+         billable_ms = CASE WHEN {manual} OR {placed} OR {ms} != rounded_ms THEN {ms} END,
+         rounded_ms = CASE WHEN {manual} THEN {ms} ELSE rounded_ms END,
+         actual_ms = CASE WHEN {manual} THEN {ms} ELSE actual_ms END,
+         started_at = CASE WHEN {manual} THEN {start} ELSE started_at END,
+         ended_at = CASE WHEN {manual} THEN {start} + {ms} ELSE ended_at END"
+    )
+}
+
+/// See [`Store::edit_session`] and [`Store::edit_entries`].
+fn update_entry(
     conn: &Connection,
     id: i64,
+    start: Option<Millis>,
     billable_ms: Millis,
     note: &str,
     release: bool,
 ) -> Result<bool> {
+    let new_start = format!("COALESCE(?5, {START})");
     let n = conn.execute(
         &format!(
             "UPDATE sessions
@@ -2367,20 +3213,27 @@ fn update_time_and_note(
                    OR (sent_ms IS NULL AND status = 'sent'
                        AND (COALESCE(billable_ms, rounded_ms) + 30000) / 60000
                                = (?2 + 30000) / 60000
+                       AND {START} = {new_start}
                        AND note = ?3) THEN 'sent'
                  WHEN status = 'resync' OR ?4 THEN 'resync'
                  ELSE 'edited' END,
              next_attempt_at = CASE WHEN status IN ('sent', 'edited', 'resync', 'update_failed')
                                     THEN NULL ELSE next_attempt_at END,
-             billable_ms = CASE WHEN ?2 = rounded_ms THEN NULL ELSE ?2 END,
+             {},
+             -- Before the start can differ from it.
+             sent_start = CASE WHEN remote_id IS NOT NULL THEN COALESCE(sent_start, {START}) END,
+             placed = placed OR ?5 IS NOT NULL,
              note = ?3,
              error = NULL
          WHERE id = ?1
+           -- Without a recording there is nothing left of an empty entry.
+           AND (end_reason != 'manual' OR ?2 >= 60000)
            AND (status IN ('draft', 'queued', 'failed')
                 OR (status IN ('sent', 'edited', 'resync', 'update_failed') AND ?2 >= 30000))",
-            in_sync("?2", "?3", BILLABLE)
+            in_sync(&new_start, "?2", "?3", BILLABLE),
+            set_time(&new_start, "?2", "(placed OR ?5 IS NOT NULL)")
         ),
-        params![id, billable_ms.max(0), note.trim(), release],
+        params![id, billable_ms.max(0), note.trim(), release, start],
     )?;
     Ok(n == 1)
 }
@@ -2404,7 +3257,7 @@ fn update_billable(conn: &Connection, id: i64, billable: bool, release: bool) ->
          WHERE id = ?1
            AND status IN ('draft', 'queued', 'failed', 'sent', 'edited', 'resync',
                           'update_failed')",
-            in_sync("COALESCE(billable_ms, rounded_ms)", "note", "?2")
+            in_sync(START, "COALESCE(billable_ms, rounded_ms)", "note", "?2")
         ),
         params![id, billable, release],
     )?;
@@ -2443,20 +3296,25 @@ fn insert_session(
     label: Option<TaskLabel<'_>>,
     new: NewSessions<'_>,
 ) -> Result<i64> {
-    let local: Option<(String, String)> = tx
+    // Hidden tasks count: a sync may have dropped the one being timed.
+    let row: Option<(String, String, String, bool)> = tx
         .query_row(
-            "SELECT t.name, p.name FROM tasks t JOIN projects p ON p.id = t.project_id
-         WHERE t.id = ?1 AND t.provider = ?2",
+            "SELECT t.name, p.name, p.client, t.provider = ?2
+             FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
             params![s.task_id.0, LOCAL_PROVIDER],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
     let fallback = format!("Unknown task {}", s.task_id);
-    let (label, provider) = match &local {
-        Some((name, project)) => (TaskLabel { name, project, client: "" }, LOCAL_PROVIDER),
-        None => {
-            (label.unwrap_or(TaskLabel { name: &fallback, project: "", client: "" }), new.provider)
+    let (label, provider) = match (&row, label) {
+        (Some((name, project, _, true)), _) => {
+            (TaskLabel { name, project, client: "" }, LOCAL_PROVIDER)
         }
+        (_, Some(label)) => (label, new.provider),
+        (Some((name, project, client, _)), None) => {
+            (TaskLabel { name, project, client }, new.provider)
+        }
+        (None, None) => (TaskLabel { name: &fallback, project: "", client: "" }, new.provider),
     };
     // Zero billable time is never auto-submitted: it would be rejected, and it
     // usually means the user wants to look at it.
@@ -2508,7 +3366,13 @@ fn write_state(tx: &Transaction<'_>, state: &TimerState) -> Result<()> {
 }
 
 mod context;
+mod remote;
 pub use context::{AssociationRow, ExclusionKind, LinkChange};
+pub use remote::{
+    Conflict, ConflictKind, Keep, LinkedTime, Pulled, RemoteRead, SendCheck, Version,
+};
 
+#[cfg(test)]
+mod remote_tests;
 #[cfg(test)]
 mod tests;

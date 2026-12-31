@@ -8,7 +8,10 @@
 
 use std::borrow::Cow;
 
-use gpui::{App, AssetSource, Hsla, KeyBinding, NoAction, SharedString, WindowAppearance, px};
+use gpui::{
+    App, AssetSource, Context, Hsla, KeyBinding, NoAction, SharedString, Window, WindowAppearance,
+    div, prelude::*, px,
+};
 use gpui_kit::base::actions::{Cancel, Confirm, SelectDown, SelectUp};
 use gpui_kit::component::{Theme as KitTheme, ThemeMode};
 
@@ -38,12 +41,40 @@ impl AssetSource for Icons {
             "icons/chevron-right.svg" => {
                 Some(include_bytes!("../../../assets/icons/chevron-right.svg").as_slice().into())
             }
+            "icons/download.svg" => {
+                Some(include_bytes!("../../../assets/icons/download.svg").as_slice().into())
+            }
+            "icons/plus.svg" => {
+                Some(include_bytes!("../../../assets/icons/plus.svg").as_slice().into())
+            }
             _ => None,
         })
     }
 
     fn list(&self, _: &str) -> gpui::Result<Vec<SharedString>> {
         Ok(Vec::new())
+    }
+}
+
+/// Hover text of a button that shows only a symbol. Works in any window, unlike
+/// the kit's tooltips.
+pub struct Tip {
+    pub text: SharedString,
+    pub theme: Theme,
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(self.theme.border)
+            .bg(self.theme.surface)
+            .text_color(self.theme.text)
+            .text_size(px(12.))
+            .child(self.text.clone())
     }
 }
 
@@ -94,8 +125,12 @@ pub fn sync_theme(appearance: WindowAppearance, cx: &mut App) {
     let dark = matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark);
     // Loads the kit's defaults for the mode; the update below must be separate.
     KitTheme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+    let scrollbar_mode = crate::scroll::mode(cx);
     KitTheme::update(cx, |k| {
         let over = |top: Hsla| t.bg.blend(top);
+        // The kit only reads the system's setting once, and shows bars on hover
+        // where macOS always does.
+        k.scrollbar_mode = scrollbar_mode;
         k.radius = px(6.);
         k.radius_lg = px(8.);
 

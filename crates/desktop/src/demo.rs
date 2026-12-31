@@ -8,9 +8,11 @@
 //!   exported `quarterCommand`; natively they are lines on stdin.
 //! * [`report_tray`] tells the page what the menu bar would show.
 
-use quarter_core::{HOUR, MINUTE, Millis, TaskId, Tracker, TrackerConfig, now_ms};
+use quarter_core::{HOUR, MINUTE, Millis, RemoteTime, TaskId, Tracker, TrackerConfig, now_ms};
 use quarter_platform::{EventSink, PlatformEvent, TrayStatus, utc_offset_secs};
-use quarter_storage::{NewSessions, Store, TaskLabel};
+use quarter_storage::{
+    EntryEdit, NewSessions, RemoteRead, SessionRecord, Store, SubmitStatus, TaskLabel,
+};
 
 use crate::settings::MOCK_TASKS;
 
@@ -73,12 +75,89 @@ const MEETING: usize = usize::MAX;
 /// hour: the Task Picker lists it first, and the website shows a picture of
 /// that list until the demo has loaded.
 pub fn seed(store: &mut Store) {
-    if let Err(e) = try_seed(store, now_ms()) {
+    let now = now_ms();
+    let mut seeded = try_seed(store, now);
+    // For looking at the conflict views.
+    if seeded.is_ok() && std::env::var_os("QUARTER_DEMO_CONFLICTS").is_some() {
+        seeded = seed_conflicts(store, now).map(drop);
+    }
+    if let Err(e) = seeded {
         eprintln!("quarter: demo data not seeded: {e}");
     }
 }
 
-fn try_seed(store: &mut Store, now: Millis) -> Result<(), Box<dyn std::error::Error>> {
+/// Sends the three latest drafts, then has each of them changed on both sides:
+/// returns a conflict over the time and description, one deleted at the
+/// provider and one deleted here.
+pub(crate) fn seed_conflicts(
+    store: &mut Store,
+    now: Millis,
+) -> Result<[i64; 3], Box<dyn std::error::Error>> {
+    let drafts = store.recent_sessions(1000)?.into_iter();
+    let drafts: Vec<_> = drafts.filter(|s| s.status == SubmitStatus::Draft).take(3).collect();
+    let [fields, gone_there, gone_here] = &drafts[..] else {
+        return Err("too few drafts for conflicts".into());
+    };
+    for s in &drafts {
+        store.queue(&[s.id])?;
+        store.mark_sending(s.id)?;
+        store.mark_sent(s.id, &format!("demo-{}", s.id), "demo", now)?;
+    }
+    // What the provider has now: as sent, but for what `change` changes.
+    let there = |store: &Store, s: &SessionRecord, change: &dyn Fn(&mut RemoteTime)| {
+        let mut entry = RemoteTime {
+            id: format!("demo-{}", s.id),
+            task_id: store.task_remote_id(s.task_id)?.unwrap_or_default(),
+            task_name: s.task_name.clone(),
+            project_id: String::new(),
+            project_name: s.project.clone(),
+            client: s.client.clone(),
+            started_at: Some(s.submit_start),
+            minutes: (s.billable_ms + 30_000) / MINUTE,
+            description: s.note.clone(),
+            billable: s.billable,
+        };
+        change(&mut entry);
+        Ok::<_, quarter_storage::Error>(entry)
+    };
+    let edit = |id, start, billable_ms, note: &str| EntryEdit {
+        id,
+        start: Some(start),
+        billable_ms,
+        note: note.into(),
+        billable: None,
+    };
+    let entries = [
+        there(store, fields, &|t| {
+            t.started_at = Some(fields.submit_start + 30 * MINUTE);
+            t.description = "Header and footer, as agreed".into();
+        })?,
+        there(store, gone_here, &|t| {
+            t.minutes += 15;
+            t.description = "Added the estimate".into();
+        })?,
+    ];
+    store.edit_entries(
+        &[
+            edit(fields.id, fields.submit_start - 30 * MINUTE, fields.billable_ms, "Header rework"),
+            edit(gone_there.id, gone_there.submit_start, gone_there.billable_ms, "Client notes"),
+        ],
+        false,
+    )?;
+    store.discard(&[gone_here.id], false)?;
+    store.apply_remote_times(&RemoteRead {
+        provider: "mock",
+        account: "demo",
+        entries: &entries,
+        gone: &[format!("demo-{}", gone_there.id)],
+        import: false,
+        now,
+    })?;
+    Ok([fields.id, gone_there.id, gone_here.id])
+}
+
+/// [`seed`] as of `now`.
+pub(crate) fn try_seed(store: &mut Store, now: Millis) -> Result<(), Box<dyn std::error::Error>> {
     if store.session_count()? > 0 {
         return Ok(());
     }
@@ -162,7 +241,7 @@ fn try_seed(store: &mut Store, now: Millis) -> Result<(), Box<dyn std::error::Er
     store.queue(&submitted)?;
     for &id in &submitted {
         store.mark_sending(id)?;
-        store.mark_sent(id, &format!("demo-{id}"), now)?;
+        store.mark_sent(id, &format!("demo-{id}"), "demo", now)?;
     }
     Ok(())
 }

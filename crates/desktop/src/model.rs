@@ -26,7 +26,8 @@ use quarter_core::{
 };
 use quarter_platform::{Integration, PlatformEvent, TrayStatus, secrets, utc_offset_secs};
 use quarter_storage::{
-    Consolidation, LOCAL_PROVIDER, LocalItem, NewSessions, SessionRecord, Store, TaskLabel,
+    Conflict, Consolidation, EntryEdit, Keep, LOCAL_PROVIDER, LocalItem, ManualEntry, NewSessions,
+    SessionRecord, Store, TaskLabel,
 };
 use web_time::Instant;
 
@@ -97,6 +98,12 @@ pub struct AppModel {
     pub quit_warned_at: Option<Millis>,
     /// Set when the palette should ask what the last session was about.
     pub describe: Option<DescribeRequest>,
+    /// The picker is open for the task of an entry added by hand.
+    pub(crate) picking_entry_task: bool,
+    /// The task it was answered with, until Review Time takes it.
+    pub(crate) entry_task: Option<TaskId>,
+    /// The picker chooses another task for an entry that has one.
+    pub(crate) changing_entry_task: bool,
     pub bench: bool,
     pub(crate) tracker: Tracker,
     pub(crate) store: Store,
@@ -110,6 +117,7 @@ pub struct AppModel {
     task_window: Option<WindowHandle<TaskView>>,
     email_window: Option<WindowHandle<EmailView>>,
     onboarding: Option<WindowHandle<OnboardingView>>,
+    whats_new: Option<WindowHandle<crate::whats_new::WhatsNewView>>,
     /// The last normal window closed under the open palette: leave the Dock
     /// and give the focus back once the palette closes too.
     hide_after_palette: bool,
@@ -190,6 +198,9 @@ impl AppModel {
             unsubmitted: 0,
             quit_warned_at: None,
             describe: None,
+            picking_entry_task: false,
+            entry_task: None,
+            changing_entry_task: false,
             bench: std::env::var_os("QUARTER_BENCH_LOG").is_some(),
             tracker: Tracker::new(tracker_config, restored),
             store,
@@ -202,6 +213,7 @@ impl AppModel {
             task_window: None,
             email_window: None,
             onboarding: None,
+            whats_new: None,
             hide_after_palette: false,
             opening: Vec::new(),
             palette_soon: None,
@@ -270,8 +282,12 @@ impl AppModel {
     /// Shows the week starting at `start` (`None`: the current week).
     pub fn set_history_week(&mut self, start: Option<Millis>, cx: &mut Context<Self>) {
         let current = week_start(now_ms(), self.settings.week_starts_monday);
+        let shown = self.history_week();
         self.history_week = start.filter(|s| *s < current);
         self.reload_sessions();
+        if self.history_week() != shown {
+            self.refresh_shown_week(cx);
+        }
         cx.notify();
     }
 
@@ -358,7 +374,7 @@ impl AppModel {
         self.after_state_change(cx);
         // The suggestion was wrong: not again during this timer.
         if let Some(project) = self.catalog.task(to.task_id).map(|t| t.project_id) {
-            self.reminder_declined(project);
+            self.reminder_declined(to.task_id, project);
         }
     }
 
@@ -482,13 +498,15 @@ impl AppModel {
                         self.request_description(id, &session, cx);
                     }
                 }
-                if let Some(ClosedSession::Recorded(_)) = change.closed {
+                let closed = matches!(change.closed, Some(ClosedSession::Recorded(_)));
+                if closed {
                     self.reload_sessions();
-                    // Recently tracked tasks sort first in the picker.
-                    self.reload_catalog();
-                    if self.settings.auto_submit {
-                        self.pump_outbox(cx);
-                    }
+                }
+                // Recently tracked tasks sort first in the picker, and one a
+                // sync dropped is listed only while the timer is on it.
+                self.reload_catalog();
+                if closed && self.settings.auto_submit {
+                    self.pump_outbox(cx);
                 }
             }
         }
@@ -717,31 +735,86 @@ impl AppModel {
 
     // ---- Review ----------------------------------------------------------------------
 
-    /// Changes billable time, note and, with `billable`, whether the entry is
-    /// billable (`None` keeps what it has). Returns `false` if the session can't
-    /// be edited right now (a request for it is in flight). An edit of a sent
+    /// Saves edited entries, all or none. `Err` has the one that can't be
+    /// edited right now (a request for it is in flight). An edit of a sent
     /// session is staged until submitted, or sent straight away with
     /// auto-submit on.
-    pub fn edit_session(
+    pub fn save_entries(
         &mut self,
-        id: i64,
-        billable_ms: Millis,
-        note: &str,
-        billable: Option<bool>,
+        edits: &[EntryEdit],
         cx: &mut Context<Self>,
-    ) -> bool {
-        let release = self.settings.auto_submit;
-        let ok = self.store.edit_entry(id, billable_ms, note, billable, release).unwrap_or(false);
+    ) -> Result<(), Option<i64>> {
+        let result = match self.store.edit_entries(edits, self.settings.auto_submit) {
+            Ok(None) => Ok(()),
+            Ok(refused) => Err(refused),
+            Err(e) => {
+                eprintln!("quarter: could not save entries: {e}");
+                Err(None)
+            }
+        };
         self.reload_sessions();
-        if ok {
+        if result.is_ok() {
             self.pump_outbox(cx);
         }
         cx.notify();
-        ok
+        result
+    }
+
+    /// Moves an entry to another task, with the other values of the editor, as
+    /// one time edit. Returns the id of the entry that takes its place.
+    pub(crate) fn move_entry(
+        &mut self,
+        to: TaskId,
+        values: &EntryEdit,
+        summary: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<i64, String> {
+        let release = self.settings.auto_submit;
+        let result = self.store.move_entry(to, values, summary, now_ms(), release);
+        self.reload_sessions();
+        self.reload_catalog();
+        self.pump_outbox(cx);
+        cx.notify();
+        match result {
+            Ok(Some(id)) => Ok(id),
+            Ok(None) if self.store.task_exists(to).unwrap_or(true) => {
+                Err("This entry can't be edited right now".into())
+            }
+            Ok(None) => Err("The chosen task is gone. Choose another".into()),
+            Err(e) => Err(format!("Could not save the entry: {e}")),
+        }
+    }
+
+    /// Adds an entry that was not recorded: a draft like a recorded one, or
+    /// queued straight away with auto-submit on. Returns its id.
+    pub fn add_entry(
+        &mut self,
+        entry: &ManualEntry,
+        cx: &mut Context<Self>,
+    ) -> Result<i64, String> {
+        let catalog = self.catalog.clone();
+        let label = catalog.task(entry.task_id).map(|t| TaskLabel {
+            name: &t.name,
+            project: &t.project,
+            client: &t.client,
+        });
+        let new = NewSessions {
+            auto_submit: self.settings.auto_submit,
+            ..NewSessions::drafts(self.settings.provider.key())
+        };
+        let id = self
+            .store
+            .add_entry(entry, label, new)
+            .map_err(|e| format!("Could not save the entry: {e}"))?;
+        self.reload_sessions();
+        self.reload_catalog();
+        self.pump_outbox(cx);
+        cx.notify();
+        Ok(id)
     }
 
     /// Logs a session as billable or not. Same rules as
-    /// [`AppModel::edit_session`].
+    /// [`AppModel::save_entries`].
     pub fn set_billable(&mut self, id: i64, billable: bool, cx: &mut Context<Self>) -> bool {
         let release = self.settings.auto_submit;
         let ok = self.store.set_billable(id, billable, release).unwrap_or(false);
@@ -820,6 +893,8 @@ impl AppModel {
     pub fn revert(&mut self, id: i64, cx: &mut Context<Self>) -> bool {
         let ok = self.store.revert(id).unwrap_or(false);
         self.reload_sessions();
+        // It goes out again if the last update may have landed.
+        self.pump_outbox(cx);
         cx.notify();
         ok
     }
@@ -827,6 +902,8 @@ impl AppModel {
     pub fn unqueue(&mut self, ids: &[i64], cx: &mut Context<Self>) {
         let _ = self.store.unqueue(ids);
         self.reload_sessions();
+        // A deletion may have been waiting for one of them.
+        self.pump_outbox(cx);
         cx.notify();
     }
 
@@ -846,6 +923,29 @@ impl AppModel {
         self.reload_sessions();
         self.pump_outbox(cx);
         cx.notify();
+    }
+
+    /// Ends a conflict the way chosen. `false`: it is no longer as `shown`,
+    /// and nothing changed.
+    pub fn resolve_conflict(
+        &mut self,
+        shown: &Conflict,
+        keep: Keep,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        let release = self.settings.auto_submit;
+        let result = self.store.resolve_conflict(shown, keep, release, now_ms());
+        self.reload_sessions();
+        // Also when nothing was chosen to send: deletions of the same edit may
+        // have waited for this.
+        self.pump_outbox(cx);
+        cx.notify();
+        result.map_err(|e| e.to_string())
+    }
+
+    /// The provider's name, for text about what is there.
+    pub(crate) fn web_name(&self) -> &'static str {
+        self.provider.as_ref().map_or("the provider", |p| p.web_name())
     }
 
     // ---- Settings ----------------------------------------------------------------------
@@ -1041,12 +1141,12 @@ impl AppModel {
             PlatformEvent::ImportEmail => self.open_email(None, cx),
             PlatformEvent::UpdateMenu => {
                 let ready = matches!(self.updater.state, crate::update::UpdateState::Ready { .. });
-                if !(ready && self.settings_hold(Leave::Update, cx)) {
+                if !(ready && (self.settings_hold(Leave::Update, cx) || self.review_hold(cx))) {
                     self.update_menu_chosen(cx);
                 }
             }
             PlatformEvent::Quit => {
-                if self.settings_hold(Leave::Quit, cx) {
+                if self.settings_hold(Leave::Quit, cx) || self.review_hold(cx) {
                     return;
                 }
                 // Changes to sent entries that were never submitted would be
@@ -1110,6 +1210,29 @@ impl AppModel {
         self.finish_describe(None, cx);
         self.close_palette(cx);
         self.open_palette_with(Some(request), cx);
+    }
+
+    /// Asks for the task of an entry in the picker: one added by hand, or with
+    /// `changing` one that has a task. The answer goes to Review Time through
+    /// [`Self::entry_task`]. Tasks are fetched however recent the cache is, as
+    /// the one wanted may just have been created.
+    pub(crate) fn pick_entry_task(&mut self, changing: bool, cx: &mut Context<Self>) {
+        self.refresh_catalog(cx);
+        self.open_palette_for(PickerRequest::Entry, cx);
+        self.picking_entry_task = true;
+        self.changing_entry_task = changing;
+    }
+
+    pub(crate) fn entry_task_chosen(&mut self, task: TaskId, cx: &mut Context<Self>) {
+        self.picking_entry_task = false;
+        self.entry_task = Some(task);
+        self.open_history(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn entry_task_dismissed(&mut self, cx: &mut Context<Self>) {
+        self.picking_entry_task = false;
+        cx.notify();
     }
 
     fn open_palette_with(&mut self, request: Option<PickerRequest>, cx: &mut Context<Self>) {
@@ -1204,6 +1327,7 @@ impl AppModel {
 
     pub fn open_history(&mut self, cx: &mut Context<Self>) {
         self.close_palette(cx);
+        self.refresh_shown_week(cx);
         if self.opening.contains(&OpeningWindow::History) {
             return;
         }
@@ -1379,6 +1503,67 @@ impl AppModel {
         self.hide_if_no_windows(cx);
     }
 
+    pub(crate) fn open_whats_new(&mut self, cx: &mut Context<Self>) {
+        if self.opening.contains(&OpeningWindow::WhatsNew) {
+            return;
+        }
+        if let Some(handle) = self.whats_new
+            && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
+        {
+            cx.activate(true);
+            return;
+        }
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(600.), px(640.)),
+                cx,
+            ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("What’s New in Quarter".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(12.), px(12.))),
+            }),
+            focus: true,
+            show: true,
+            is_minimizable: true,
+            window_min_size: Some(size(px(420.), px(320.))),
+            ..Default::default()
+        };
+        let model = cx.entity();
+        self.opening.push(OpeningWindow::WhatsNew);
+        cx.defer(move |cx| {
+            cx.activate(true);
+            let view_model = model.clone();
+            let opening = open_titled(cx, options, move |window, cx| {
+                cx.new(|cx| crate::whats_new::WhatsNewView::new(view_model, window, cx))
+            });
+            when_open(opening, cx, move |result, cx| {
+                model.update(cx, |m, _| {
+                    m.finish_opening(OpeningWindow::WhatsNew);
+                    match result {
+                        Ok(handle) => {
+                            m.whats_new = Some(handle);
+                            if let Err(e) = m.store.set_setting(
+                                crate::whats_new::LAST_VERSION,
+                                env!("CARGO_PKG_VERSION"),
+                            ) {
+                                eprintln!("quarter: could not remember release notes: {e}");
+                            }
+                        }
+                        Err(e) => eprintln!("quarter: failed to open release notes: {e}"),
+                    }
+                    m.sync_dock();
+                });
+            });
+        });
+    }
+
+    pub(crate) fn whats_new_closed(&mut self, cx: &mut Context<Self>) {
+        self.whats_new = None;
+        self.hide_if_no_windows(cx);
+    }
+
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.close_palette(cx);
         if self.opening.contains(&OpeningWindow::Settings) || self.show_onboarding(cx) {
@@ -1444,6 +1629,27 @@ impl AppModel {
             handle
                 .update(cx, |view, window, cx| {
                     let held = view.hold(leave, window, cx);
+                    if held {
+                        window.activate_window();
+                    }
+                    held
+                })
+                .unwrap_or(false)
+        });
+        if held {
+            cx.activate(true);
+        }
+        held
+    }
+
+    /// Whether Review Time has changes that were never saved, and shows them
+    /// first. Asking again soon after goes on without them.
+    fn review_hold(&mut self, cx: &mut Context<Self>) -> bool {
+        let held = self.history.is_some_and(|handle| {
+            handle
+                .update(cx, |view, window, cx| {
+                    // Not to read this model, which is locked here.
+                    let held = view.warn_unsaved("Quit", cx);
                     if held {
                         window.activate_window();
                     }
@@ -1616,6 +1822,7 @@ impl AppModel {
             || self.task_window.is_some()
             || self.email_window.is_some()
             || self.onboarding.is_some()
+            || self.whats_new.is_some()
     }
 
     /// Show the Dock icon (and a Cmd-Tab entry) only while a normal window is
@@ -1632,6 +1839,7 @@ impl AppModel {
 
 #[derive(Clone, Copy, PartialEq)]
 enum OpeningWindow {
+    WhatsNew,
     Palette,
     History,
     Task,

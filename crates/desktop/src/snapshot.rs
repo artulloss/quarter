@@ -5,10 +5,15 @@
 //! recording permission needed, nothing is read from the display), writes
 //! `<dir>/<title or index>.png` and quits. Pair it with `QUARTER_DEMO=1`,
 //! `QUARTER_DATA_DIR` and a `QUARTER_OPEN_*` variable.
+//! `QUARTER_DEMO_CONFLICTS=1` adds a conflict of each kind to the demo.
 //!
 //! `QUARTER_SNAPSHOT_KEYS` is a space-separated script run against each window
 //! first: a keystroke (`cmd-2`, `tab`, `down`), `click:X,Y` (window points),
+//! `double:X,Y`, `press:X,Y`, `drag:X,Y` (moves with the button held; `alt-drag:`
+//! with ⌥) and `release:X,Y`, `type:TEXT` (`_` is a space),
 //! `hold:shift-cmd` (the modifiers now held down; `hold:` releases them),
+//! `to:NAME` (later steps go only to the window whose picture has that name:
+//! `to:review-time`, `to:window-1`; `to:` is every window again),
 //! `event:toggle` (what the global shortcut or the menu bar sends, by the names
 //! of `demo::command`), `wait:MS` or `snap:NAME` (write
 //! `<dir>/NAME-<title>.png` now). After every step the
@@ -18,8 +23,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    App, AsyncApp, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseUpEvent,
-    PlatformInput, point, px,
+    App, AsyncApp, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PlatformInput, point, px,
 };
 
 pub fn start(cx: &mut App) {
@@ -80,9 +85,34 @@ pub fn start(cx: &mut App) {
     .detach();
 }
 
+thread_local! {
+    /// The window steps go to ("to:NAME"); empty for all of them.
+    static TARGET: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn name_of(ix: usize, title: &str) -> String {
+    if title.is_empty() { format!("window-{ix}") } else { slug(title) }
+}
+
+fn targets(cx: &mut App) -> Vec<gpui::AnyWindowHandle> {
+    let target = TARGET.with_borrow(|t| t.clone());
+    let mut windows = cx.windows().into_iter().enumerate().collect::<Vec<_>>();
+    windows.retain(|(ix, handle)| {
+        target.is_empty()
+            || handle
+                .update(cx, |_, window, _| name_of(*ix, &window.window_title()) == target)
+                .unwrap_or(false)
+    });
+    windows.into_iter().map(|(_, handle)| handle).collect()
+}
+
 fn run_step(step: &str, dir: &std::path::Path, cx: &mut App) -> anyhow::Result<()> {
     if let Some(name) = step.strip_prefix("snap:") {
         save_named(dir, name, cx)?;
+        return Ok(());
+    }
+    if let Some(name) = step.strip_prefix("to:") {
+        TARGET.set(name.to_string());
         return Ok(());
     }
     if let Some(name) = step.strip_prefix("event:") {
@@ -102,35 +132,62 @@ fn run_step(step: &str, dir: &std::path::Path, cx: &mut App) -> anyhow::Result<(
             },
             capslock: Default::default(),
         })]
-    } else if let Some(at) = step.strip_prefix("click:") {
-        let (x, y) = at.split_once(',').ok_or_else(|| anyhow::anyhow!("click:X,Y"))?;
+    } else if let Some((what, at)) = step.split_once(':').filter(|(what, _)| *what != "type") {
+        let (x, y) = at.split_once(',').ok_or_else(|| anyhow::anyhow!("{what}:X,Y"))?;
         let position = point(px(x.parse()?), px(y.parse()?));
-        let modifiers = Modifiers::default();
-        vec![
+        let modifiers = Modifiers { alt: what == "alt-drag", ..Default::default() };
+        let down = |click_count| {
             PlatformInput::MouseDown(MouseDownEvent {
                 button: MouseButton::Left,
                 position,
                 modifiers,
-                click_count: 1,
+                click_count,
                 first_mouse: false,
-            }),
+            })
+        };
+        let up = |click_count| {
             PlatformInput::MouseUp(MouseUpEvent {
                 button: MouseButton::Left,
                 position,
                 modifiers,
-                click_count: 1,
-            }),
-        ]
+                click_count,
+            })
+        };
+        match what {
+            "click" => vec![down(1), up(1)],
+            "double" => vec![down(1), up(1), down(2), up(2)],
+            "press" => vec![down(1)],
+            "release" => vec![up(1)],
+            "drag" | "alt-drag" => vec![PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                modifiers,
+            })],
+            _ => anyhow::bail!("unknown step"),
+        }
+    } else if let Some(text) = step.strip_prefix("type:") {
+        for handle in targets(cx) {
+            for c in text.chars() {
+                let c = if c == '_' { ' ' } else { c };
+                let k = gpui::Keystroke {
+                    key: if c == ' ' { "space".into() } else { c.to_lowercase().to_string() },
+                    key_char: Some(c.to_string()),
+                    ..Default::default()
+                };
+                let _ = handle.update(cx, |_, window, cx| window.dispatch_keystroke(k, cx));
+            }
+        }
+        return Ok(());
     } else {
         let keystroke =
             crate::keymap::parse(step).map_err(|e| anyhow::anyhow!("bad keystroke: {e:?}"))?;
-        for handle in cx.windows() {
+        for handle in targets(cx) {
             let k = keystroke.clone();
             let _ = handle.update(cx, |_, window, cx| window.dispatch_keystroke(k, cx));
         }
         return Ok(());
     };
-    for handle in cx.windows() {
+    for handle in targets(cx) {
         for event in &input {
             let event = event.clone();
             let _ = handle.update(cx, |_, window, cx| window.dispatch_event(event, cx));
@@ -153,7 +210,7 @@ fn save_named(dir: &std::path::Path, prefix: &str, cx: &mut App) -> anyhow::Resu
         if image.width() < 100 || image.height() < 100 {
             continue; // a tiny helper window, nothing to show
         }
-        let mut name = if title.is_empty() { format!("window-{i}") } else { slug(&title) };
+        let mut name = name_of(i, &title);
         if !prefix.is_empty() {
             name = format!("{prefix}-{name}");
         }

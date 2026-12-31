@@ -24,9 +24,13 @@ under 45 ms and responds to keystrokes in under 5 ms.
 - **Review before you submit.** Each entry keeps its actual time, a rounded
   time (nearest 15 minutes by default) and an optional billable override.
   Submissions survive network failures and never log the same time twice.
+- **Add and move time by hand.** Add an entry that was never tracked, edit
+  start, end or duration, or drag entries on a day timeline. What the timer
+  recorded is kept.
 - **Fix your day in plain English** (optional AI). "I took lunch 12:10–12:55",
-  "merge the two design entries". Quarter shows a preview and changes nothing
-  until you apply it. Every edit can be undone.
+  "merge the two design entries". Quarter shows a preview, as a
+  list or the day before and after, and changes nothing until you apply it.
+  Every edit can be undone.
 - **Tasks from email.** Drag a message out of Mail and Quarter fills in the
   task, attachments included, and suggests the project.
 - **Comment on and complete tasks** without opening a browser.
@@ -61,13 +65,26 @@ projects and tasks saved on your Mac.
 | | **⌘I** | Open the task: comments, files, complete |
 | | **⌘Y** | Review Time |
 | | **⌘⇧E** | New task from email |
+| | `>` | Commands, such as Add Time Entry |
 | | **⌘,** | Settings |
-| Review Time | **↵** | Edit time (`1:15`, `75m`, `1.25`), billable and note |
+| Review Time | **↵** | Edit start, end, duration (`1:15`, `75m`, `1.25`), billable, note, and project or task (Change task…); resolve a conflict |
+| | **C** | Add a time entry |
+| | **V** | Switch between table and timeline |
 | | **B** | Billable / non-billable |
 | | **S** / **⇧S** | Submit entry / submit all drafts |
 | | **/** | Ask AI to fix the day |
+| | **⌘D** | In the AI chat: check the day for likely mistakes, with up to three fixes to tick |
+| | **⇧⌘M** | In the AI chat: show all of a long reply |
+| | **⌘[** / **⌘]** | Previous / next changed day in a week's timeline preview |
 | | **⌘⇧E** | Export time logs as CSV |
-| | **⌘Z** / **⇧⌘Z** | Undo / redo the last merge, consolidation or AI edit, also after it was submitted |
+| | **⌘Z** / **⇧⌘Z** | Undo / redo the last merge, consolidation, change of task or AI edit, also after it was submitted; timeline changes first |
+| Timeline | double-click or drag | Add an entry on empty time |
+| | drag an entry or its edge | Move it, or change its start or end (**⌥**: to the minute) |
+| | **←** **→** or **H** **L** | Previous / next day |
+| | **⌥↑** / **⌥↓** | Move the entry earlier / later |
+| | **⌥⇧↑** / **⌥⇧↓** | End earlier / later |
+| | **⌘⌥↑** / **⌘⌥↓** | Start earlier / later |
+| | **⌘S** / **esc** | Save / discard changed times |
 
 ## AI (optional)
 
@@ -87,12 +104,22 @@ on, the AI provider you chose.
 notes the app in front, the site of the browser's active tab (Safari and
 Chromium browsers) and the folder name open in your editor or terminal, so the
 picker can put the tasks you are working on first (Smart ordering) and Review
-Time can point out untracked time. It reads no page contents, keystrokes, clipboard or screen, skips
-private windows and anything you exclude, never leaves your Mac and never
-starts or stops a timer. Pause it from the picker (`>`), and forget or pin
+Time can point out untracked time. On a Teamwork task's page it reads the task's
+number from the address and suggests that task; one it does not have yet is
+looked up in Teamwork. It reads no page contents, keystrokes, clipboard or screen, skips
+private windows and anything you exclude. What it notes and learns never leaves
+your Mac, and it never starts or stops a timer. Pause it from the picker (`>`), and forget or pin
 what it learned in Settings. Project learning also uses tracked activity while
 the timeline is enabled. Forget ignores earlier activity for learning while
 keeping it for Review Time.
+
+## Syncing
+
+Time logged or changed in Teamwork is read back when you open Review Time,
+change week, ask AI to edit a day, and during periodic sync. Changes to different
+fields combine; conflicting changes wait for your choice in the table or
+timeline (↵). Entries logged without a task or start time are left out. Syncing
+never changes the running timer.
 
 ## Building from source
 

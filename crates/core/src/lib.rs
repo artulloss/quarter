@@ -12,8 +12,10 @@ pub mod mock;
 pub mod provider;
 pub mod rounding;
 pub mod search;
+pub mod span;
 pub mod timeedit;
 pub mod timer;
+pub mod timesync;
 
 /// Unix epoch milliseconds (UTC).
 pub type Millis = i64;
@@ -27,10 +29,11 @@ pub use merge::{MergeCandidate, MergeRule};
 pub use mock::{MockProvider, mock_catalog, mock_tasks};
 pub use provider::{
     Attachment, Comment, Identity, NewTask, Provider, ProviderError, ProviderResult, RemoteProject,
-    RemoteTask, TaskList, TimeEntry,
+    RemoteTask, RemoteTime, TaskList, TaskLookup, TimeEntry,
 };
 pub use rounding::{RoundingMode, RoundingPolicy, align_start};
 pub use search::{FuzzyIndex, SearchHit, TaskIndex};
+pub use span::{Clock, Snap, Span};
 pub use timer::{
     ActiveTimer, ClosedSession, DiscardReason, EndReason, Session, TimerChange, TimerError,
     TimerState, Tracker, TrackerConfig, reconcile_end,

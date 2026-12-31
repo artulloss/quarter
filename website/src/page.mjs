@@ -34,12 +34,14 @@ function showKeys({ command = false, shift = false, space = false } = {}) {
   clearTimeout(unlight);
 }
 
-// The recording plays the first time it is on screen (page.css shows it only
-// where the demo can't run); with reduced motion it waits for Play.
-new IntersectionObserver((entries, observer) => {
-  if (!entries.some((e) => e.isIntersecting)) return;
-  observer.disconnect();
-  if (!calm.matches) video.play().catch(() => {});
+// The recording loops without controls, starting whenever it comes on screen
+// (page.css shows it only where the demo can't run). Controls stay where it
+// needs them to play: with reduced motion, without JS, or if the browser
+// refuses to start it, as iPhones do in Low Power Mode.
+video.controls = calm.matches;
+new IntersectionObserver((entries) => {
+  if (calm.matches || !entries.at(-1).isIntersecting) return;
+  video.play().catch((e) => { if (e.name === "NotAllowedError") video.controls = true; });
 }, { threshold: 0.4 }).observe(video);
 
 /** Scrolling that stops just short of the Mac settles on it. CSS scroll snap

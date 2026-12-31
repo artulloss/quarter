@@ -232,6 +232,121 @@ impl AppModel {
 
 pub use quarter_platform::open_url;
 
+/// Dev-only: `QUARTER_FAKE_AI=<file>` replaces the AI with the answers in that
+/// file, so AI-assisted windows can be checked without an account
+/// (docs/development.md, "Scripted AI").
+#[cfg(feature = "snapshot")]
+pub(crate) mod fake {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use quarter_ai::{AiError, AiProvider, AiResult, Answer, Request, Role};
+    use serde_json::Value;
+
+    pub(crate) struct Fake {
+        /// The answers left, or why there are none.
+        answers: Mutex<Result<VecDeque<Value>, String>>,
+    }
+
+    /// The scripted AI, if asked for. One for the whole run: rebuilding the
+    /// backend must not start the answers over.
+    pub(crate) fn from_env() -> Option<Arc<dyn AiProvider>> {
+        static FAKE: OnceLock<Option<Arc<Fake>>> = OnceLock::new();
+        let fake = FAKE.get_or_init(|| {
+            let file = std::env::var_os("QUARTER_FAKE_AI")?;
+            let script = std::fs::read_to_string(&file)
+                .map_err(|e| format!("can't read {}: {e}", file.to_string_lossy()));
+            Some(Arc::new(Fake::new(script)))
+        });
+        fake.clone().map(|f| f as Arc<dyn AiProvider>)
+    }
+
+    impl Fake {
+        /// `script` is the file's text, or why it could not be read.
+        fn new(script: Result<String, String>) -> Self {
+            let answers = script.and_then(|s| {
+                serde_json::from_str(&s).map_err(|e| format!("not a JSON array: {e}"))
+            });
+            if let Err(e) = &answers {
+                eprintln!("[fake-ai] {e}");
+            }
+            Self { answers: Mutex::new(answers) }
+        }
+    }
+
+    fn print(heading: &str, text: &str) {
+        eprintln!("[fake-ai] {heading}:");
+        for line in text.lines() {
+            eprintln!("[fake-ai] {line}");
+        }
+    }
+
+    impl AiProvider for Fake {
+        fn label(&self) -> String {
+            "Fake AI".into()
+        }
+
+        fn complete(&self, request: &Request) -> AiResult<Answer> {
+            // Held while printing, so two requests don't interleave.
+            let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+            print("instructions", &request.instructions);
+            for m in &request.messages {
+                let who = match m.role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                };
+                print(who, &m.text);
+            }
+            let next = match &mut *answers {
+                Ok(left) => left.pop_front().ok_or_else(|| "no answers left".to_string()),
+                Err(e) => Err(e.clone()),
+            };
+            let answer = next.map_err(|e| AiError::Server(format!("fake AI: {e}")))?;
+            if let Some(error) = answer.get("error").and_then(Value::as_str) {
+                return Err(AiError::Server(error.into()));
+            }
+            // A string is the answer's text as it is, for plain-text requests.
+            let text = match answer {
+                Value::String(s) => s,
+                other => other.to_string(),
+            };
+            Ok(Answer { text, via: self.label() })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use quarter_ai::Message;
+
+        fn ask(ai: &Fake) -> AiResult<String> {
+            let request = Request {
+                instructions: "a\nb".into(),
+                messages: vec![Message::user("hi")],
+                schema: None,
+            };
+            ai.complete(&request).map(|a| a.text)
+        }
+
+        #[test]
+        fn answers_come_in_order_then_run_out() {
+            let ai = Fake::new(Ok(r#"[{"reply":"one"}, {"error":"boom"}, "two"]"#.into()));
+            assert_eq!(ask(&ai).unwrap(), r#"{"reply":"one"}"#);
+            assert_eq!(ask(&ai), Err(AiError::Server("boom".into())));
+            assert_eq!(ask(&ai).unwrap(), "two");
+            assert_eq!(ask(&ai), Err(AiError::Server("fake AI: no answers left".into())));
+        }
+
+        #[test]
+        fn a_bad_script_is_every_answer() {
+            for script in [Ok("{}".to_string()), Err("no such file".to_string())] {
+                let ai = Fake::new(script);
+                assert!(matches!(ask(&ai), Err(AiError::Server(e)) if e.starts_with("fake AI: ")));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

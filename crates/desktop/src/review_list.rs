@@ -9,6 +9,7 @@ use quarter_storage::{LOCAL_PROVIDER, SessionRecord, SubmitStatus};
 pub struct DayHeader {
     /// Local midnight of the day.
     pub day: Millis,
+    /// Recorded time, so without entries added by hand.
     pub actual_ms: Millis,
     pub billable_ms: Millis,
     /// Unsubmitted entries with billable time. Local ones are never submitted.
@@ -33,16 +34,16 @@ pub fn group_by_day(
     let mut items = Vec::with_capacity(sessions.len() + 8);
     let mut ix = 0;
     while ix < sessions.len() {
-        let day = day_of(sessions[ix].started_at);
+        let day = day_of(sessions[ix].span().start);
         let end = sessions[ix..]
             .iter()
-            .position(|s| day_of(s.started_at) != day)
+            .position(|s| day_of(s.span().start) != day)
             .map_or(sessions.len(), |n| ix + n);
         let group = &sessions[ix..end];
         let counted = group.iter().filter(|s| !s.status.gone());
         items.push(Item::Header(DayHeader {
             day,
-            actual_ms: counted.clone().map(|s| s.actual_ms).sum(),
+            actual_ms: counted.clone().filter(|s| !s.manual()).map(|s| s.actual_ms).sum(),
             billable_ms: counted.filter(|s| s.billable).map(|s| s.billable_ms).sum(),
             drafts: group
                 .iter()
@@ -62,6 +63,14 @@ pub fn group_by_day(
     items
 }
 
+/// The day that the item `top` belongs to: its header and where that is.
+pub fn pinned_day(items: &[Item], top: usize) -> Option<(usize, &DayHeader)> {
+    items.iter().enumerate().take(top + 1).rev().find_map(|(ix, item)| match item {
+        Item::Header(h) => Some((ix, h)),
+        Item::Session(_) => None,
+    })
+}
+
 /// Ids (oldest first) of the run containing `selected`; fewer than two means
 /// there is nothing to merge.
 pub fn merge_run(
@@ -71,9 +80,9 @@ pub fn merge_run(
     rule: &MergeRule<'_>,
 ) -> Vec<i64> {
     let Some(sel) = sessions.iter().find(|s| s.id == selected) else { return Vec::new() };
-    let day = day_of(sel.started_at);
+    let day = day_of(sel.span().start);
     let same_day: Vec<SessionRecord> =
-        sessions.iter().filter(|s| day_of(s.started_at) == day).cloned().collect();
+        sessions.iter().filter(|s| day_of(s.span().start) == day).cloned().collect();
     runs(&same_day, rule)
         .into_iter()
         .find(|r| r.contains(&selected))
@@ -103,8 +112,8 @@ fn runs(day: &[SessionRecord], rule: &MergeRule<'_>) -> Vec<Vec<i64>> {
         .map(|s| MergeCandidate {
             id: s.id,
             task_id: s.task_id,
-            started_at: s.started_at,
-            ended_at: s.ended_at,
+            started_at: s.span().start,
+            ended_at: s.span().end(),
             locked: !mergeable(s.status),
         })
         .collect();
@@ -154,8 +163,10 @@ mod tests {
             error: None,
             remote_id: None,
             end_reason: None,
+            placed: false,
             from_edit: false,
             remote_values: None,
+            held: None,
         }
     }
 
@@ -300,5 +311,17 @@ mod tests {
         ]);
         let Item::Header(h) = &group_by_day(&v, day_of, &RULE)[0] else { panic!("no header") };
         assert_eq!(h.mergeable, 2);
+    }
+
+    #[test]
+    fn the_pinned_day_is_the_one_the_top_row_belongs_to() {
+        let day = |day| {
+            Item::Header(DayHeader { day, actual_ms: 0, billable_ms: 0, drafts: 0, mergeable: 0 })
+        };
+        let items = [day(D1), Item::Session(0), Item::Session(1), day(D0), Item::Session(2)];
+        let pinned = |top| pinned_day(&items, top).map(|(ix, h)| (ix, h.day));
+        assert_eq!([0, 1, 2].map(pinned), [Some((0, D1)); 3]);
+        assert_eq!([3, 4].map(pinned), [Some((3, D0)); 2]);
+        assert_eq!(pinned_day(&[], 0), None);
     }
 }

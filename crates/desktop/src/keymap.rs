@@ -130,6 +130,22 @@ use crate::{
     task_view as tv,
 };
 
+/// ⌘1–⌘3 in the chat tick its extras. Fixed, so they are no rows in Settings.
+macro_rules! extra {
+    ($n:literal, $i:literal) => {
+        entry!(
+            concat!("review.extra_", $n),
+            Review,
+            "",
+            hi::CHAT_CONTEXT,
+            [concat!("cmd-", $n)],
+            [],
+            false,
+            hi::ToggleExtra($i)
+        )
+    };
+}
+
 pub static ENTRIES: &[Entry] = &[
     // Palette
     entry!(
@@ -267,7 +283,7 @@ pub static ENTRIES: &[Entry] = &[
         ["escape"],
         [],
         true,
-        hi::CloseHistory
+        hi::EscapeTable
     ),
     entry!(
         "review.select_next",
@@ -424,7 +440,127 @@ pub static ENTRIES: &[Entry] = &[
         true,
         hi::Export
     ),
-    entry!("review.save_edit", Review, "", hi::EDIT_CONTEXT, ["enter"], [], false, hi::SaveEdit),
+    entry!(
+        "review.add",
+        Review,
+        "Add time entry",
+        hi::TABLE_CONTEXT,
+        [],
+        ["c"],
+        true,
+        hi::AddEntry
+    ),
+    entry!(
+        "review.view",
+        Review,
+        "Table / timeline",
+        hi::VIEWS_CONTEXT,
+        [],
+        ["v"],
+        true,
+        hi::SwitchView
+    ),
+    entry!(
+        "review.save_times",
+        Review,
+        "Save changed times",
+        hi::TABLE_CONTEXT,
+        [],
+        ["cmd-s"],
+        true,
+        hi::SaveTimes
+    ),
+    // Review, only in the timeline
+    entry!(
+        "review.prev_day",
+        Review,
+        "Previous day",
+        hi::TIMELINE_CONTEXT,
+        ["left"],
+        ["h"],
+        true,
+        hi::PrevDay
+    ),
+    entry!(
+        "review.next_day",
+        Review,
+        "Next day",
+        hi::TIMELINE_CONTEXT,
+        ["right"],
+        ["l"],
+        true,
+        hi::NextDay
+    ),
+    entry!(
+        "review.move_earlier",
+        Review,
+        "Move earlier",
+        hi::TIMELINE_CONTEXT,
+        [],
+        ["alt-up"],
+        true,
+        hi::MoveEarlier
+    ),
+    entry!(
+        "review.move_later",
+        Review,
+        "Move later",
+        hi::TIMELINE_CONTEXT,
+        [],
+        ["alt-down"],
+        true,
+        hi::MoveLater
+    ),
+    entry!(
+        "review.end_earlier",
+        Review,
+        "End earlier",
+        hi::TIMELINE_CONTEXT,
+        [],
+        ["alt-shift-up"],
+        true,
+        hi::EndEarlier
+    ),
+    entry!(
+        "review.end_later",
+        Review,
+        "End later",
+        hi::TIMELINE_CONTEXT,
+        [],
+        ["alt-shift-down"],
+        true,
+        hi::EndLater
+    ),
+    entry!(
+        "review.start_earlier",
+        Review,
+        "Start earlier",
+        hi::TIMELINE_CONTEXT,
+        [],
+        ["cmd-alt-up"],
+        true,
+        hi::StartEarlier
+    ),
+    entry!(
+        "review.start_later",
+        Review,
+        "Start later",
+        hi::TIMELINE_CONTEXT,
+        [],
+        ["cmd-alt-down"],
+        true,
+        hi::StartLater
+    ),
+    entry!(
+        "review.save_edit",
+        Review,
+        "",
+        hi::EDIT_CONTEXT,
+        ["enter", "cmd-s"],
+        [],
+        false,
+        hi::SaveEdit
+    ),
     entry!(
         "review.cancel_edit",
         Review,
@@ -457,6 +593,16 @@ pub static ENTRIES: &[Entry] = &[
         hi::ToggleField
     ),
     entry!(
+        "review.change_task",
+        Review,
+        "",
+        hi::TASK_BUTTON_CONTEXT,
+        ["enter", "space"],
+        [],
+        false,
+        hi::ChangeTask
+    ),
+    entry!(
         "review.merge_apply",
         Review,
         "",
@@ -476,7 +622,78 @@ pub static ENTRIES: &[Entry] = &[
         false,
         hi::MergeCancel
     ),
+    entry!(
+        "review.keep_quarter",
+        Review,
+        "Conflict: keep Quarter's",
+        hi::CONFLICT_CONTEXT,
+        [],
+        ["1"],
+        true,
+        hi::KeepQuarter
+    ),
+    entry!(
+        "review.use_provider",
+        Review,
+        "Conflict: use the provider's",
+        hi::CONFLICT_CONTEXT,
+        [],
+        ["2"],
+        true,
+        hi::UseProvider
+    ),
+    entry!(
+        "review.conflict_cancel",
+        Review,
+        "",
+        hi::CONFLICT_CONTEXT,
+        ["escape"],
+        [],
+        false,
+        hi::ConflictCancel
+    ),
     entry!("review.chat_send", Review, "", hi::CHAT_CONTEXT, ["enter"], [], false, hi::ChatSend),
+    // Before the other chat actions: a key saved for one of them wins.
+    entry!(
+        "review.check_day",
+        Review,
+        hi::CHECK_NAME,
+        hi::CHAT_CONTEXT,
+        [],
+        ["cmd-d"],
+        false,
+        hi::CheckDay
+    ),
+    entry!(
+        "review.chat_more",
+        Review,
+        "AI chat: whole reply",
+        hi::CHAT_CONTEXT,
+        [],
+        ["cmd-shift-m"],
+        false,
+        hi::ToggleReply
+    ),
+    entry!(
+        "review.prev_change",
+        Review,
+        "AI preview: previous changed day",
+        hi::CHAT_CONTEXT,
+        [],
+        ["cmd-["],
+        false,
+        hi::PrevChange
+    ),
+    entry!(
+        "review.next_change",
+        Review,
+        "AI preview: next changed day",
+        hi::CHAT_CONTEXT,
+        [],
+        ["cmd-]"],
+        false,
+        hi::NextChange
+    ),
     entry!(
         "review.chat_escape",
         Review,
@@ -507,6 +724,9 @@ pub static ENTRIES: &[Entry] = &[
         false,
         hi::ManageUsage
     ),
+    extra!("1", 0),
+    extra!("2", 1),
+    extra!("3", 2),
     // Task
     entry!("task.close", Task, "Close", tv::CONTEXT, ["escape"], ["cmd-w"], false, tv::Close),
     entry!("task.post", Task, "Post comment", tv::CONTEXT, [], ["cmd-enter"], false, tv::Post),
@@ -883,7 +1103,7 @@ impl Overrides {
             for (slot, k) in keys.iter().enumerate().take(e.defaults.len()) {
                 if k.is_empty() {
                     o.set(&id, slot, Some(""));
-                } else if parse(k).is_ok() {
+                } else if parse(k).is_ok() && !ticks_an_extra(e, &canon(k)) {
                     o.set(&id, slot, Some(k));
                 }
             }
@@ -939,6 +1159,13 @@ pub fn effective(entry: &Entry, o: &Overrides) -> Vec<String> {
         .collect()
 }
 
+/// The chat actions whose keys its bar shows, so they also work from the
+/// entries. Its ↵ and esc are the table's own there.
+fn also_beside_chat(e: &Entry) -> bool {
+    e.context == crate::history::CHAT_CONTEXT
+        && !matches!(e.id, "review.chat_send" | "review.chat_escape")
+}
+
 /// Every fixed key plus every bound effective key, of every entry.
 pub fn bindings(o: &Overrides, cx: &App) -> Vec<KeyBinding> {
     let mut out = Vec::new();
@@ -956,7 +1183,21 @@ pub fn bindings(o: &Overrides, cx: &App) -> Vec<KeyBinding> {
             out.push(bind(k));
         }
     }
-    out
+    let open: Rc<_> = KeyBindingContextPredicate::parse(crate::history::CHAT_OPEN_CONTEXT)
+        .expect("parses")
+        .into();
+    let beside = ENTRIES.iter().filter(|e| also_beside_chat(e)).flat_map(|e| {
+        let saved = effective(e, o).into_iter().filter(|k| !k.is_empty());
+        let keys = e.fixed.iter().map(|k| k.to_string()).chain(saved);
+        keys.map(|key| {
+            KeyBinding::load(&key, (e.action)(), Some(open.clone()), false, None, cx)
+                .expect("defaults and overrides are checked to parse")
+        })
+    });
+    // Before the others: of two on one element the later wins, so a key saved
+    // for the table stays the table's.
+    let beside: Vec<_> = beside.collect();
+    beside.into_iter().chain(out).collect()
 }
 
 #[derive(Debug, PartialEq)]
@@ -990,6 +1231,12 @@ impl Refusal {
 
 fn in_list(list: &[&str], key: &str) -> bool {
     list.iter().any(|k| canon(k) == key)
+}
+
+/// Whether `key` in `entry`'s place already ticks an extra in the chat.
+fn ticks_an_extra(entry: &Entry, key: &str) -> bool {
+    entry.context == crate::history::CHAT_CONTEXT
+        && ENTRIES.iter().any(|e| e.id.starts_with("review.extra_") && in_list(e.fixed, key))
 }
 
 /// May `key` be bound to slot `slot` of `id` (or to the global hotkey when
@@ -1040,6 +1287,10 @@ pub fn check(id: &str, slot: usize, key: &str, o: &Overrides, hotkey: &str) -> R
             }
             if in_list(TEXT_KEYS, &key) {
                 return Err(Refusal::TextEditing);
+            }
+            // The chat's fixed number keys have no row to name.
+            if ticks_an_extra(me, &key) {
+                return Err(Refusal::Taken { name: "Tick an AI extra", group: me.group });
             }
             if canon(hotkey) == key {
                 return Err(Refusal::Global);
@@ -1281,7 +1532,7 @@ pub fn resolve(text: &str, cx: &App) -> String {
 }
 
 /// `resolve` with the label lookup passed in (the glyphs of the bound ids).
-fn resolve_with(text: &str, lookup: impl Fn(&[&str]) -> String) -> String {
+pub(crate) fn resolve_with(text: &str, lookup: impl Fn(&[&str]) -> String) -> String {
     if !text.contains(TOKEN) {
         return text.to_string();
     }
@@ -1359,9 +1610,17 @@ mod tests {
         // got its Back key; 112 before Settings asked about unsaved changes;
         // 119 before Review Time's CSV export got its key; 120 before ← →
         // switched Settings tabs; 122 before Space ticked Billable in Review
-        // Time's edit bar.
+        // Time's edit bar; 123 before entries could be added by hand and moved
+        // in the timeline; 137 before a conflict got its three keys;
+        // 140 before ↵ and Space pressed the edit bar's Change task button;
+        // 142 before ⌘1–⌘9 ticked the AI chat's extras; 151 before ⌘D checked
+        // the day; 152 before the chat could edit a week; 155 before the chat's
+        // shown keys also worked from the entries;
+        // 170 before ⌘4–⌘9 went with the limit of three suggestions; 158
+        // before the chat chose between day and week itself; 156 before
+        // ⇧⌘M opened a long reply.
         let cx = gpui::TestAppContext::single();
-        assert_eq!(cx.read(|cx| bindings(&Overrides::default(), cx).len()), 123);
+        assert_eq!(cx.read(|cx| bindings(&Overrides::default(), cx).len()), 158);
     }
 
     #[test]
@@ -1397,6 +1656,57 @@ mod tests {
         let r = ok("review.submit", "d", &Overrides::default());
         assert_eq!(r, Err(Refusal::Taken { name: "Describe", group: Group::Review }));
         assert_eq!(r.unwrap_err().message("D"), "D is already Describe in Review Time");
+    }
+
+    #[test]
+    fn the_keys_that_tick_extras_are_kept_in_the_chat() {
+        let o = Overrides::default();
+        for n in 1..=3 {
+            assert!(ok("review.chat_apply", &format!("cmd-{n}"), &o).is_err(), "⌘{n}");
+        }
+        assert_eq!(ok("review.chat_apply", "cmd-4", &o), Ok(()), "at most three are offered");
+        assert_eq!(ok("review.submit", "cmd-1", &o), Ok(()));
+    }
+
+    #[gpui::test]
+    fn the_chats_keys_work_beside_it_and_yield_to_the_tables(cx: &mut gpui::TestAppContext) {
+        let pressed = |o: &Overrides, key: &str, context: &str, cx: &mut gpui::TestAppContext| {
+            let keymap = gpui::Keymap::new(cx.update(|cx| bindings(o, cx)));
+            let context = [gpui::KeyContext::parse(context).unwrap()];
+            let (found, _) = keymap.bindings_for_input(&[parse(key).unwrap()], &context);
+            found.first().map(|b| b.action().name().to_string())
+        };
+        let ends = |name: Option<String>, action: &str| {
+            assert!(name.as_ref().is_some_and(|n| n.ends_with(action)), "{name:?} {action}");
+        };
+        let beside = "ReviewTable ReviewChatOpen";
+        let o = Overrides::default();
+        for (key, action) in [
+            ("cmd-enter", "ChatApply"),
+            ("cmd-d", "CheckDay"),
+            ("cmd-shift-m", "ToggleReply"),
+            ("cmd-[", "PrevChange"),
+            ("cmd-]", "NextChange"),
+            ("cmd-1", "ToggleExtra"),
+        ] {
+            ends(pressed(&o, key, beside, cx), action);
+            assert_eq!(pressed(&o, key, "ReviewTable", cx), None, "{key} without the chat");
+        }
+        ends(pressed(&o, "enter", beside, cx), "Edit");
+        ends(pressed(&o, "escape", beside, cx), "EscapeTable");
+        let mut saved = Overrides::default();
+        saved.set("review.submit", 0, Some("cmd-1"));
+        ends(pressed(&saved, "cmd-1", beside, cx), "Submit");
+    }
+
+    #[test]
+    fn a_saved_override_on_an_extra_key_is_dropped_from_the_chat() {
+        let o = Overrides::from_json(
+            r#"{"review.chat_apply":["cmd-2"],"review.manage_usage":["cmd-3"],"review.submit":["cmd-1"]}"#,
+        );
+        assert_eq!(o.get("review.chat_apply", 0), None);
+        assert_eq!(o.get("review.manage_usage", 0), None);
+        assert_eq!(o.get("review.submit", 0), Some("cmd-1"), "no clash outside the chat");
     }
 
     #[test]

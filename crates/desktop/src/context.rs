@@ -11,6 +11,8 @@
 //!   Review Time's suggestions (`review_suggestions.rs`), which the user
 //!   always confirms.
 //! * Feeds the reminder to start tracking (`reminder.rs`).
+//! * Recognizes a task by its own page at the provider (`task_page.rs`),
+//!   without learning.
 //!
 //! Nothing here starts, stops or switches a timer by itself: a timer starts
 //! from context only when the user clicks a reminder's button or picks a
@@ -23,7 +25,7 @@ use futures::StreamExt;
 use gpui::{Context as Cx, Task};
 use quarter_core::context::assoc::{Scored, TargetScores};
 use quarter_core::context::guess::accuracy;
-use quarter_core::context::normalize::why_blank;
+use quarter_core::context::normalize::{clean_url, host_matches, why_blank};
 use quarter_core::context::reminder::{Seen, Suggestion};
 use quarter_core::context::tracked::{self, TimeEvidence};
 use quarter_core::context::{
@@ -309,6 +311,52 @@ fn reject_carried(
         && store.context_feedback(provider, &keys, target, Feedback::Wrong, now).is_ok()
 }
 
+struct OrderInput<'a> {
+    tasks: &'a [quarter_core::Task],
+    usage: &'a HashMap<TaskId, Usage>,
+    keys: &'a [ContextKey],
+    assocs: &'a [Association],
+    /// `None` without Smart matching.
+    carry: Option<&'a Carryover>,
+    /// The task being tracked: its own page is no reason to suggest it.
+    tracked: Option<TaskId>,
+    now: Millis,
+}
+
+/// The picker's order for a context: what it points at, and what is carried
+/// over from before it.
+fn order_for(o: &OrderInput<'_>) -> SmartOrder {
+    let tracked = |target: Target| o.tracked.is_some_and(|t| target == Target::Task(t));
+    let mut scored = score(o.keys, o.assocs, o.now);
+    if scored.first().is_some_and(|s| s.best.is_page()) {
+        scored.retain(|s| !tracked(s.target));
+        return smart_order(o.tasks, o.usage, &TargetScores::from_scored(scored), o.now);
+    }
+    let mut scores = TargetScores::from_scored(scored.clone());
+    // The context may be the same project as the task page before it.
+    let page = o.carry.and_then(|c| c.page(o.now)).filter(|(page, project)| {
+        let wrong = o.assocs.iter().any(|a| a.wrong_block && a.target == page.target);
+        !wrong && !tracked(page.target) && scores.follow_page(page, *project)
+    });
+    let mut order = smart_order(o.tasks, o.usage, &scores, o.now);
+    if let Some((page, _)) = &page
+        && let Target::Task(task) = page.target
+        && let Some(reason) = order.reasons.get_mut(&task)
+        && reason.key == page.best.key
+    {
+        reason.source = GuessSource::Carry;
+    }
+    if order.promoted() > 0 || order.project.is_some() {
+        return order;
+    }
+    let carried = o.carry.and_then(|c| decide(o.keys, &scored, o.assocs, Some(c), o.now));
+    let of_page = |g: &Guess| g.key.kind == ContextKind::Task;
+    match carried.filter(|g| g.source == GuessSource::Carry && !(of_page(g) && tracked(g.target))) {
+        Some(guess) => promote_carried(o.tasks, o.usage, &guess, o.now),
+        None => SmartOrder::most_recent(o.tasks),
+    }
+}
+
 /// What the picker captures when it opens.
 #[derive(Clone, Debug, Default)]
 pub struct PickerContext {
@@ -319,6 +367,15 @@ pub struct PickerContext {
 }
 
 impl PickerContext {
+    /// The suggested task whose own page is open.
+    pub fn open_page(&self) -> Option<TaskId> {
+        let mut reasons = self.order.as_ref()?.reasons.iter();
+        let open = |r: &quarter_core::context::Reason| {
+            r.key.kind == ContextKind::Task && r.source == GuessSource::Exact
+        };
+        reasons.find(|(_, r)| open(r)).map(|(task, _)| *task)
+    }
+
     /// The suggestion the user would pass over by choosing something else:
     /// the suggested project row, else the first promoted task. A carried
     /// project is none: nothing here pointed at it.
@@ -460,12 +517,14 @@ impl AppModel {
                     return;
                 }
                 let is_idle = o.idle_secs >= IDLE_SECS;
+                let task = self.task_page_key(o.url.as_deref());
                 let raw = RawObservation {
                     at: now,
                     bundle_id: o.bundle_id,
                     app_name: o.app_name,
                     window_title: o.window_title,
                     url: o.url,
+                    task,
                     private: o.private,
                     workspace: None,
                     document: o.document,
@@ -477,6 +536,13 @@ impl AppModel {
                     && last.is_none_or(|(l, _)| !l.same_as(c))
                 {
                     self.debug_log(|| format!("context: {}", describe(c)));
+                    if c.key(ContextKind::Task).is_some() {
+                        // An open picker may be waiting for it.
+                        cx.notify();
+                    }
+                }
+                if let Some(c) = context.as_ref().filter(|_| !is_idle) {
+                    self.look_up_page(c, cx);
                 }
                 let seen = context.as_ref().map_or(Seen::Excluded, Seen::Active);
                 self.observe_for_reminder(now, idle, seen, cx);
@@ -500,12 +566,7 @@ impl AppModel {
                         self.record_activity(now, Activity::Away);
                     }
                     Some(ctx) => {
-                        let suggestion = self.guess(&ctx.keys, now);
-                        if let Some(guess) = &suggestion
-                            && let Some(project) = self.target_project(guess.target)
-                        {
-                            self.context.carry.note(project, guess, now);
-                        }
+                        let suggestion = self.recognize_context(&ctx.keys, now);
                         self.context.current = Some((ctx.clone(), now));
                         self.record_activity(now, Activity::Active { context: ctx, suggestion });
                     }
@@ -515,6 +576,15 @@ impl AppModel {
         if now - self.context.last_prune > HOUR {
             self.prune_activity(now);
         }
+    }
+
+    /// What a context with `keys` points at, remembered for carrying over.
+    pub(crate) fn recognize_context(&mut self, keys: &[ContextKey], now: Millis) -> Option<Guess> {
+        let guess = self.guess(keys, now)?;
+        if let Some(project) = self.target_project(guess.target) {
+            self.context.carry.note(project, &guess, now);
+        }
+        Some(guess)
     }
 
     /// Remembers the observation for the Debug tab.
@@ -577,13 +647,14 @@ impl AppModel {
         }
     }
 
+    /// What was learned about `keys`, and what a task page among them says.
     pub(crate) fn learned_associations(
         &self,
         keys: &[ContextKey],
         now: Millis,
         refresh: bool,
     ) -> Vec<Association> {
-        self.context.time_cache.lookup(
+        let mut assocs = self.context.time_cache.lookup(
             &self.store,
             self.provider_key(),
             (
@@ -593,7 +664,9 @@ impl AppModel {
             keys,
             now,
             refresh,
-        )
+        );
+        self.add_pages(&mut assocs, keys, now);
+        assocs
     }
 
     /// What a context with `keys` points at; with Smart matching, also the
@@ -627,34 +700,33 @@ impl AppModel {
     /// Captured when the picker opens: the current context, and the Smart
     /// order for it when Smart ordering is on.
     pub fn picker_context(&self) -> PickerContext {
-        let mut picked = self.picker_context_for(self.current_context());
-        if let (Some(context), Some(order)) = (&picked.context, &mut picked.order)
-            && order.promoted() == 0
-            && order.project.is_none()
-        {
-            let now = now_ms();
-            let assocs = self.learned_associations(&context.keys, now, false);
-            let guess = self.guess_from(&context.keys, &assocs, now);
-            if let Some(guess) = guess.filter(|g| g.source == GuessSource::Carry) {
-                *order = promote_carried(&self.catalog.tasks, &self.usage(now), &guess, now);
-            }
-        }
-        picked
+        self.pick_in(self.current_context(), true)
     }
 
     /// For a given context, without carryover.
     pub(crate) fn picker_context_for(&self, context: Option<Context>) -> PickerContext {
-        let order = self.settings.smart_ordering().then(|| {
-            let now = now_ms();
-            let tasks = &self.catalog.tasks;
-            let keys = context.as_ref().map_or(&[][..], |c| &c.keys[..]);
-            if keys.is_empty() {
-                return SmartOrder::most_recent(tasks);
-            }
-            let assocs = self.learned_associations(keys, now, false);
-            self.smart_order_for(&TargetScores::from_scored(score(keys, &assocs, now)), now)
+        self.pick_in(context, false)
+    }
+
+    fn pick_in(&self, context: Option<Context>, carry: bool) -> PickerContext {
+        let order = self.settings.smart_ordering().then(|| match &context {
+            Some(context) => self.picker_order(&context.keys, carry),
+            None => SmartOrder::most_recent(&self.catalog.tasks),
         });
         PickerContext { context, order }
+    }
+
+    fn picker_order(&self, keys: &[ContextKey], carry: bool) -> SmartOrder {
+        let now = now_ms();
+        self.showable(order_for(&OrderInput {
+            tasks: &self.catalog.tasks,
+            usage: &self.usage(now),
+            keys,
+            assocs: &self.learned_associations(keys, now, false),
+            carry: (carry && self.settings.smart_matching).then_some(&self.context.carry),
+            tracked: self.state().task_id(),
+            now,
+        }))
     }
 
     /// The catalog's tasks in Smart order for these scores.
@@ -663,7 +735,10 @@ impl AppModel {
         if scores.is_empty() {
             return SmartOrder::most_recent(tasks);
         }
-        let mut order = smart_order(tasks, &self.usage(now), scores, now);
+        self.showable(smart_order(tasks, &self.usage(now), scores, now))
+    }
+
+    fn showable(&self, mut order: SmartOrder) -> SmartOrder {
         // A project suggestion must be one the picker can show.
         if order.project.as_ref().is_some_and(|(p, _)| self.catalog.project(*p).is_none()) {
             order.project = None;
@@ -817,6 +892,12 @@ impl AppModel {
         if let Err(e) = self.store.add_exclusion(kind, value) {
             eprintln!("quarter: could not save exclusion: {e}");
         }
+        if kind == ExclusionKind::Host && self.on_provider_site(value) {
+            let provider = self.provider_key();
+            if let Err(e) = self.store.forget_task_pages(provider) {
+                eprintln!("quarter: could not forget task pages: {e}");
+            }
+        }
         self.reload_exclusions();
         self.review.refresh();
         // The open interval may be in what was just excluded.
@@ -825,6 +906,13 @@ impl AppModel {
         self.end_stretch();
         self.debug.clear();
         cx.notify();
+    }
+
+    /// Whether excluding `host` covers the provider's own site.
+    fn on_provider_site(&self, host: &str) -> bool {
+        let page = self.provider.as_ref().and_then(|p| p.task_url("1"));
+        page.and_then(|url| clean_url(&url))
+            .is_some_and(|site| host_matches(&site.host, &host.trim().to_ascii_lowercase()))
     }
 
     pub fn remove_exclusion(&mut self, kind: ExclusionKind, value: &str, cx: &mut Cx<Self>) {
@@ -902,6 +990,120 @@ mod learning_tests {
     use super::*;
 
     const P: &str = "mock";
+
+    /// Tasks 1 and 2 of project 1, and task 3 of project 2, which the picker
+    /// lists in this order. Task 2 has the page.
+    struct Desk {
+        tasks: Vec<quarter_core::Task>,
+        page: ContextKey,
+        carry: Carryover,
+        tracked: Option<TaskId>,
+    }
+
+    const PAGE_TASK: Target = Target::Task(TaskId(2));
+
+    impl Desk {
+        fn new() -> Self {
+            let task = |id, project| quarter_core::Task {
+                id: TaskId(id),
+                project_id: ProjectId(project),
+                name: format!("t{id}"),
+                project: format!("p{project}"),
+                client: String::new(),
+                mine: false,
+                pending: false,
+            };
+            Self {
+                tasks: vec![task(3, 2), task(1, 1), task(2, 1)],
+                page: ContextKey::task_page("teamwork", "42"),
+                carry: Carryover::default(),
+                tracked: None,
+            }
+        }
+
+        /// The page was open at `NOW`.
+        fn left_page() -> Self {
+            let mut desk = Self::new();
+            let guess = Guess {
+                target: PAGE_TASK,
+                confidence: 1.0,
+                source: GuessSource::Exact,
+                key: desk.page.clone(),
+            };
+            desk.carry.note(ProjectId(1), &guess, NOW);
+            desk
+        }
+
+        fn order(&self, keys: &[ContextKey], learned: &[Association], now: Millis) -> SmartOrder {
+            let mut assocs = learned.to_vec();
+            if keys.contains(&self.page) {
+                quarter_core::context::assoc::add_page(&mut assocs, &self.page, TaskId(2), now);
+            }
+            order_for(&OrderInput {
+                tasks: &self.tasks,
+                usage: &HashMap::from([(TaskId(1), Usage { last_used: NOW, count: 9 })]),
+                keys,
+                assocs: &assocs,
+                carry: Some(&self.carry),
+                tracked: self.tracked,
+                now,
+            })
+        }
+
+        /// The task on top, if it was promoted, and why.
+        fn top(&self, order: &SmartOrder) -> Option<(u32, String)> {
+            let top = self.tasks[order.order[0] as usize].id;
+            order.reasons.get(&top).map(|r| (top.0, r.label()))
+        }
+    }
+
+    fn pinned(key: &ContextKey, project: u32) -> Association {
+        let mut a = Association::new(key.clone(), Target::Project(ProjectId(project)), NOW);
+        a.pinned = true;
+        a
+    }
+
+    #[test]
+    fn an_open_task_page_is_on_top_whatever_was_learned_or_carried() {
+        let mut desk = Desk::new();
+        let other = Guess {
+            target: Target::Project(ProjectId(2)),
+            confidence: 0.9,
+            source: GuessSource::Exact,
+            key: studio(),
+        };
+        desk.carry.note(ProjectId(2), &other, NOW);
+        let keys = [desk.page.clone(), studio()];
+        let order = desk.order(&keys, &[pinned(&studio(), 2)], NOW);
+        assert_eq!(desk.top(&order), Some((2, "task page".into())));
+        assert_eq!((order.promoted(), order.project.is_none()), (1, true));
+    }
+
+    #[test]
+    fn a_tracked_task_is_not_suggested_by_its_page() {
+        let desk = Desk { tracked: Some(TaskId(2)), ..Desk::left_page() };
+        let on_page = desk.order(std::slice::from_ref(&desk.page), &[], NOW);
+        assert_eq!(desk.top(&on_page), None);
+        assert_eq!(desk.top(&desk.order(&[], &[], NOW)), None, "nor just after");
+        let elsewhere = Desk { tracked: Some(TaskId(3)), ..desk };
+        assert!(elsewhere.top(&elsewhere.order(&[], &[], NOW)).is_some());
+    }
+
+    #[test]
+    fn a_task_page_is_still_suggested_shortly_after_it() {
+        let expired = NOW + quarter_core::context::guess::CARRY_MS + 1;
+        let desk = Desk::left_page();
+        let just_now = Some((2, "just now: task page".to_string()));
+        // In an unknown place, and in one known as the same project.
+        assert_eq!(desk.top(&desk.order(&[key("new.example")], &[], NOW)), just_now);
+        let same = desk.order(&[studio()], &[pinned(&studio(), 1)], NOW);
+        assert_eq!(desk.top(&same), just_now);
+        // Another project's place, or later.
+        let other = desk.order(&[studio()], &[pinned(&studio(), 2)], NOW);
+        assert!(!other.reasons.contains_key(&TaskId(2)));
+        assert_eq!(desk.top(&desk.order(&[key("new.example")], &[], expired)), None);
+    }
+
     const NOW: Millis = HOUR;
 
     fn key(value: &str) -> ContextKey {
@@ -968,6 +1170,7 @@ mod learning_tests {
             ended_at: 30 * MINUTE,
             note: String::new(),
             billable_ms: None,
+            placed: false,
             sources: vec![id],
         };
         store

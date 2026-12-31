@@ -276,6 +276,13 @@ impl TextInput {
         }
     }
 
+    /// Selects all of it, so that typing replaces it.
+    pub fn select_text(&mut self, cx: &mut Context<Self>) {
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+        cx.notify();
+    }
+
     /// Text put in by VoiceOver or dictation: kept to one line like a paste.
     fn set_spoken_value(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.multiline {

@@ -162,10 +162,14 @@ fn reminder_lines(m: &AppModel, theme: &Theme) -> Vec<AnyElement> {
     // While tracking, the first one is the tracked project, not a reminder.
     let skip = usize::from(m.state().running().is_some());
     let reminded: Vec<_> = detector
-        .reminded_projects()
+        .reminded_topics()
         .iter()
         .skip(skip)
-        .map(|p| m.catalog.project(*p).map_or("(unknown)", |p| p.name.as_str()))
+        .map(|t| match t.other_task {
+            Some(task) => m.catalog.task(task).map(|t| t.name.as_str()),
+            None => m.catalog.project(t.project).map(|p| p.name.as_str()),
+        })
+        .map(|name| name.unwrap_or("(unknown)"))
         .collect();
     if !reminded.is_empty() {
         lines.push(line(format!("Already reminded: {}", reminded.join(", ")), theme.muted));
