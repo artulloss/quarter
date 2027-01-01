@@ -4,6 +4,12 @@ Each release's section here becomes its GitHub release notes and the message
 of its commit in the public repository (scripts/release.sh). Keep each bullet
 on one line: GitHub shows line breaks in release notes as they are.
 
+## 0.7.1
+
+- Removed “Check my day” (⌘D) from the AI chat of Review Time: it rarely found anything the table or timeline didn’t already show. Asking AI to change your time works as before, with extra fixes to tick.
+- The AI in Review Time answers in a sentence or two of simple English that say what it changed; the preview shows the details. The More button (⇧⌘M) for long answers is gone.
+- The view Review Time opens in, set in Settings, is now on the left of its Table and Timeline selector.
+
 ## 0.7.0
 
 - The AI chat in Review Time can edit a whole week: ask it to move time to another day or to correct entries across the week. It starts with the day on screen and sends the week only when your request needs it, and says so. The preview lists only what changes; one Apply and one ⌘Z cover it all.

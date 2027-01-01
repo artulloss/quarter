@@ -60,7 +60,10 @@ export class TileMenu {
       el.setAttribute("role", "menu");
       el.setAttribute("aria-label", label);
       el.addEventListener("mousedown", (e) => e.preventDefault()); // keep the window's focus
-      el.addEventListener("pointermove", (e) => this.highlight(e.target.closest('[role="menuitem"]')));
+      // An open submenu stays until the pointer is on another item: on its way
+      // there it crosses the padding of both menus.
+      el.addEventListener("pointermove", (e) =>
+        this.highlight(e.target.closest('[role="menuitem"]') ?? (this.sub.hidden ? null : this.full)));
       el.addEventListener("pointerenter", () => clearTimeout(this.leaving));
       el.addEventListener("pointerleave", (e) => this.leave(e));
       screen.append(el);

@@ -73,8 +73,6 @@ projects and tasks saved on your Mac.
 | | **B** | Billable / non-billable |
 | | **S** / **⇧S** | Submit entry / submit all drafts |
 | | **/** | Ask AI to fix the day |
-| | **⌘D** | In the AI chat: check the day for likely mistakes, with up to three fixes to tick |
-| | **⇧⌘M** | In the AI chat: show all of a long reply |
 | | **⌘[** / **⌘]** | Previous / next changed day in a week's timeline preview |
 | | **⌘⇧E** | Export time logs as CSV |
 | | **⌘Z** / **⇧⌘Z** | Undo / redo the last merge, consolidation, change of task or AI edit, also after it was submitted; timeline changes first |

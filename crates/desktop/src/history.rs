@@ -32,9 +32,8 @@
 //!   a change ("I took lunch from 12 to 12:45"), check the preview, refine it
 //!   in follow-ups, then ⌘↵ (or ↵ on an empty line) applies it and esc
 //!   discards it. ⌘Z undoes the last applied edit, ⇧⌘Z applies it again.
-//!   ⌘D has it look for likely mistakes, and ⌘1–⌘9 tick the optional fixes it
-//!   offers. ⇧⌘D (or Day / Week in the bar) switches it to the week on screen,
-//!   all of whose entries are then sent: the preview groups them by day, and in
+//!   ⌘1–⌘3 tick the optional fixes it offers. If a request needs the week on
+//!   screen, all its entries are sent: the preview groups them by day, and in
 //!   the timeline shows one changed day at a time (⌘[ / ⌘], ← / →).
 //!
 //! * With Context Awareness and its activity timeline on, a strip above the
@@ -87,7 +86,6 @@ use crate::review_list::{DayHeader, Item, group_by_day, merge_run, pinned_day};
 use crate::review_suggestions::ReviewItem;
 use crate::text_input::InputColors;
 use crate::theme::{Ellipsize, Theme};
-pub(crate) use chat::CHECK_NAME;
 use chat::Chat;
 use editor::EditState;
 use timeline::{Drafts, Timeline};
@@ -115,8 +113,6 @@ actions!(
         ChatSend,
         ChatApply,
         ChatEscape,
-        CheckDay,
-        ToggleReply,
         PrevChange,
         NextChange,
         UndoEdit,
@@ -3046,13 +3042,18 @@ impl Render for HistoryView {
         self.period.update(cx, |p, _| p.set_period(period, first, !title_day));
         let (earlier, later) =
             if title_day { ("Previous day", "Next day") } else { ("Previous week", "Next week") };
-        let views = segmented("views", "View", &theme).text_size(px(12.)).children(
-            [(View::Table, "Table"), (View::Timeline, "Timeline")].map(|(view, name)| {
+        // The view Review Time opens in is on the left.
+        let mut view_order = [(View::Table, "Table"), (View::Timeline, "Timeline")];
+        if self.model.read(cx).settings.review_timeline {
+            view_order.reverse();
+        }
+        let views = segmented("views", "View", &theme).text_size(px(12.)).children(view_order.map(
+            |(view, name)| {
                 segment(name, self.displayed_view(cx) == view, true, &theme).on_click(
                     cx.listener(move |this, _, window, cx| this.show_view(view, window, cx)),
                 )
-            }),
-        );
+            },
+        ));
         let add = title_button("add", "icons/plus.svg", "Add time entry", "review.add", theme, cx)
             .on_click(cx.listener(|this, _, window, cx| this.add_entry(&AddEntry, window, cx)));
         let export = CAN_EXPORT.then(|| {
@@ -3071,8 +3072,6 @@ impl Render for HistoryView {
             .on_action(cx.listener(Self::change_task))
             .on_action(cx.listener(Self::chat_send))
             .on_action(cx.listener(Self::chat_apply))
-            .on_action(cx.listener(Self::check_day))
-            .on_action(cx.listener(Self::toggle_reply))
             .on_action(cx.listener(Self::prev_change))
             .on_action(cx.listener(Self::next_change))
             .on_action(cx.listener(Self::toggle_extra))

@@ -5829,7 +5829,7 @@ dependencies = [
 
 [[package]]
 name = "quarter"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -5859,7 +5859,7 @@ dependencies = [
 
 [[package]]
 name = "quarter-ai"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "js-sys",
  "ring",
@@ -5872,7 +5872,7 @@ dependencies = [
 
 [[package]]
 name = "quarter-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "nucleo-matcher",
  "serde_json",
@@ -5881,7 +5881,7 @@ dependencies = [
 
 [[package]]
 name = "quarter-platform"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "block2 0.6.2",
  "global-hotkey",
@@ -5901,7 +5901,7 @@ dependencies = [
 
 [[package]]
 name = "quarter-storage"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "quarter-core",
  "rusqlite",
@@ -5910,7 +5910,7 @@ dependencies = [
 
 [[package]]
 name = "quarter-teamwork"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "quarter-core",
  "serde_json",
@@ -5919,7 +5919,7 @@ dependencies = [
 
 [[package]]
 name = "quarter-updater"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde_json",
  "ureq",

@@ -655,26 +655,6 @@ pub static ENTRIES: &[Entry] = &[
     entry!("review.chat_send", Review, "", hi::CHAT_CONTEXT, ["enter"], [], false, hi::ChatSend),
     // Before the other chat actions: a key saved for one of them wins.
     entry!(
-        "review.check_day",
-        Review,
-        hi::CHECK_NAME,
-        hi::CHAT_CONTEXT,
-        [],
-        ["cmd-d"],
-        false,
-        hi::CheckDay
-    ),
-    entry!(
-        "review.chat_more",
-        Review,
-        "AI chat: whole reply",
-        hi::CHAT_CONTEXT,
-        [],
-        ["cmd-shift-m"],
-        false,
-        hi::ToggleReply
-    ),
-    entry!(
         "review.prev_change",
         Review,
         "AI preview: previous changed day",
@@ -1618,9 +1598,10 @@ mod tests {
         // shown keys also worked from the entries;
         // 170 before ⌘4–⌘9 went with the limit of three suggestions; 158
         // before the chat chose between day and week itself; 156 before
-        // ⇧⌘M opened a long reply.
+        // ⇧⌘M opened a long reply; 158 before ⌘D and the check of the day
+        // were removed; 156 before ⇧⌘M went, as replies are short.
         let cx = gpui::TestAppContext::single();
-        assert_eq!(cx.read(|cx| bindings(&Overrides::default(), cx).len()), 158);
+        assert_eq!(cx.read(|cx| bindings(&Overrides::default(), cx).len()), 154);
     }
 
     #[test]
@@ -1683,8 +1664,6 @@ mod tests {
         let o = Overrides::default();
         for (key, action) in [
             ("cmd-enter", "ChatApply"),
-            ("cmd-d", "CheckDay"),
-            ("cmd-shift-m", "ToggleReply"),
             ("cmd-[", "PrevChange"),
             ("cmd-]", "NextChange"),
             ("cmd-1", "ToggleExtra"),

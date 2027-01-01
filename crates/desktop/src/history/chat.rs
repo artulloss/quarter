@@ -22,42 +22,6 @@ const PULSE: Duration = Duration::from_millis(1400);
 /// Enough for a slow fade.
 const PULSE_FPS: f32 = 20.;
 
-// The check: what it is called and says, all here.
-/// Its button and shortcut, and what the edit log and notes call it.
-pub(crate) const CHECK_NAME: &str = "Check my day";
-
-/// What the AI is asked. The person never typed it, so it never reaches the
-/// input.
-fn check_request() -> String {
-    format!(
-        "{CHECK_NAME}. Look only for likely AM/PM mistakes, overlong or zero-minute entries and \
-         unintelligible descriptions. Do not polish wording, and do not report gaps or missing \
-         descriptions. For this answer only: leave \"operations\" empty and offer every fix as \
-         its own extra, at most {}, most serious first. Never invent a description.",
-        timeedit::MAX_EXTRAS
-    )
-}
-
-/// What a check found, in place of the AI's own words: how many `suggestions`
-/// it offers, and how many entries are `undescribed`, which Quarter counts.
-fn check_line(suggestions: usize, undescribed: usize) -> String {
-    let found = match suggestions {
-        0 => "Nothing stands out".to_string(),
-        1 => "1 thing to check".to_string(),
-        n => format!("{n} things to check"),
-    };
-    match undescribed {
-        0 => found,
-        1 => format!("{found} · 1 entry has no description"),
-        n => format!("{found} · {n} entries have no description"),
-    }
-}
-
-/// Why ⌘D does nothing in an exchange about the week.
-const CHECK_IN_WEEK: &str = "The check works on a day: discard this first (esc)";
-/// Sent back once when a check answers with main operations.
-const CHECK_REFUSED: &str = "The app rejected that answer: a check changes nothing by itself. \
-     Leave \"operations\" empty and put each fix in \"extras\".";
 /// Sent back once when a proposal can't be made.
 /// `may_widen`: the week can be asked for instead.
 fn retry_request(problems: &[String], may_widen: bool) -> String {
@@ -71,16 +35,6 @@ fn retry_request(problems: &[String], may_widen: bool) -> String {
         problems.join("\n- ")
     )
 }
-
-/// The extra made of main operations a check insisted on: alone, or with others.
-const CHECK_ONLY: &str = "Changes it suggested";
-const CHECK_OTHERS: &str = "The other changes it suggested";
-/// Instead of what a check found, when they can't even be offered.
-const CHECK_IMPOSSIBLE: &str =
-    "The AI suggested changes that can't be made, so nothing was changed";
-const NO_EFFECT: &str = "They change nothing";
-
-const NOTHING_TO_CHECK: &str = "Nothing to check: this day has no entries";
 
 /// What the empty input says, and what VoiceOver calls it.
 const PLACEHOLDER: &str = "Describe a change, e.g. “I took lunch from 12 to 12:45”";
@@ -120,10 +74,6 @@ pub(super) struct Chat {
     pub(super) diff: ScrollHandle,
     /// Where the table's preview is scrolled to.
     pub(super) list: ScrollHandle,
-    /// All of a long reply is shown, not its first two lines.
-    whole_reply: bool,
-    /// Where it is scrolled to then.
-    reply_scroll: ScrollHandle,
     /// Conversation as sent to the AI (user text, assistant JSON).
     messages: Vec<Message>,
     /// What the person asked, for the edit log.
@@ -161,8 +111,6 @@ struct Asked {
     text: String,
     /// The ticked extras the AI was told of with it.
     wanted: Vec<String>,
-    /// It was [`CHECK_NAME`], not typed: its answer may only offer extras.
-    check: bool,
     /// The day it was asked on, if it took the chat to the week.
     widened_from: Option<Millis>,
 }
@@ -312,15 +260,13 @@ fn ticked_note(ticked: &[(usize, String)], not: &[(usize, String)]) -> String {
     note
 }
 
-/// [`ticked_note`] once the offer is gone: only what is wanted, by name. A
-/// `check` can't have them in its operations.
-fn wanted_note(wanted: &[String], check: bool) -> String {
+/// [`ticked_note`] once the offer is gone: only what is wanted, by name.
+fn wanted_note(wanted: &[String]) -> String {
     let list = wanted.iter().map(|l| format!("“{l}”")).collect::<Vec<_>>().join(", ");
-    let so = match check {
-        false => "so make them part of \"operations\"",
-        true => "so offer each again as an extra if it still applies",
-    };
-    format!("(From the app: the person also ticked these optional changes, {so}: {list}.)")
+    format!(
+        "(From the app: the person also ticked these optional changes, so make them part of \
+         \"operations\": {list}.)"
+    )
 }
 
 /// What the app says around a reply, kept apart from it: the reply also names
@@ -349,86 +295,16 @@ fn then(said: &str, more: &str) -> String {
     format!("{said}{stop} {more}")
 }
 
-/// What became of a check's main operations.
-#[derive(Debug, PartialEq)]
-enum Folded {
-    /// There were none to fold.
-    No,
-    /// Now the last extra, with this label.
-    Offered(String),
-    /// Why they can't be made.
-    Impossible(Vec<String>),
-}
-
 /// An answer to go on with.
 struct Answer {
     value: Value,
-    folded: Folded,
     /// How many extras the AI sent.
     sent: usize,
-    /// How many of those were left out only to make room for the folded one.
-    surplus: usize,
-    /// A check's main operations as sent, if they were folded; else null.
-    operations: Value,
 }
 
 /// A proposal ready to be shown: its reply, what `offer_edit` gives, and what
 /// its extras are shown as.
 type Offered = (Option<String>, (Offer<OnClock>, Plan, Vec<usize>), Vec<String>);
-
-/// What is to be said once it is known which extras are `kept`: the remarks,
-/// and why a check's operations can't be made, if they can't. `surplus` of
-/// those sent were left out only for the limit, which isn't said.
-fn judge<T>(
-    folded: Folded,
-    sent: usize,
-    surplus: usize,
-    kept: &[timeedit::Extra<T>],
-) -> (Remarks, Vec<String>) {
-    // A folded extra is not one the AI sent.
-    let (made, problems) = match folded {
-        Folded::No => (false, Vec::new()),
-        Folded::Offered(label) if kept.last().is_some_and(|e| e.label == label) => {
-            (true, Vec::new())
-        }
-        // Left out of the offer all the same.
-        Folded::Offered(_) => (false, vec![NO_EFFECT.to_string()]),
-        Folded::Impossible(problems) => (false, problems),
-    };
-    let unusable = sent.saturating_sub(surplus + kept.len() - usize::from(made));
-    (Remarks { unusable }, problems)
-}
-
-/// Main operations a check insisted on become one more extra. Rewritten in the
-/// answer, so that the AI is later told of an extra it can read. `try_plan`
-/// plans operations as sent. Also returns how many usable extras had to go for
-/// it.
-fn offer_operations(
-    answer: &mut Value,
-    try_plan: impl Fn(&Value) -> Result<Plan, Vec<String>>,
-) -> (Folded, usize) {
-    let ops = answer["operations"].take();
-    answer["operations"] = json!([]);
-    let plan = match try_plan(&ops) {
-        Ok(plan) if !plan.is_empty() => plan,
-        Ok(_) => return (Folded::Impossible(vec![NO_EFFECT.into()]), 0),
-        Err(problems) => return (Folded::Impossible(problems), 0),
-    };
-    let mut extras = answer["extras"].as_array().cloned().unwrap_or_default();
-    // Only those that hold up take room among the number keys.
-    extras.retain(|e| {
-        e["label"].as_str().is_some_and(|l| !l.trim().is_empty())
-            && try_plan(&e["operations"]).is_ok_and(|p| !p.is_empty())
-    });
-    let surplus = extras.len().saturating_sub(timeedit::MAX_EXTRAS - 1);
-    extras.truncate(timeedit::MAX_EXTRAS - 1);
-    let what = if extras.is_empty() { CHECK_ONLY } else { CHECK_OTHERS };
-    // Says in the footer, undo and the log what it did.
-    let label = format!("{what} ({} replaced, {} new)", plan.superseded.len(), plan.created.len());
-    extras.push(json!({ "label": label, "operations": ops }));
-    answer["extras"] = extras.into();
-    (Folded::Offered(label), surplus)
-}
 
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -452,17 +328,15 @@ fn summary(reply: Option<&str>, request: &str, changes: bool, ticked: &[String])
 /// Takes the latest turn out of the conversation, with all the app added to
 /// it, so that asking again doesn't ask for it twice. Returns what the input
 /// should hold (the request, before anything `typed` since) and the ticked
-/// extras the turn told of. A check's request is not the person's to send.
+/// extras the turn told of.
 fn take_back(
     messages: &mut Vec<Message>,
     requests: &mut Vec<Asked>,
     typed: &str,
 ) -> Option<(String, Vec<String>)> {
-    let Asked { start, text, wanted, check, .. } = requests.pop()?;
+    let Asked { start, text, wanted, .. } = requests.pop()?;
     messages.truncate(start);
     let text = match typed.trim() {
-        // A check left what was typed in the input, and adds nothing to it.
-        _ if check => typed.to_string(),
         "" => text,
         typed => format!("{text}; {typed}"),
     };
@@ -479,14 +353,6 @@ fn holds_the_day(busy: bool, proposal: bool, problems: bool) -> bool {
 /// aren't ticked change nothing yet, so they leave them there.
 pub(super) fn chat_previews(plan: Option<&Plan>, problems: &[String]) -> bool {
     plan.is_some_and(|p| !p.is_empty()) || !problems.is_empty()
-}
-
-/// Longest reply that surely fits in two lines of the smallest window.
-const SHORT_REPLY: usize = 120;
-
-/// Whether a reply is cut to two lines, with a button for the rest.
-fn is_long(reply: &str) -> bool {
-    reply.chars().count() > SHORT_REPLY || reply.lines().count() > 2
 }
 
 /// What an open chat holds that can't be had again.
@@ -552,7 +418,7 @@ fn refusal(error: String) -> String {
 }
 
 /// Why an extra can't be ticked once an entry it was offered with changed.
-const CHANGED_SINCE: &str = "Some entries changed since. Check or ask again";
+const CHANGED_SINCE: &str = "Some entries changed since. Ask again";
 
 /// Said while ticks are on their way to the next request.
 const TICKS_KEPT: &str = "What you ticked will be asked for again";
@@ -569,8 +435,6 @@ impl Chat {
             shown: day,
             diff: ScrollHandle::new(),
             list: ScrollHandle::new(),
-            whole_reply: false,
-            reply_scroll: ScrollHandle::new(),
             messages: Vec::new(),
             requests: Vec::new(),
             wanted: Vec::new(),
@@ -592,12 +456,12 @@ impl Chat {
 
     /// Whether the latest request has to be asked again with `week`, the one on
     /// screen, as its `answer` says; if so the chat is about that week from here
-    /// on. Once per exchange, and never for a check.
+    /// on. Once per exchange.
     fn widen(&mut self, answer: &Value, week: Millis) -> bool {
         let (Scope::Day(day), Some(asked)) = (self.scope, self.requests.last_mut()) else {
             return false;
         };
-        if asked.check || answer["needs_week"] != true {
+        if answer["needs_week"] != true {
             return false;
         }
         asked.widened_from = Some(day);
@@ -734,7 +598,6 @@ impl Chat {
     fn start_over(&mut self, day: Millis) {
         (self.scope, self.shown) = (Scope::Day(day), day);
         self.widening = false;
-        self.whole_reply = false;
         self.messages.clear();
         self.requests.clear();
         self.wanted.clear();
@@ -746,13 +609,6 @@ impl Chat {
         self.error = None;
         self.usage_limit = false;
         self.outdated = false;
-    }
-
-    /// Whether the check can be asked for: nothing is out or waits for an
-    /// answer, and the chat is about a day.
-    fn offers_check(&self) -> bool {
-        let day = matches!(self.scope, Scope::Day(_));
-        day && !self.holds_the_day() && self.extras.is_none()
     }
 
     /// The status line unless it is busy, if there is anything to say, and
@@ -774,35 +630,15 @@ impl Chat {
         Some((said, error))
     }
 
-    /// Adds an answer to the conversation. A check changes nothing by itself:
-    /// main operations are sent back once, as an invalid proposal is (`None`:
-    /// ask again), then offered as an extra. In a week only what was asked for
+    /// Adds an answer to the conversation. In a week only what was asked for
     /// counts.
-    fn take_answer(
-        &mut self,
-        mut value: Value,
-        may_retry: bool,
-        try_plan: impl Fn(&Value) -> Result<Plan, Vec<String>>,
-    ) -> Option<Answer> {
-        let unasked = self.requests.last().is_some_and(|a| a.check)
-            && value["operations"].as_array().is_some_and(|ops| !ops.is_empty());
+    fn take_answer(&mut self, mut value: Value) -> Answer {
         if let (Scope::Week(_), Some(answer)) = (self.scope, value.as_object_mut()) {
             answer.insert("extras".into(), json!([]));
         }
         let sent = value["extras"].as_array().map_or(0, Vec::len);
-        let ((folded, surplus), operations) = match unasked && !may_retry {
-            true => {
-                let operations = value["operations"].clone();
-                (offer_operations(&mut value, try_plan), operations)
-            }
-            false => ((Folded::No, 0), Value::Null),
-        };
         self.messages.push(Message::assistant(value.to_string()));
-        if unasked && may_retry {
-            self.messages.push(Message::user(CHECK_REFUSED));
-            return None;
-        }
-        Some(Answer { value, folded, sent, surplus, operations })
+        Answer { value, sent }
     }
 
     /// Puts what became of an answer on screen: the offer, or why there is
@@ -814,36 +650,13 @@ impl Chat {
         review: Reviewed,
     ) {
         self.widening = false;
-        self.whole_reply = false;
-        self.reply_scroll = ScrollHandle::new();
         match outcome {
             Ok((reply, (offer, plan, numbers), shown)) => {
-                let surplus = answer.surplus + offer.surplus();
-                let (remarks, problems) =
-                    judge(answer.folded, answer.sent, surplus, offer.extras());
-                let check = self.requests.last().is_some_and(|a| a.check);
-                self.reply = match check {
-                    _ if !problems.is_empty() => Some(CHECK_IMPOSSIBLE.into()),
-                    // Something did stand out: the remark says what became of it.
-                    true if offer.extras().is_empty() && remarks.unusable > 0 => None,
-                    true => {
-                        let blank = |e: &&timeedit::Entry| e.note.trim().is_empty();
-                        let undescribed = review.entries.iter().filter(blank).count();
-                        Some(check_line(offer.extras().len(), undescribed))
-                    }
-                    false => reply,
-                };
-                self.remarks = remarks;
-                // So that "try that again" means something to the AI.
-                if !problems.is_empty() {
-                    self.messages.push(Message::user(format!(
-                        "The app rejected the operations of that answer, so none of them was \
-                         made or offered: {}\n- {}",
-                        answer.operations,
-                        problems.join("\n- ")
-                    )));
-                }
-                self.problems = problems;
+                // Those left out only for the limit aren't said to be unusable.
+                let fine = offer.surplus() + offer.extras().len();
+                self.remarks = Remarks { unusable: answer.sent.saturating_sub(fine) };
+                self.reply = reply;
+                self.problems.clear();
                 let offered = !offer.extras().is_empty();
                 self.extras =
                     offered.then(|| Extras::new(offer, review, !plan.is_empty(), numbers, shown));
@@ -862,34 +675,18 @@ impl Chat {
 
     /// Adds `text` to the conversation as the next request.
     fn push_request(&mut self, text: String) {
-        self.push_turn(text, false);
-    }
-
-    /// Adds [`check_request`] to the conversation as the next request.
-    fn push_check(&mut self) {
-        self.push_turn(CHECK_NAME.into(), true);
-    }
-
-    fn push_turn(&mut self, text: String, check: bool) {
         let kept = std::mem::take(&mut self.wanted);
         // Extras on screen say more than what was kept from before them.
         let (note, wanted) = match &self.extras {
             Some(e) => (Some(ticked_note(&e.named(true), &e.named(false))), e.labels(true)),
-            None => ((!kept.is_empty()).then(|| wanted_note(&kept, check)), kept),
+            None => ((!kept.is_empty()).then(|| wanted_note(&kept)), kept),
         };
         // Read by the AI only: taking the turn back drops it.
-        let request = if check { check_request() } else { text.clone() };
         let told = match note {
-            Some(note) => format!("{request}\n\n{note}"),
-            None => request.to_string(),
+            Some(note) => format!("{text}\n\n{note}"),
+            None => text.clone(),
         };
-        self.requests.push(Asked {
-            start: self.messages.len(),
-            text,
-            wanted,
-            check,
-            widened_from: None,
-        });
+        self.requests.push(Asked { start: self.messages.len(), text, wanted, widened_from: None });
         self.messages.push(Message::user(told));
     }
 
@@ -1104,42 +901,14 @@ impl HistoryView {
             return;
         }
         match self.chat.as_ref().and_then(|c| c.step(cx)) {
-            Some(ChatStep::Send) => self.ask(false, window, cx),
+            Some(ChatStep::Send) => self.ask(window, cx),
             Some(ChatStep::Apply) => self.apply_proposal(window, cx),
             None => {}
         }
     }
 
-    /// ⌘D: asks the AI to look the day over. What is typed stays where it is.
-    pub(super) fn check_day(&mut self, _: &CheckDay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.merge.is_some() || self.conflict.is_some() {
-            self.preview_settled(cx);
-            return;
-        }
-        let Some(chat) = &self.chat else { return };
-        if chat.offers_check() {
-            self.ask(true, window, cx);
-        } else if self.week_chat() && !chat.busy {
-            self.notice = Some(CHECK_IN_WEEK.into());
-            cx.notify();
-        }
-    }
-
-    /// ⇧⌘M: all of a long reply, or its first lines again.
-    pub(super) fn toggle_reply(&mut self, _: &ToggleReply, _: &mut Window, cx: &mut Context<Self>) {
-        let folds =
-            |c: &Chat| !c.busy && c.said().is_some_and(|(said, error)| !error && is_long(&said));
-        let Some(chat) = self.chat.as_mut().filter(|c| folds(c)) else {
-            // No button, so the key is not the chat's.
-            cx.propagate();
-            return;
-        };
-        chat.whole_reply = !chat.whole_reply;
-        cx.notify();
-    }
-
-    /// Starts a turn: the check, or what is typed.
-    fn ask(&mut self, check: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Starts a turn with what is typed.
+    fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(chat) = &self.chat else { return };
         if chat.busy {
             return;
@@ -1153,17 +922,13 @@ impl HistoryView {
         // the one on screen.
         let day = self.current_day(cx);
         let kept = |c: &Chat| c.extras.is_some() || self.in_timeline();
-        if !check && self.chat.as_ref().is_some_and(|c| kept(c) && c.is_elsewhere(day)) {
+        if self.chat.as_ref().is_some_and(|c| kept(c) && c.is_elsewhere(day)) {
             self.restart_chat(day, Some(window), cx);
         }
         let Some(chat) = &mut self.chat else { return };
-        if check {
-            chat.push_check();
-        } else {
-            let text = chat.input.read(cx).text().trim().to_string();
-            chat.input.update(cx, |i, cx| i.set_text("", cx));
-            chat.push_request(text);
-        }
+        let text = chat.input.read(cx).text().trim().to_string();
+        chat.input.update(cx, |i, cx| i.set_text("", cx));
+        chat.push_request(text);
         self.refresh_and_ask_ai(cx);
     }
 
@@ -1218,17 +983,6 @@ impl HistoryView {
             return;
         };
         let review = model.review(chat.scope);
-        // Known only now: the refresh may have brought in the day's time.
-        if review.entries.is_empty() && chat.requests.last().is_some_and(|a| a.check) {
-            chat.reply = Some(NOTHING_TO_CHECK.into());
-            chat.remarks = Remarks::default();
-            chat.take_back_turn(cx);
-            if self.notice.as_deref() == Some(WAIT) {
-                self.notice = None;
-            }
-            cx.notify();
-            return;
-        }
         // What it is asked about, to tell whether that changes meanwhile.
         let sent = review.entries.clone();
         let request = Request {
@@ -1301,15 +1055,7 @@ impl HistoryView {
         }
         let model = self.model.read(cx);
         let review = model.review(chat.scope);
-        let answer = chat.take_answer(value, may_retry, |ops| {
-            let proposal = json!({ "operations": ops });
-            let ops = timeedit::parse_proposal(&proposal).map_err(|e| vec![e])?.ops;
-            model.plan_edit(&review, &ops)
-        });
-        let Some(answer) = answer else {
-            self.ask_ai(false, cx);
-            return;
-        };
+        let answer = chat.take_answer(value);
         // The reply goes on screen only with the plan it belongs to.
         let outcome =
             timeedit::parse_proposal(&answer.value).map_err(|e| (None, vec![e])).and_then(|p| {
@@ -1329,8 +1075,7 @@ impl HistoryView {
                 }
             });
         if may_retry && let Err((_, problems)) = &outcome {
-            let check = chat.requests.last().is_some_and(|a| a.check);
-            let may_widen = matches!(chat.scope, Scope::Day(_)) && !check;
+            let may_widen = matches!(chat.scope, Scope::Day(_));
             chat.messages.push(Message::user(retry_request(problems, may_widen)));
             self.ask_ai(false, cx);
             return;
@@ -1587,9 +1332,6 @@ impl HistoryView {
         cx: &mut Context<Self>,
     ) {
         self.drop_clash_notice();
-        if self.notice.as_deref() == Some(CHECK_IN_WEEK) {
-            self.notice = None;
-        }
         let day = self.current_day(cx);
         let Some(chat) = &mut self.chat else { return };
         if chat.busy {
@@ -1631,7 +1373,6 @@ impl HistoryView {
         let model = self.model.read(cx);
         let plan_usage = model.ai().is_some_and(|ai| ai.uses_chatgpt_plan());
         let source = model.settings.provider.label();
-        let mut folds = false;
         let (status, color): (String, Hsla) = if chat.busy && chat.widening {
             (WIDENING.into(), theme.muted)
         } else if chat.refreshing && chat.busy {
@@ -1641,10 +1382,7 @@ impl HistoryView {
         } else if let Some((said, error)) = chat.said() {
             match error {
                 true => (crate::keymap::resolve(&said, cx), theme.danger),
-                false => {
-                    folds = is_long(&said);
-                    (said, theme.text)
-                }
+                false => (said, theme.text),
             }
         } else {
             let what = if self.week_chat() { "week" } else { "day" };
@@ -1668,17 +1406,10 @@ impl HistoryView {
         } else if chat.busy {
             vec![button("esc", "Cancel", Box::new(ChatEscape))]
         } else {
-            let check = chat.offers_check().then(|| {
-                let key = crate::keymap::label("review.check_day", cx);
-                button(&key, CHECK_NAME, Box::new(CheckDay))
-            });
-            check
-                .into_iter()
-                .chain([
-                    button("↵", "Send", Box::new(ChatSend)),
-                    button("esc", "Close", Box::new(ChatEscape)),
-                ])
-                .collect()
+            vec![
+                button("↵", "Send", Box::new(ChatSend)),
+                button("esc", "Close", Box::new(ChatEscape)),
+            ]
         };
         let manage = Self::offers_usage(chat, model).then(|| {
             let key = crate::keymap::label("review.manage_usage", cx);
@@ -1729,27 +1460,15 @@ impl HistoryView {
                             .children(manage),
                     ),
             )
-            .child(match folds {
-                false => chat_status(status, chat.busy).text_color(color).into_any_element(),
-                true => {
-                    let key = crate::keymap::label("review.chat_more", cx);
-                    let name = if chat.whole_reply { "Less" } else { "More" };
-                    let room = f32::from(window.viewport_size().height) * 0.4;
-                    let whole = chat.whole_reply.then_some((&chat.reply_scroll, room));
-                    let bar = whole.map(|(scroll, _)| crate::scroll::bar(scroll, window, cx));
-                    let reply = long_reply(status, whole).text_color(color);
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap_2()
-                        .child(div().relative().flex_1().min_w_0().child(reply).children(bar))
-                        .child(
-                            button(&key, name, Box::new(ToggleReply) as Box<dyn Action>)
-                                .flex_none(),
-                        )
-                        .into_any_element()
-                }
-            })
+            // The AI is asked for a line or two. More than that is shown in
+            // full, but never takes the window from the entries.
+            .child(
+                div()
+                    .id("status")
+                    .max_h(window.viewport_size().height * 0.4)
+                    .overflow_y_scroll()
+                    .child(chat_status(status, chat.busy).text_color(color)),
+            )
             .children(
                 chat.extras.as_ref().map(|e| self.render_extras(e, chat.busy, weak, window, cx)),
             )
@@ -1795,26 +1514,6 @@ fn chat_status(status: String, busy: bool) -> Stateful<Div> {
     )
 }
 
-/// A reply cut to two lines, or `whole`: scrolling where it is taller than
-/// there is room for. Read out in full either way.
-fn long_reply(reply: String, whole: Option<(&ScrollHandle, f32)>) -> Stateful<Div> {
-    let line = div().id("reply").announces(reply.clone());
-    match whole {
-        Some((scroll, room)) => line.child(
-            div()
-                .id("whole-reply")
-                .max_h(px(room))
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                // Room for the scroll bar.
-                .pr(px(12.))
-                .child(reply),
-        ),
-        None => line
-            .child(div().overflow_hidden().text_ellipsis().line_clamp(2).child(one_line(&reply))),
-    }
-}
-
 /// 1 to 0.5 and back, easing in and out of each half.
 fn pulse_opacity(progress: f32) -> f32 {
     1. - 0.5 * gpui::ease_in_out(1. - (2. * progress - 1.).abs())
@@ -1829,7 +1528,6 @@ mod chat_tests {
             start: messages.len(),
             text: text.into(),
             wanted: vec![],
-            check: false,
             widened_from: None,
         });
         messages.push(Message::user(text));
@@ -1935,7 +1633,7 @@ mod chat_tests {
             chat.plan = Some(offer.plan(ctx, &[]).unwrap());
             chat.extras = Some(Extras::new(offer, day, false, vec![1], numbered(1)));
             // The entries are still there to work on, but it waits for an answer.
-            assert!(!chat.holds_the_day() && chat.merge_waits().is_none() && !chat.offers_check());
+            assert!(!chat.holds_the_day() && chat.merge_waits().is_none());
             cx.update(|cx| {
                 assert_eq!(chat.step(cx), None);
                 chat.plan = Some(chat.extras.as_mut().unwrap().toggle(ctx, 0).unwrap());
@@ -1986,7 +1684,6 @@ mod chat_tests {
             start: 0,
             text: "and lunch".into(),
             wanted: vec![],
-            check: false,
             widened_from: None,
         });
         messages
@@ -2055,42 +1752,6 @@ mod chat_tests {
     }
 
     #[gpui::test]
-    fn a_check_leaves_what_is_typed_in_the_input(cx: &mut gpui::TestAppContext) {
-        let theme = Theme::for_appearance(gpui::WindowAppearance::Dark);
-        let input = cx.new(|cx| TextInput::new("", input_colors(&theme), cx));
-        let mut chat = Chat::new(input.clone(), 0);
-        for typed in ["half a thought", ""] {
-            cx.update(|cx| input.update(cx, |i, cx| i.set_text(typed, cx)));
-            chat.push_check();
-            assert_eq!(asked_last(&chat), check_request());
-            assert_eq!(chat.requests.last().unwrap().text, "Check my day", "for the log");
-            // Sent back for its operations, then the AI failed or esc.
-            chat.messages.push(Message::assistant("{}"));
-            chat.messages.push(Message::user(CHECK_REFUSED));
-            cx.update(|cx| chat.take_back_turn(cx));
-            cx.read(|cx| assert_eq!(input.read(cx).text(), typed));
-            assert!(chat.messages.is_empty() && chat.requests.is_empty());
-        }
-    }
-
-    #[gpui::test]
-    fn a_check_offers_held_ticks_again_and_they_are_kept(cx: &mut gpui::TestAppContext) {
-        let theme = Theme::for_appearance(gpui::WindowAppearance::Dark);
-        let input = cx.new(|cx| TextInput::new("", input_colors(&theme), cx));
-        with_day(|ctx, day| {
-            let mut chat = ticked_chat(input.clone(), ctx, day);
-            cx.update(|cx| chat.refused(cx));
-            chat.push_check();
-            let told = asked_last(&chat);
-            assert!(told.starts_with(&check_request()), "{told}");
-            assert!(told.contains("offer each again as an extra"), "{told}");
-            assert!(told.contains("“Reword last”") && !told.contains("part of"), "{told}");
-            cx.update(|cx| chat.take_back_turn(cx));
-            assert_eq!(chat.wanted, ["Reword last"]);
-        });
-    }
-
-    #[gpui::test]
     fn held_ticks_are_said_while_no_extras_show_them(cx: &mut gpui::TestAppContext) {
         let theme = Theme::for_appearance(gpui::WindowAppearance::Dark);
         let input = cx.new(|cx| TextInput::new("", input_colors(&theme), cx));
@@ -2120,105 +1781,6 @@ mod chat_tests {
         json!({ "label": label, "operations": [op] })
     }
 
-    fn plan_in(ctx: &EditContext<'_>, ops: &Value) -> Result<Plan, Vec<String>> {
-        let proposal = json!({ "operations": ops });
-        let ops = timeedit::parse_proposal(&proposal).map_err(|e| vec![e])?.ops;
-        timeedit::plan(ctx, &ops)
-    }
-
-    /// The answer of a check to go on with, its main operations sent twice.
-    fn folded(chat: &mut Chat, ctx: &EditContext<'_>, value: Value) -> Answer {
-        chat.take_answer(value, false, |ops| plan_in(ctx, ops)).unwrap()
-    }
-
-    #[gpui::test]
-    fn a_checks_operations_are_refused_once_then_offered(cx: &mut gpui::TestAppContext) {
-        let theme = Theme::for_appearance(gpui::WindowAppearance::Dark);
-        let input = cx.new(|cx| TextInput::new("", input_colors(&theme), cx));
-        with_day(|ctx, _| {
-            let mut chat = Chat::new(input.clone(), 0);
-            chat.push_check();
-            let value = json!({ "reply": "Done.", "operations": [set_note(1, "a")] });
-            assert!(chat.take_answer(value.clone(), true, |ops| plan_in(ctx, ops)).is_none());
-            assert_eq!(asked_last(&chat), CHECK_REFUSED);
-            let answer = folded(&mut chat, ctx, value.clone());
-            let label = format!("{CHECK_ONLY} (1 replaced, 1 new)");
-            assert_eq!(answer.folded, Folded::Offered(label.clone()));
-            assert_eq!(answer.value["operations"], json!([]));
-            assert_eq!(answer.value["extras"], json!([offered(&label, set_note(1, "a"))]));
-            assert_eq!(asked_last(&chat), answer.value.to_string(), "what the AI is told");
-            // The turn after is an ordinary one.
-            chat.push_request("do it".into());
-            let answer = chat.take_answer(value, true, |ops| plan_in(ctx, ops)).unwrap();
-            assert_eq!(answer.folded, Folded::No);
-            assert!(answer.value["operations"][0].is_object());
-        });
-    }
-
-    #[gpui::test]
-    fn a_checks_dated_operation_is_offered_only_for_its_own_day(cx: &mut gpui::TestAppContext) {
-        let theme = Theme::for_appearance(gpui::WindowAppearance::Dark);
-        let input = cx.new(|cx| TextInput::new("", input_colors(&theme), cx));
-        with_day(|ctx, _| {
-            let mut chat = Chat::new(input.clone(), 0);
-            chat.push_check();
-            // The day under review in these tests, then the next one.
-            for (date, offered) in [("1970-01-01", true), ("1970-01-02", false)] {
-                let mut op = set_note(1, "a");
-                op["date"] = json!(date);
-                let answer = folded(&mut chat, ctx, json!({ "operations": [op] }));
-                match answer.folded {
-                    Folded::Offered(_) => assert!(offered, "{date}"),
-                    Folded::Impossible(why) => {
-                        assert!(!offered && why[0].contains("not the day"), "{why:?}");
-                    }
-                    Folded::No => panic!("{date}: nothing folded"),
-                }
-            }
-        });
-    }
-
-    #[gpui::test]
-    fn only_extras_that_hold_up_take_a_number_key(cx: &mut gpui::TestAppContext) {
-        let theme = Theme::for_appearance(gpui::WindowAppearance::Dark);
-        let input = cx.new(|cx| TextInput::new("", input_colors(&theme), cx));
-        with_day(|ctx, _| {
-            let mut chat = Chat::new(input.clone(), 0);
-            chat.push_check();
-            let mut extras = vec![
-                offered("malformed", json!({ "op": "dance" })),
-                offered("unknown entry", set_note(9, "x")),
-            ];
-            extras.extend((0..9).map(|i| offered(&i.to_string(), set_note(2, &i.to_string()))));
-            let value = json!({ "operations": [set_note(1, "a")], "extras": extras });
-            let answer = folded(&mut chat, ctx, value);
-            let kept = answer.value["extras"].as_array().unwrap();
-            assert_eq!(kept.len(), timeedit::MAX_EXTRAS);
-            assert_eq!((&kept[0]["label"], &kept[1]["label"]), (&json!("0"), &json!("1")));
-            assert!(kept[2]["label"].as_str().unwrap().starts_with(CHECK_OTHERS));
-            // Only the two that are wrong couldn't be used.
-            assert_eq!((answer.sent, answer.surplus), (11, 7));
-        });
-    }
-
-    #[gpui::test]
-    fn operations_that_cant_be_made_are_not_offered(cx: &mut gpui::TestAppContext) {
-        let theme = Theme::for_appearance(gpui::WindowAppearance::Dark);
-        let input = cx.new(|cx| TextInput::new("", input_colors(&theme), cx));
-        with_day(|ctx, _| {
-            let mut chat = Chat::new(input.clone(), 0);
-            chat.push_check();
-            for op in [set_note(9, "x"), json!({ "op": "dance" })] {
-                let extras = [offered("Note", set_note(2, "c"))];
-                let value = json!({ "operations": [op], "extras": extras });
-                let answer = folded(&mut chat, ctx, value);
-                assert!(matches!(&answer.folded, Folded::Impossible(why) if !why.is_empty()));
-                assert_eq!(answer.value["operations"], json!([]));
-                assert_eq!(answer.value["extras"], json!(extras), "the rest stays");
-            }
-        });
-    }
-
     #[gpui::test]
     fn an_answer_becomes_what_the_chat_shows(cx: &mut gpui::TestAppContext) {
         let theme = Theme::for_appearance(gpui::WindowAppearance::Dark);
@@ -2232,73 +1794,33 @@ mod chat_tests {
                 let shown = numbered(offer.extras().len());
                 Ok((Some("Done.".to_string()), (offer, plan, numbers), shown))
             };
-            let answer = |folded, operations| Answer {
-                value: Value::Null,
-                folded,
-                sent: 0,
-                surplus: 0,
-                operations,
-            };
+            let answer = |sent| Answer { value: Value::Null, sent };
             let mut chat = Chat::new(input.clone(), 0);
-            chat.push_check();
+            chat.push_request("lunch at 12".into());
 
-            let extras = vec![extra("Note", note_of(1, "a"))];
-            chat.show(answer(Folded::No, Value::Null), offered(extras), day());
-            // A check says how much there is, not what the AI makes of it.
-            let said = "1 thing to check · 2 entries have no description";
-            assert_eq!(chat.reply.as_deref(), Some(said));
+            chat.show(answer(1), offered(vec![extra("Note", note_of(1, "a"))]), day());
+            assert_eq!(chat.said(), Some(("Done.".to_string(), false)));
             assert!(chat.extras.is_some() && chat.plan.is_some() && chat.problems.is_empty());
-            assert_eq!(chat.messages.len(), 1, "nothing to tell the AI");
 
-            // What came was of no use: that isn't "nothing stands out".
-            let unusable = Answer { sent: 2, ..answer(Folded::No, Value::Null) };
-            chat.whole_reply = true;
-            chat.show(unusable, offered(vec![]), day());
-            assert_eq!(chat.said().unwrap().0, "2 suggestions couldn't be used");
-            assert!(!chat.whole_reply, "a new answer is folded again");
-
-            // A check's operations that can't be made: the AI is told what and why.
-            let ops = json!([set_note(9, "x")]);
-            let why = vec!["1. unknown entry 9".to_string()];
-            chat.show(answer(Folded::Impossible(why.clone()), ops), offered(vec![]), day());
-            assert_eq!(chat.reply.as_deref(), Some(CHECK_IMPOSSIBLE));
-            assert_eq!(chat.problems, why);
+            chat.show(answer(2), offered(vec![]), day());
+            assert_eq!(chat.said().unwrap().0, "Done. 2 suggestions couldn't be used");
             assert!(chat.plan.is_none() && chat.extras.is_none());
-            let told = asked_last(&chat);
-            assert!(told.contains("- 1. unknown entry 9"), "{told}");
-            assert!(told.contains("\"entry\":9"), "{told}");
-            // Part of its turn: kept when a later one is taken back.
-            chat.push_request("try that again".into());
-            cx.update(|cx| chat.take_back_turn(cx));
-            assert_eq!(asked_last(&chat), told);
 
+            // More than the limit: the rest is left out without a word.
+            let many = (0..5).map(|i| extra(&i.to_string(), note_of(1, &i.to_string())));
+            chat.show(answer(6), offered(many.collect()), day());
+            assert_eq!(chat.remarks, Remarks { unusable: 1 });
+
+            let why = vec!["1. unknown entry 9".to_string()];
             let refused = Err((Some("No.".into()), why.clone()));
-            chat.show(answer(Folded::No, Value::Null), refused, day());
+            chat.show(answer(0), refused, day());
             assert_eq!((chat.reply.as_deref(), &chat.problems), (Some("No."), &why));
             assert!(chat.plan.is_none() && chat.extras.is_none());
-            assert_eq!(asked_last(&chat), told, "shown to the person only");
+            assert_eq!(chat.messages.len(), 1, "shown to the person only");
+
+            chat.show(answer(0), offered(vec![]), day());
+            assert!(chat.problems.is_empty(), "gone with the next answer");
         });
-    }
-
-    #[test]
-    fn what_was_sent_is_compared_with_what_is_offered() {
-        let kept = [extra("a", note_of(1, "a")), extra("Changes", note_of(2, "b"))];
-        let remarks = |unusable| (Remarks { unusable }, Vec::new());
-        assert_eq!(judge(Folded::No, 2, 0, &kept), remarks(0));
-        assert_eq!(judge(Folded::No, 5, 0, &kept), remarks(3));
-        assert_eq!(judge(Folded::Offered("Changes".into()), 1, 0, &kept), remarks(0));
-        assert_eq!(judge(Folded::Offered("Changes".into()), 3, 0, &kept), remarks(2));
-        let dropped = judge(Folded::Offered("gone".into()), 3, 0, &kept);
-        assert_eq!(dropped.0, Remarks { unusable: 1 });
-        assert_eq!(dropped.1, [NO_EFFECT]);
-        let why = vec!["unknown entry 9".to_string()];
-        assert_eq!(judge::<Millis>(Folded::Impossible(why.clone()), 0, 0, &[]).1, why);
-    }
-
-    #[test]
-    fn surplus_suggestions_are_not_called_unusable() {
-        let kept = ["a", "b", "c"].map(|l| extra(l, note_of(1, l)));
-        assert_eq!(judge(Folded::No, 6, 1, &kept).0.unusable, 2);
     }
 
     #[test]
@@ -2432,14 +1954,6 @@ mod chat_tests {
     }
 
     #[gpui::test]
-    fn a_check_never_widens(cx: &mut gpui::TestAppContext) {
-        let mut chat = Chat::new(new_input(cx), DAY_ASKED);
-        chat.push_check();
-        assert!(!chat.widen(&needs_week(), WEEK_ASKED));
-        assert_eq!(chat.scope, Scope::Day(DAY_ASKED));
-    }
-
-    #[gpui::test]
     fn a_widened_turn_taken_back_returns_to_its_day(cx: &mut gpui::TestAppContext) {
         let input = new_input(cx);
         let mut chat = asked_on_a_day(&input, "move it to Thursday");
@@ -2482,19 +1996,6 @@ mod chat_tests {
     }
 
     #[test]
-    fn a_check_says_how_much_there_is() {
-        for (suggestions, undescribed, said) in [
-            (2, 4, "2 things to check · 4 entries have no description"),
-            (1, 1, "1 thing to check · 1 entry has no description"),
-            (0, 0, "Nothing stands out"),
-            (0, 3, "Nothing stands out · 3 entries have no description"),
-            (2, 0, "2 things to check"),
-        ] {
-            assert_eq!(check_line(suggestions, undescribed), said);
-        }
-    }
-
-    #[test]
     fn a_suggestion_shows_its_change() {
         let hour = |h: i64| h * quarter_core::HOUR;
         let words = diff::Words {
@@ -2531,14 +2032,12 @@ mod chat_tests {
     fn a_weeks_answer_offers_no_extras(cx: &mut gpui::TestAppContext) {
         let mut chat = asked_on_a_day(&new_input(cx), "move it to Thursday");
         assert!(chat.widen(&needs_week(), WEEK_ASKED));
-        with_day(|ctx, _| {
-            let extras = [offered("Note", set_note(2, "c"))];
-            let value = json!({ "operations": [set_note(1, "a")], "extras": extras });
-            let answer = chat.take_answer(value, true, |ops| plan_in(ctx, ops)).unwrap();
-            assert_eq!(answer.value["extras"], json!([]));
-            assert_eq!(answer.sent, 0, "nothing is said of them");
-            assert_eq!(answer.value["operations"], json!([set_note(1, "a")]));
-        });
+        let extras = [offered("Note", set_note(2, "c"))];
+        let value = json!({ "operations": [set_note(1, "a")], "extras": extras });
+        let answer = chat.take_answer(value);
+        assert_eq!(answer.value["extras"], json!([]));
+        assert_eq!(answer.sent, 0, "nothing is said of them");
+        assert_eq!(answer.value["operations"], json!([set_note(1, "a")]));
     }
 
     #[gpui::test]
@@ -2547,7 +2046,7 @@ mod chat_tests {
         with_day(|ctx, day| {
             let offer = Offer::new(ctx, vec![], vec![extra("Note", note_of(1, "a"))]).unwrap();
             let mut chat = Chat::new(input.clone(), 0);
-            chat.push_check();
+            chat.push_request("lunch at 12".into());
             chat.plan = Some(offer.plan(ctx, &[]).unwrap());
             chat.extras = Some(Extras::new(offer, day, false, vec![1], numbered(1)));
             let now = |id| ctx.entries.iter().find(|e| e.id == id).cloned();
@@ -2603,14 +2102,6 @@ mod chat_tests {
     }
 
     #[test]
-    fn only_a_long_reply_is_folded() {
-        assert!(!is_long("Moved lunch to 12:30."));
-        assert!(!is_long(&"x".repeat(120)));
-        assert!(is_long(&"x".repeat(121)));
-        assert!(is_long("one\ntwo\nthree"));
-    }
-
-    #[test]
     fn a_weeks_bar_says_that_all_of_it_is_sent() {
         let monday = crate::review_ai::week_start(crate::review_ai::midnight(20_815), true);
         let said = editing(Scope::Week(monday));
@@ -2651,7 +2142,6 @@ mod chat_tests {
             start: 0,
             text: "lunch at 12".into(),
             wanted: vec![],
-            check: false,
             widened_from: None,
         });
         chat.reply = Some("Which day?".into());
